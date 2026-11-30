@@ -3,10 +3,12 @@ import { reactive, watch } from 'vue';
 import { YButton } from '@yss-ui/components/lite';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons-vue';
 import type { ProjectSearchParams } from '@/api/gitlab';
+import { PROJECT_LIST_SCOPE_OPTIONS } from '../hooks/projectListQueryPolicy';
 
 defineOptions({ name: 'ProjectSearchForm' });
 
-const props = defineProps<{ modelValue: ProjectSearchParams; loading?: boolean }>();
+/** showScope：是否展示「范围」（我参与的 / 我拥有的），仅 GitLab 仓库列表使用 */
+const props = defineProps<{ modelValue: ProjectSearchParams; loading?: boolean; showScope?: boolean }>();
 const emit = defineEmits<{
   (e: 'update:modelValue', v: ProjectSearchParams): void;
   (e: 'submit'): void;
@@ -47,6 +49,14 @@ const onRefresh = () => emit('refresh');
       <!-- <a-form-item label="项目ID">
         <a-input v-model:value="localForm.id" placeholder="项目ID" style="width: 120px"  />
       </a-form-item> -->
+
+      <a-form-item v-if="props.showScope" label="范围">
+        <a-select v-model:value="localForm.scope" class="scope-select" popup-class-name="project-select-dropdown">
+          <a-select-option v-for="option in PROJECT_LIST_SCOPE_OPTIONS" :key="option.value" :value="option.value">
+            {{ option.label }}
+          </a-select-option>
+        </a-select>
+      </a-form-item>
 
       <a-form-item label="可见性">
         <a-select v-model:value="localForm.visibility" placeholder="选择可见性" class="visibility-select" allow-clear popup-class-name="project-select-dropdown">

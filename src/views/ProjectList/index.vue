@@ -90,6 +90,7 @@ onMounted(async () => {
       <ProjectSearchForm
         :model-value="searchForm"
         :loading="loading"
+        show-scope
         @update:model-value="(val) => Object.assign(searchForm, val)"
         @submit="handleSearch"
         @reset="handleReset"

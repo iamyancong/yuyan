@@ -124,7 +124,6 @@ export const useOpsProjectList = () => {
       search: '',
       id: undefined,
       visibility: undefined,
-      owned: true,
       page: 1,
       per_page: 20,
       order_by: 'last_activity_at',

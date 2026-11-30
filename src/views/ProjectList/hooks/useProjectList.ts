@@ -2,7 +2,12 @@ import { ref, reactive, watch } from 'vue';
 import message from 'ant-design-vue/es/message';
 import type { YTableColumn } from '@yss-ui/components/lite';
 import { useAuth, waitForAuthReady } from '@/composables/useAuth';
-import { getProjectsWithTotal, type GitLabProject, type GroupTreeNode, type ProjectSearchParams } from '@/api/gitlab';
+import { getProjectsWithTotal, type GitLabProject, type GroupTreeNode } from '@/api/gitlab';
+import {
+  buildProjectListQueryParams,
+  createDefaultProjectListSearchForm,
+  type ProjectListSearchForm,
+} from './projectListQueryPolicy';
 
 export const useProjectList = () => {
   // 认证
@@ -39,17 +44,8 @@ export const useProjectList = () => {
     showTotal: (total: number, range: [number, number]) => `第 ${range[0]}-${range[1]} 条，共 ${total} 条`,
   });
 
-  // 搜索表单
-  const searchForm = reactive<ProjectSearchParams>({
-    search: '',
-    id: undefined,
-    visibility: undefined,
-    owned: true,
-    page: 1,
-    per_page: 20,
-    order_by: 'last_activity_at',
-    sort: 'desc',
-  });
+  // 搜索表单（默认范围：我参与的 membership，隐藏已归档）
+  const searchForm = reactive<ProjectListSearchForm>(createDefaultProjectListSearchForm());
 
   // 行为
   /** 请求序号：快速连搜/翻页时丢弃过期响应，防止旧数据覆盖新结果。 */
@@ -65,30 +61,10 @@ export const useProjectList = () => {
     if (resetCurrent) pagination.current = 1;
 
     try {
-      const params: ProjectSearchParams = {
+      const params = buildProjectListQueryParams(searchForm, {
         page: pagination.current,
-        per_page: pagination.pageSize,
-        order_by: searchForm.order_by || 'last_activity_at',
-        sort: searchForm.sort || 'desc',
-      };
-
-      if (searchForm.search && String(searchForm.search).trim()) {
-        params.search = String(searchForm.search).trim();
-      }
-
-      // 服务端可用的筛选项
-      if (searchForm.id) params.id = searchForm.id;
-      if (typeof searchForm.owned !== 'undefined') params.owned = searchForm.owned;
-      if (searchForm.visibility) params.visibility = searchForm.visibility;
-      if (typeof (searchForm as any).membership !== 'undefined') params.membership = (searchForm as any).membership;
-      if (typeof (searchForm as any).starred !== 'undefined') params.starred = (searchForm as any).starred;
-      if (typeof (searchForm as any).archived !== 'undefined') params.archived = (searchForm as any).archived;
-
-      // creator 客户端拼到 search 里（GitLab API 不直接支持）
-      if ((searchForm as any).creator && String((searchForm as any).creator).trim()) {
-        const creator = String((searchForm as any).creator).trim();
-        params.search = (params.search ? params.search + ' ' : '') + creator;
-      }
+        pageSize: pagination.pageSize,
+      });
 
       const { items: projects, total: headerTotal } = await getProjectsWithTotal(params);
       if (seq !== searchSeq) return; // 已有更新的请求发出，丢弃本次过期响应
@@ -98,8 +74,8 @@ export const useProjectList = () => {
         filtered = filtered.filter((p) => p.id === searchForm.id);
       }
 
-      if ((searchForm as any).tagList && String((searchForm as any).tagList).trim()) {
-        const tags = String((searchForm as any).tagList)
+      if (searchForm.tagList && String(searchForm.tagList).trim()) {
+        const tags = String(searchForm.tagList)
           .split(',')
           .map((t) => t.trim())
           .filter(Boolean);
@@ -112,7 +88,7 @@ export const useProjectList = () => {
       // 总数取自 GitLab x-total 响应头；存在客户端二次过滤（id 精确匹配 / tagList）时退化为本页数量，
       // 否则 total 会按未过滤口径高估（GitLab 列表接口不支持 id 精确过滤参数）
       const hasClientSideFilter =
-        Boolean(searchForm.id) || Boolean((searchForm as any).tagList && String((searchForm as any).tagList).trim());
+        Boolean(searchForm.id) || Boolean(searchForm.tagList && String(searchForm.tagList).trim());
       pagination.total = hasClientSideFilter ? filtered.length : headerTotal;
 
       if (filtered.length === 0) {
@@ -129,16 +105,7 @@ export const useProjectList = () => {
   };
 
   const handleReset = () => {
-    Object.assign(searchForm, {
-      search: '',
-      id: undefined,
-      visibility: undefined,
-      owned: true,
-      page: 1,
-      per_page: 20,
-      order_by: 'last_activity_at',
-      sort: 'desc',
-    } as ProjectSearchParams);
+    Object.assign(searchForm, createDefaultProjectListSearchForm());
     handleSearch();
   };
 
