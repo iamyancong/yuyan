@@ -5,11 +5,13 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { callYuyanTool, YuyanGatewayError } from './runtime-client.js';
+import { encodeToon } from './toon.js';
 
 const workspacePath = z.string().min(1).describe('当前项目内的任意绝对路径；雨燕会规范化为真实 Git 根目录');
 const cursor = z.string().min(1).optional().describe('上一页返回的 nextCursor');
 const limit = z.number().int().min(1).max(100).default(20).describe('单页最多返回 100 条');
 const responseLength = z.enum(['short', 'medium', 'long']).default('medium').describe('建议的文本响应长度');
+const format = z.enum(['json', 'toon']).default('json').describe('文本响应格式：json（默认）或 toon（紧凑表格式，显著节省 Token）');
 const idempotencyKey = z.string().min(8).max(128).describe('调用方为本次写操作生成的稳定幂等键，重试时必须复用');
 const targetId = z.number().int().positive().describe('雨燕部署目标 ID');
 
@@ -29,26 +31,26 @@ export const YUYAN_TOOL_DEFINITIONS = [
   },
   {
     name: 'yuyan_search_projects',
-    description: '搜索当前 MCP 客户端已获授权的雨燕项目，不扫描整个磁盘。支持游标分页。',
-    schema: z.object({ keyword: z.string().max(200).optional(), cursor, limit, responseLength }).strict(),
+    description: '搜索当前 MCP 客户端已获授权的雨燕项目，不扫描整个磁盘。支持游标分页与 toon 紧凑格式。',
+    schema: z.object({ keyword: z.string().max(200).optional(), cursor, limit, responseLength, format }).strict(),
     readOnly: true,
   },
   {
     name: 'yuyan_list_deploy_servers',
-    description: '列出雨燕中已配置的部署服务器。只返回脱敏信息和实际配置读取位置。',
-    schema: z.object({ workspacePath, cursor, limit, responseLength }).strict(),
+    description: '列出雨燕中已配置的部署服务器。只返回脱敏信息和实际配置读取位置，支持 toon 紧凑格式。',
+    schema: z.object({ workspacePath, cursor, limit, responseLength, format }).strict(),
     readOnly: true,
   },
   {
     name: 'yuyan_list_deploy_targets',
-    description: '列出与项目或筛选条件匹配的部署目标，返回脱敏配置与游标。',
-    schema: z.object({ workspacePath, keyword: z.string().max(200).optional(), projectType: z.enum(['frontend', 'backend']).optional(), cursor, limit, responseLength }).strict(),
+    description: '列出与项目或筛选条件匹配的部署目标，返回脱敏配置与游标，支持 toon 紧凑格式。',
+    schema: z.object({ workspacePath, keyword: z.string().max(200).optional(), projectType: z.enum(['frontend', 'backend']).optional(), cursor, limit, responseLength, format }).strict(),
     readOnly: true,
   },
   {
     name: 'yuyan_get_deploy_history',
-    description: '查询脱敏发布历史。不会返回 GitLab Token、SSH 凭据或私钥。',
-    schema: z.object({ workspacePath, targetId: z.number().int().positive().optional(), cursor, limit, responseLength }).strict(),
+    description: '查询脱敏发布历史。不会返回 GitLab Token、SSH 凭据或私钥，支持 toon 紧凑格式。',
+    schema: z.object({ workspacePath, targetId: z.number().int().positive().optional(), cursor, limit, responseLength, format }).strict(),
     readOnly: true,
   },
   {
@@ -190,7 +192,7 @@ export const YUYAN_TOOL_DEFINITIONS = [
 ] as const;
 
 /** 生成兼容文本与 structuredContent。 */
-function createToolResult(data: unknown) {
+export function createToolResult(data: unknown, outputFormat: 'json' | 'toon' = 'json') {
   const structuredContent = { ok: true, data };
   const operation = data && typeof data === 'object' ? data as Record<string, unknown> : null;
   const result = operation?.result && typeof operation.result === 'object' ? operation.result as Record<string, unknown> : null;
@@ -203,7 +205,9 @@ function createToolResult(data: unknown) {
       ? `雨燕已创建高风险待审批任务 ${String(operation.id || '')}，尚未执行。请等待用户在雨燕中确认。`
       : ['queued', 'running'].includes(String(operation?.status || ''))
         ? `雨燕已${operation?.approvedBy === 'policy:trusted-project' ? '按已授权项目策略自动批准并' : ''}提交后台任务 ${String(operation?.id || '')}，当前状态：${String(operation?.status)}。请用 yuyan_get_operation 轮询到终态后，再向用户说明执行结果。`
-        : JSON.stringify(structuredContent, null, 2);
+        : outputFormat === 'toon'
+          ? encodeToon(structuredContent)
+          : JSON.stringify(structuredContent, null, 2);
   return {
     content: [{ type: 'text' as const, text }],
     structuredContent,
@@ -236,7 +240,9 @@ export function registerYuyanTools(server: McpServer, client: string): void {
       },
     }, async (args: Record<string, unknown>) => {
       try {
-        return createToolResult(await callYuyanTool(definition.name, client, args as Record<string, unknown>));
+        const { format: requestedFormat, ...gatewayArgs } = args;
+        const outputFormat = requestedFormat === 'toon' ? 'toon' : 'json';
+        return createToolResult(await callYuyanTool(definition.name, client, gatewayArgs), outputFormat);
       } catch (error) {
         return createToolError(error);
       }
