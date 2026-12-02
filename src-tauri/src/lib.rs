@@ -11,6 +11,7 @@ use tauri::{Emitter, Manager};
 
 mod app_update;
 mod file_download;
+mod process_cleanup;
 mod secure_identity;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod tray;
@@ -384,6 +385,19 @@ impl LocalServerManager {
             let _ = child.wait();
         }
     }
+
+    /** 若内嵌 Node 服务当前未运行（例如更新安装失败回滚后），自动重新拉起。 */
+    pub(crate) fn restart_if_stopped(&self, app: &tauri::AppHandle) {
+        if self.status().running {
+            return;
+        }
+        let Some(node_path) = get_node_path(app) else {
+            return;
+        };
+        if let Err(error) = self.start(app, &node_path) {
+            eprintln!("[Local Server] 更新回滚后重新拉起内嵌 Node 服务失败: {error}");
+        }
+    }
 }
 
 /** 使用 0600 权限原子写入运行时描述文件。 */
@@ -601,18 +615,11 @@ fn terminate_child_tree(child: &mut Child, force: bool) {
 
     #[cfg(unix)]
     {
-        let signal = if force { "-KILL" } else { "-TERM" };
-        let group_pid = format!("-{}", pid);
-        if Command::new("kill")
-            .args([signal, &group_pid])
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-        {
-            return;
-        }
+        process_cleanup::terminate_unix_process_tree(pid, force);
+        return;
     }
 
+    #[cfg(not(any(target_os = "windows", unix)))]
     let _ = child.kill();
 }
 
@@ -1400,6 +1407,7 @@ pub fn run() {
         }))
         .invoke_handler(tauri::generate_handler![
             change_app_icon,
+            app_update::check_public_app_update,
             app_update::start_app_update_download,
             app_update::cancel_app_update_download,
             app_update::get_app_update_status,

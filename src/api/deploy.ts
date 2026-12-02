@@ -2551,6 +2551,7 @@ export interface AppUpdateCacheStatus {
   retryCount: number;
   error: string | null;
   etag?: string;
+  upstreamSource?: string;
   statusUrl?: string;
   downloadUrl?: string;
 }
@@ -2572,9 +2573,17 @@ export interface AppUpdateCheckResult {
   etag?: string;
   channel?: string;
   target?: string;
-  source?: 'manifest' | 'github-release';
+  source?: 'manifest' | 'github-release' | 'public-fallback';
   cache?: AppUpdateCacheStatus;
   message?: string;
+}
+
+/** 查询桌面端更新信息的可选控制参数。 */
+export interface CheckAppUpdateOptions {
+  /** 单次请求超时时间（毫秒） */
+  timeoutMs?: number;
+  /** 是否绕过服务端短 TTL 缓存执行一次条件校验 */
+  forceRefresh?: boolean;
 }
 
 /** 查询桌面端更新信息。 */
@@ -2582,12 +2591,22 @@ export const checkAppUpdateFromServer = (
   currentVersion: string,
   platform: string,
   arch: string,
-  channel = 'stable'
+  channel = 'stable',
+  options: CheckAppUpdateOptions = {}
 ): Promise<AppUpdateCheckResult> => {
+  const params: Record<string, string | number> = {
+    currentVersion,
+    platform,
+    arch,
+    channel,
+    cacheAware: 1,
+    updaterCapable: 1,
+  };
+  if (options.forceRefresh) params.forceRefresh = 1;
   return axios.get(getApiBase('/deploy-api/app-update/check'), {
-    params: { currentVersion, platform, arch, channel, cacheAware: 1, updaterCapable: 1 },
+    params,
     headers: getDeployApiAuthHeaders(),
-    timeout: 10_000,
+    timeout: options.timeoutMs ?? 8_000,
   }).then((res) => {
     const data = res.data as AppUpdateCheckResult;
     if (data && data.downloadUrl && !data.downloadUrl.startsWith('http')) {
@@ -2606,13 +2625,18 @@ export const checkAppUpdateFromServer = (
 /**
  * 查询更新包内网缓存准备状态。
  * @param statusUrl - check 接口返回的缓存状态地址
+ * @param options - 可选重试与超时控制
  * @returns 最新缓存状态
  */
-export const getAppUpdateCacheStatus = (statusUrl: string): Promise<AppUpdateCacheStatus> => {
+export const getAppUpdateCacheStatus = (
+  statusUrl: string,
+  options: { retry?: boolean; timeoutMs?: number } = {}
+): Promise<AppUpdateCacheStatus> => {
   const url = statusUrl.startsWith('http') ? statusUrl : getApiBase(statusUrl);
   return axios.get(url, {
+    params: options.retry ? { retry: 1 } : undefined,
     headers: getDeployApiAuthHeaders(),
-    timeout: 10_000,
+    timeout: options.timeoutMs ?? 8_000,
   }).then((res) => {
     const data = res.data as AppUpdateCacheStatus;
     if (data.downloadUrl && !data.downloadUrl.startsWith('http')) {

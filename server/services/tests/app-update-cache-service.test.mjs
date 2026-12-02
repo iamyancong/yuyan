@@ -287,3 +287,201 @@ test('旧版本缓存清理：保留集合为空或缓存目录不存在时不�
     assert.deepEqual(await missing.pruneCache(['200']), { removed: [], failed: [] });
   });
 });
+
+test('回源下载优先走加速镜像且绝不携带 GITHUB_TOKEN，镜像失败自动回退直连并带 Token', async () => {
+  await withTempCache(async (cacheDir) => {
+    const payload = createExePayload();
+    const calls = [];
+    const manager = createUpdateAssetCacheManager({
+      cacheDir,
+      githubRepo: 'iamyancong/yuyan',
+      mirrorPrefixes: ['https://gh-proxy.org/'],
+      getGithubToken: () => 'secret-github-token',
+      maxRetries: 1,
+      retryDelayBaseMs: 0,
+      downloadClient: async (config) => {
+        calls.push({ url: config.url, auth: config.headers?.Authorization || '' });
+        if (config.url.startsWith('https://gh-proxy.org/')) {
+          throw new Error('mirror 502');
+        }
+        return {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+          data: Readable.from([payload]),
+        };
+      },
+    });
+
+    const asset = {
+      assetId: '301',
+      filename: 'yuyan_1.3.29_windows-x86_64-setup.exe',
+      size: payload.length,
+      sha256: digestPayload(payload),
+      browserDownloadUrl: 'https://github.com/iamyancong/yuyan/releases/download/v1.3.29/yuyan_1.3.29_windows-x86_64-setup.exe',
+    };
+
+    await manager.ensureCached(asset);
+    const completed = await manager.waitForAsset(asset, 5000);
+    assert.equal(completed.status, 'ready');
+    assert.equal(completed.upstreamSource, 'direct:api.github.com');
+    assert.ok(calls.length >= 2);
+    const mirrorCalls = calls.filter((c) => c.url.startsWith('https://gh-proxy.org/'));
+    const directCalls = calls.filter((c) => c.url.startsWith('https://api.github.com/'));
+    assert.ok(mirrorCalls.length >= 1);
+    assert.ok(mirrorCalls.every((c) => c.auth === ''));
+    assert.ok(directCalls.length >= 1);
+    assert.ok(directCalls.every((c) => c.auth === 'Bearer secret-github-token'));
+  });
+});
+
+test('相同 SHA-256 的第二份资产秒级复用本地缓存，不触发重复网络回源', async () => {
+  await withTempCache(async (cacheDir) => {
+    const payload = createExePayload();
+    const sha256 = digestPayload(payload);
+    let requestCount = 0;
+    const manager = createUpdateAssetCacheManager({
+      cacheDir,
+      mirrorPrefixes: [],
+      getGithubToken: () => '',
+      downloadClient: async () => {
+        requestCount += 1;
+        return {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+          data: Readable.from([payload]),
+        };
+      },
+    });
+
+    const setupAsset = {
+      assetId: '401',
+      filename: 'yuyan_1.3.29_windows-x86_64-setup.exe',
+      size: payload.length,
+      sha256,
+    };
+    const installerAsset = {
+      assetId: '402',
+      filename: 'yuyan_1.3.29_windows-x86_64-installer.exe',
+      size: payload.length,
+      sha256,
+    };
+
+    await manager.ensureCached(setupAsset);
+    const first = await manager.waitForAsset(setupAsset, 5000);
+    assert.equal(first.status, 'ready');
+    assert.equal(requestCount, 1);
+
+    const second = await manager.ensureCached(installerAsset);
+    assert.equal(second.status, 'ready');
+    assert.equal(second.upstreamSource, 'cache-dedup');
+    assert.equal(requestCount, 1);
+    const { cachePath } = manager.getPaths(installerAsset);
+    assert.deepEqual(await fs.readFile(cachePath), payload);
+  });
+});
+
+test('流式 Stall 看门狗在数据停滞时主动中断并切换回退源完成下载', async () => {
+  await withTempCache(async (cacheDir) => {
+    const payload = createExePayload();
+    let mirrorAttempts = 0;
+    const manager = createUpdateAssetCacheManager({
+      cacheDir,
+      mirrorPrefixes: ['https://gh-proxy.org/'],
+      stallTimeoutMs: 120,
+      maxRetries: 0,
+      retryDelayBaseMs: 0,
+      downloadClient: async (config) => {
+        if (config.url.startsWith('https://gh-proxy.org/')) {
+          mirrorAttempts += 1;
+          const stalledStream = new Readable({
+            read() {
+              // 故意不推送数据以触发 Stall 超时
+            },
+          });
+          return {
+            status: 200,
+            headers: { 'content-length': String(payload.length) },
+            data: stalledStream,
+          };
+        }
+        return {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+          data: Readable.from([payload]),
+        };
+      },
+    });
+
+    const asset = {
+      assetId: '501',
+      filename: 'yuyan_1.3.29_darwin-aarch64.app.tar.gz',
+      size: payload.length,
+      sha256: digestPayload(payload),
+      browserDownloadUrl: 'https://github.com/iamyancong/yuyan/releases/download/v1.3.29/yuyan_1.3.29_darwin-aarch64.app.tar.gz',
+    };
+    const macPayload = createMacUpdaterPayload();
+    asset.size = macPayload.length;
+    asset.sha256 = digestPayload(macPayload);
+    // 重写 mock 返回正确 gzip 头数据
+    const origClient = manager.downloadClient;
+    manager.downloadClient = async (config) => {
+      if (config.url.startsWith('https://gh-proxy.org/')) {
+        return origClient(config);
+      }
+      return {
+        status: 200,
+        headers: { 'content-length': String(macPayload.length) },
+        data: Readable.from([macPayload]),
+      };
+    };
+
+    await manager.ensureCached(asset);
+    const completed = await manager.waitForAsset(asset, 5000);
+    assert.equal(mirrorAttempts, 1);
+    assert.equal(completed.status, 'ready');
+    assert.equal(completed.upstreamSource, 'direct:api.github.com');
+  });
+});
+
+test('clearFailureCooldown 清除冷却后可立即重新触发预热', async () => {
+  await withTempCache(async (cacheDir) => {
+    const payload = createExePayload();
+    let calls = 0;
+    const manager = createUpdateAssetCacheManager({
+      cacheDir,
+      mirrorPrefixes: [],
+      maxRetries: 0,
+      retryDelayBaseMs: 0,
+      failureCooldownMs: 60_000,
+      downloadClient: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error('temporary network down');
+        return {
+          status: 200,
+          headers: { 'content-length': String(payload.length) },
+          data: Readable.from([payload]),
+        };
+      },
+    });
+    const asset = {
+      assetId: '601',
+      filename: 'yuyan.exe',
+      size: payload.length,
+      sha256: digestPayload(payload),
+    };
+
+    await manager.ensureCached(asset);
+    const failed = await manager.waitForAsset(asset, 5000);
+    assert.equal(failed.status, 'failed');
+
+    const stillFailed = await manager.ensureCached(asset);
+    assert.equal(stillFailed.status, 'failed');
+    assert.equal(calls, 1);
+
+    manager.clearFailureCooldown(asset.assetId);
+    await manager.ensureCached(asset);
+    const recovered = await manager.waitForAsset(asset, 5000);
+    assert.equal(recovered.status, 'ready');
+    assert.equal(calls, 2);
+  });
+});

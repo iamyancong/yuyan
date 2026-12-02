@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handleDownloadAppUpdateAsset } from '../../controllers/deploy-controller.mjs';
+import {
+  handleDownloadAppUpdateAsset,
+  handleGetAppUpdateCacheStatus,
+} from '../../controllers/deploy-controller.mjs';
 import { updateAssetCacheManager } from '../app-update-cache-service.mjs';
 
 /** 测试用更新资源。 */
@@ -102,5 +105,36 @@ test('缓存就绪后下载接口直接发送支持 Range 的内网文件', asyn
     assert.equal(response.headers['accept-ranges'], 'bytes');
     assert.equal(response.file.filePath, '/tmp/201-yuyan.exe');
     assert.equal(response.file.options.acceptRanges, true);
+  });
+});
+
+test('cache-status 携带 retry=1 时先清理失败冷却再触发预热', async () => {
+  let clearedId = '';
+  await withCacheManagerStubs({
+    resolveAsset: () => TEST_ASSET,
+    clearFailureCooldown: (id) => {
+      clearedId = String(id);
+    },
+    ensureCached: async () => ({
+      status: 'preparing',
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: TEST_ASSET.size,
+      bytesPerSecond: 0,
+      remainingSeconds: null,
+      retryCount: 0,
+      error: null,
+      etag: '',
+      upstreamSource: 'mirror:gh-proxy.org',
+    }),
+  }, async () => {
+    const response = createResponse();
+    await handleGetAppUpdateCacheStatus({
+      query: { assetId: TEST_ASSET.assetId, filename: TEST_ASSET.filename, retry: '1' },
+    }, response);
+
+    assert.equal(clearedId, TEST_ASSET.assetId);
+    assert.equal(response.body.status, 'preparing');
+    assert.equal(response.body.upstreamSource, 'mirror:gh-proxy.org');
   });
 });

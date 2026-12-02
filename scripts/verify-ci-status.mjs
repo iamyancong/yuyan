@@ -60,7 +60,7 @@ export async function fetchWorkflowRuns({ repo, targetSha, token, fetchFn = fetc
  * 校验目标 Commit SHA 的 CI 门禁状态。
  * @param {object} options
  * @param {string} [options.targetSha] 待验证的 Git SHA
- * @param {string} [options.repo] GitHub 仓库名称（例如 "ycwang-dev/yuyan"）
+ * @param {string} [options.repo] GitHub 仓库名称（例如 "iamyancong/yuyan"）
  * @param {string} [options.token] GitHub Token
  * @param {number} [options.maxWaitSeconds=1800] 最长等待时间（秒，默认 30 分钟）
  * @param {number} [options.pollIntervalMs=15000] 轮询间隔（毫秒，默认 15 秒）
@@ -70,7 +70,7 @@ export async function fetchWorkflowRuns({ repo, targetSha, token, fetchFn = fetc
  */
 export async function verifyCiStatus({
   targetSha = process.env.TARGET_SHA || process.env.GITHUB_SHA || getGitSha(),
-  repo = process.env.GITHUB_REPOSITORY || 'ycwang-dev/yuyan',
+  repo = process.env.GITHUB_REPOSITORY || 'iamyancong/yuyan',
   token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN,
   maxWaitSeconds = parseInt(process.env.MAX_WAIT_SECONDS || '1800', 10),
   pollIntervalMs = 15000,

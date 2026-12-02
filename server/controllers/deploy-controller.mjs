@@ -131,6 +131,7 @@ import {
   saveNginxInstanceArchiveToPath,
   syncTargetNginxSite,
 } from '../services/nginx-runtime-service.mjs';
+import { APP_UPDATE_GITHUB_REPO } from '../config/constants.mjs';
 import {
   buildPublishedAssetUrl,
   getManifestAsset,
@@ -208,7 +209,7 @@ import {
 } from '../services/remote-fs-service.mjs';
 
 /** GitHub 托管仓库名（主库或 Fork 库） */
-const GITHUB_REPO = process.env.GITHUB_REPOSITORY || 'ycwang-dev/yuyan';
+const GITHUB_REPO = APP_UPDATE_GITHUB_REPO;
 
 /** 发布任务停止错误 */
 class DeployStoppedError extends Error {
@@ -2344,12 +2345,13 @@ function buildClientCacheStatus(status, cacheStatusUrl) {
     retryCount: status.retryCount,
     error: status.error,
     etag: status.etag,
+    upstreamSource: status.upstreamSource || '',
     statusUrl: cacheStatusUrl,
   };
 }
 
 /**
- * 自动更新版本检测（统一通过服务端环境变量 GITHUB_TOKEN 代理访问 GitHub API）
+ * 自动更新版本检测（统一通过服务端代理访问 GitHub API，支持短 TTL/ETag 缓存与手动强制刷新）
  */
 export async function handleCheckAppUpdate(req, res) {
   const {
@@ -2359,6 +2361,7 @@ export async function handleCheckAppUpdate(req, res) {
     channel = 'stable',
     cacheAware = '0',
     updaterCapable = '0',
+    forceRefresh = '0',
   } = req.query;
   if (!currentVersion) {
     return sendError(res, new Error('缺少必要参数 currentVersion'), 400);
@@ -2438,7 +2441,9 @@ export async function handleCheckAppUpdate(req, res) {
       return res.json({ hasUpdate: false, message: '已是最新版本' });
     }
 
-    const data = await fetchGithubAppReleases();
+    const data = await fetchGithubAppReleases({
+      forceRefresh: String(forceRefresh) === '1',
+    });
 
     if (!Array.isArray(data) || data.length === 0) {
       return res.json({ hasUpdate: false, message: '暂无版本发布信息' });
@@ -2481,6 +2486,7 @@ export async function handleCheckAppUpdate(req, res) {
       const cacheAsset = mapGithubAssetToCacheAsset(targetAsset);
       const urls = buildGithubUpdateAssetUrls(cacheAsset, String(cacheAware) === '1');
       const cacheStatus = await updateAssetCacheManager.ensureCached(cacheAsset);
+      const resolvedEtag = cacheStatus.etag || (cacheAsset.sha256 ? `"sha256-${cacheAsset.sha256}"` : '');
 
       res.json({
         hasUpdate: true,
@@ -2493,9 +2499,9 @@ export async function handleCheckAppUpdate(req, res) {
         filename: cacheAsset.filename,
         assetId: cacheAsset.assetId,
         size: Number(targetAsset.size || 0),
-        sha256: String(targetAsset.digest || '').replace(/^sha256:/, ''),
+        sha256: cacheAsset.sha256,
         signature: updaterSignature,
-        etag: '',
+        etag: resolvedEtag,
         channel: normalizedChannel,
         target,
         source: 'github-release',
@@ -2614,6 +2620,9 @@ export async function handleGetAppUpdateCacheStatus(req, res) {
       assetId: req.query.assetId,
       filename: req.query.filename,
     });
+    if (String(req.query.retry || '') === '1') {
+      updateAssetCacheManager.clearFailureCooldown(asset.assetId);
+    }
     const status = await updateAssetCacheManager.ensureCached(asset);
     const urls = buildGithubUpdateAssetUrls(asset, true);
     res.setHeader('Cache-Control', 'no-store');

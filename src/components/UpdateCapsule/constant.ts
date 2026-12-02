@@ -5,15 +5,40 @@ import {
   ThunderboltOutlined,
   WarningOutlined,
 } from '@ant-design/icons-vue';
+import type { UpdateStatus } from './updatePolicy';
 
-/** 更新状态枚举 */
-export type UpdateStatus = 'idle' | 'preparing' | 'downloading' | 'paused' | 'completed' | 'installing' | 'error';
+export type { UpdateStatus } from './updatePolicy';
+export {
+  AUTO_CHECK_INTERVAL_MS,
+  CACHE_STATUS_MAX_ERRORS,
+  CACHE_STATUS_POLL_INTERVAL_MS,
+  CACHE_STATUS_TIMEOUT_MS,
+  INITIAL_CHECK_DELAY_MS,
+  INSTALL_REVALIDATION_FRESH_MS,
+  INSTALL_SOFT_REVALIDATION_TIMEOUT_MS,
+  INTRANET_CHECK_TIMEOUT_MS,
+  NATIVE_TASK_RELEASE_INTERVAL_MS,
+  NATIVE_TASK_RELEASE_MAX_ATTEMPTS,
+  ONLINE_RECOVERY_CHECK_COOLDOWN_MS,
+  PROGRESS_POLL_INTERVAL_MS,
+  PUBLIC_CHECK_TIMEOUT_MS,
+  SILENT_RETRY_DELAYS_MS,
+  UPDATE_CHECK_TIMEOUT_MS,
+  WAKE_CHECK_COOLDOWN_MS,
+  buildPublicFallbackDownloadUrl,
+  formatCapsuleProgressLabel,
+  formatTransferSpeed,
+  formatVersion,
+  parseInstallErrorKind,
+  shouldShowUpdateCapsule,
+  shouldSkipInstallRevalidation,
+} from './updatePolicy';
 
 /** 更新状态详情 */
 export interface UpdateState {
   /** 当前状态 */
   status: UpdateStatus;
-  /** 下载进度 (0-100) */
+  /** 下载或准备进度 (0-100) */
   progress: number;
   /** 错误信息 */
   error: string | null;
@@ -21,7 +46,7 @@ export interface UpdateState {
   downloadedBytes: number;
   /** 文件总字节数 */
   totalBytes: number | null;
-  /** 当前平均下载速度 */
+  /** 当前下载速率（字节/秒） */
   bytesPerSecond: number;
   /** 预计剩余秒数 */
   remainingSeconds: number | null;
@@ -29,6 +54,8 @@ export interface UpdateState {
   resumable: boolean;
   /** 已自动重试次数 */
   retryCount: number;
+  /** 当前传输来源标识（内网/镜像/直链） */
+  source?: string | null;
 }
 
 /** 各状态下的胶囊展示配置 */
@@ -88,30 +115,3 @@ export const STATUS_CONFIG_MAP: Record<UpdateStatus, CapsuleConfig> = {
     className: 'status-error',
   },
 };
-
-/** 自动更新检测轮询间隔（毫秒） */
-export const AUTO_CHECK_INTERVAL_MS = 15 * 60 * 1000;
-
-/** 首次启动延迟检测（毫秒） */
-export const INITIAL_CHECK_DELAY_MS = 2000;
-
-/** 下载进度轮询间隔（毫秒） */
-export const PROGRESS_POLL_INTERVAL_MS = 1000;
-
-/** 内网更新缓存状态轮询间隔（毫秒） */
-export const CACHE_STATUS_POLL_INTERVAL_MS = 2000;
-
-/** 单次服务器缓存准备的最长静默等待时间（毫秒） */
-export const CACHE_STATUS_TIMEOUT_MS = 10 * 60 * 1000;
-
-/** 缓存状态接口连续失败上限 */
-export const CACHE_STATUS_MAX_ERRORS = 5;
-
-/** 等待旧原生下载任务释放的轮询间隔（毫秒） */
-export const NATIVE_TASK_RELEASE_INTERVAL_MS = 100;
-
-/** 等待旧原生下载任务释放的最大次数 */
-export const NATIVE_TASK_RELEASE_MAX_ATTEMPTS = 100;
-
-/** 检查更新接口看门狗超时时间（毫秒） */
-export const UPDATE_CHECK_TIMEOUT_MS = 15_000;

@@ -43,7 +43,7 @@ const emit = defineEmits<{
 const { isLoggedIn, userName, userAvatar, logout, authLoading } = useAuth();
 const { isDark } = useTheme();
 const { syncing, confirmSyncData } = useDataSync();
-const { hasUpdate, handleCheckUpdateClick } = useAppUpdate();
+const { capsuleVisible, handleCheckUpdateClick } = useAppUpdate();
 
 /** 退出当前登录账号。 */
 const handleLogout = async () => {
@@ -54,7 +54,7 @@ const handleLogout = async () => {
 <template>
   <a-layout-header class="yuyan-layout-header" :class="{ 'is-dark': isDark }">
     <div class="yuyan-layout-header-left" :class="{ 'has-notice': !isTauriClient }">
-      <UpdateCapsule v-if="isTauriClient && hasUpdate" />
+      <UpdateCapsule v-if="isTauriClient && capsuleVisible" />
       <!-- <NoticeCapsule v-if="!isTauriClient" /> -->
     </div>
 

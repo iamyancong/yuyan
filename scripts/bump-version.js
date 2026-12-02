@@ -52,13 +52,47 @@ export function calculateNextVersion({ baseVersion, bumpType = 'patch' }) {
   }
 }
 
+/** 更新说明展示的最大条目数量，保证客户端 Popover 简洁可读。 */
+const MAX_RELEASE_NOTE_ITEMS = 12;
+
+/** Conventional Commits 类型到用户可读中文标签的映射。 */
+const COMMIT_TYPE_LABELS = {
+  feat: '新功能',
+  fix: '修复',
+  perf: '性能优化',
+  refactor: '体验优化',
+};
+
+/**
+ * 从 GitHub Releases 列表中找出已发布（非草稿）的最大语义化版本号。
+ * 忽略未发布的 draft Release，避免历史草稿排在列表首位导致版本号回退并覆写已有正式版。
+ * @param {object[]} releases - GitHub Releases 列表
+ * @returns {string} 最大语义化版本号，无匹配时返回 "0.0.0"
+ */
+export function findLatestPublishedVersion(releases) {
+  if (!Array.isArray(releases)) return '0.0.0';
+  let latestVersion = '0.0.0';
+  for (const rel of releases) {
+    if (!rel || rel.draft) continue;
+    const tag = String(rel.tag_name || '').trim();
+    const match = tag.match(/^v?(\d+\.\d+\.\d+)$/);
+    if (!match) continue;
+    const candidate = match[1];
+    if (compareSemVer(candidate, latestVersion) > 0) {
+      latestVersion = candidate;
+    }
+  }
+  return latestVersion;
+}
+
 /**
  * 从 GitHub Releases API 获取仓库最新的正式语义化版本号。
+ * 拉取失败时立即抛错终止，绝不静默退回 "0.0.0" 造成覆写已有发布版本。
  * @param {object} options
- * @param {string} options.repo 仓库名称（例如 "ycwang-dev/yuyan"）
+ * @param {string} options.repo 仓库名称（例如 "iamyancong/yuyan"）
  * @param {string} [options.token] GitHub Token
  * @param {typeof fetch} [options.fetchFn=fetch]
- * @returns {Promise<string>} 最新版本号，未找到则返回 "0.0.0"
+ * @returns {Promise<string>} 最新正式版本号，仓库尚无发布时返回 "0.0.0"
  */
 export async function fetchLatestReleaseVersion({ repo, token, fetchFn = fetch }) {
   const headers = {
@@ -70,37 +104,71 @@ export async function fetchLatestReleaseVersion({ repo, token, fetchFn = fetch }
     headers.Authorization = `Bearer ${token.trim()}`;
   }
 
-  try {
-    const res = await fetchFn(`https://api.github.com/repos/${repo}/releases`, { headers });
-    if (!res.ok) {
-      console.warn(`[bump-version] 无法拉取 releases 列表: HTTP ${res.status} ${res.statusText}`);
-      return '0.0.0';
-    }
-    const releases = await res.json();
-    if (Array.isArray(releases)) {
-      for (const rel of releases) {
-        const tag = rel.tag_name || '';
-        // 只匹配标准语义化版本 tag，如 v1.2.3 或 1.2.3
-        const match = tag.match(/^v?(\d+\.\d+\.\d+)$/);
-        if (match) {
-          return match[1];
-        }
-      }
-    }
-  } catch (err) {
-    console.warn(`[bump-version] 获取 releases 出现网络异常: ${err.message}`);
+  const res = await fetchFn(`https://api.github.com/repos/${repo}/releases?per_page=100`, { headers });
+  if (!res.ok) {
+    throw new Error(`无法拉取 ${repo} Releases 列表: HTTP ${res.status} ${res.statusText || ''}`.trim());
   }
-  return '0.0.0';
+  const releases = await res.json();
+  return findLatestPublishedVersion(releases);
 }
 
 /**
- * 提取自上一个 Release Tag 以来的 Git 提交记录，用于生成 Release Notes。
+ * 将一组 Git 提交标题整理为面向桌面端用户的中文更新说明。
+ * 过滤工程类（chore/ci/docs/style/test/build）、合并提交与 release bump，保证胶囊弹窗整洁易读。
+ * @param {string[]} commitSubjects - 提交标题列表（通常由新到旧）
+ * @param {string} [version] - 目标版本号（可选，用于回退文案）
+ * @returns {string} 格式化后的中文变更说明
+ */
+export function formatReleaseNotesFromCommits(commitSubjects, version = '') {
+  const fallback = version ? `• 雨燕 v${String(version).replace(/^v/, '')} 日常功能优化与稳定性提升` : '• 日常功能优化与稳定性提升';
+  if (!Array.isArray(commitSubjects) || commitSubjects.length === 0) {
+    return fallback;
+  }
+
+  const seen = new Set();
+  const formatted = [];
+  for (const rawSubject of commitSubjects) {
+    const subject = String(rawSubject ?? '').trim();
+    if (!subject) continue;
+    if (/^Merge\b/i.test(subject)) continue;
+    if (/\[skip ci\]/i.test(subject)) continue;
+    if (/^chore\(release\):/i.test(subject)) continue;
+    if (/^(?:chore|ci|docs|style|test|build)(?:\([^)]*\))?:/i.test(subject)) continue;
+
+    const match = subject.match(/^([a-z]+)(?:\(([^)]+)\))?!?:\s*(.+)$/i);
+    let item;
+    if (match) {
+      const type = match[1].toLowerCase();
+      const description = match[3].trim();
+      const label = COMMIT_TYPE_LABELS[type];
+      if (!label || !description) continue;
+      item = `• [${label}] ${description}`;
+    } else {
+      item = `• ${subject}`;
+    }
+
+    if (seen.has(item)) continue;
+    seen.add(item);
+    formatted.push(item);
+  }
+
+  if (formatted.length === 0) return fallback;
+  const visible = formatted.slice(0, MAX_RELEASE_NOTE_ITEMS);
+  if (formatted.length > MAX_RELEASE_NOTE_ITEMS) {
+    visible.push(`• 其余 ${formatted.length - MAX_RELEASE_NOTE_ITEMS} 项更新请查看 GitHub Release`);
+  }
+  return visible.join('\n');
+}
+
+/**
+ * 提取自上一个 Release Tag 以来的 Git 提交记录，用于生成面向客户端与 Release 的中文更新说明。
  * @param {object} [options]
  * @param {string} [options.prevTag] 上一个 Git Tag
  * @param {string} [options.customNotes] 用户手动指定的补充说明
- * @returns {string} 格式化后的 Markdown 变更日志
+ * @param {string} [options.version] 目标版本号
+ * @returns {string} 格式化后的变更日志
  */
-export function getGitChangelog({ prevTag, customNotes } = {}) {
+export function getGitChangelog({ prevTag, customNotes, version = '' } = {}) {
   const notes = [];
   if (customNotes && customNotes.trim() !== '') {
     notes.push(customNotes.trim(), '');
@@ -116,29 +184,22 @@ export function getGitChangelog({ prevTag, customNotes } = {}) {
         range = `${detectedTag}..HEAD`;
       }
     } catch {
-      range = '-n 15 HEAD';
+      range = '-n 20 HEAD';
     }
   }
 
   try {
-    const gitLogCmd = range.startsWith('-n')
-      ? `git log ${range} --no-merges --pretty=format:"* %s (%h)"`
-      : `git log ${range} --no-merges --pretty=format:"* %s (%h)"`;
-    const commits = execSync(gitLogCmd, { encoding: 'utf8' })
-      .split('\n')
+    const gitLogCmd = `git log ${range} --no-merges --pretty=format:"%s"`;
+    const subjects = execSync(gitLogCmd, { encoding: 'utf8' })
+      .split(/\r?\n/)
       .map((s) => s.trim())
-      .filter((s) => s && !s.includes('chore(release): bump version'));
-
-    if (commits.length > 0) {
-      notes.push('### 变更内容 (Commits)', ...commits);
-    } else {
-      notes.push('### 变更内容', '* 日常功能优化与稳定性提升');
-    }
+      .filter(Boolean);
+    notes.push(formatReleaseNotesFromCommits(subjects, version));
   } catch {
-    notes.push('### 变更内容', '* 桌面端功能优化与依赖更新');
+    notes.push('• 桌面端功能优化与稳定性提升');
   }
 
-  return notes.join('\n');
+  return notes.join('\n').trim();
 }
 
 /**
@@ -162,7 +223,7 @@ export async function resolveReleasePlan({
   dryRun = process.env.DRY_RUN === 'true',
   prerelease = process.env.PRERELEASE === 'true',
   customNotes = process.env.CUSTOM_NOTES || '',
-  repo = process.env.GITHUB_REPOSITORY || 'ycwang-dev/yuyan',
+  repo = process.env.GITHUB_REPOSITORY || 'iamyancong/yuyan',
   token = process.env.GITHUB_TOKEN,
   fetchFn = fetch,
 } = {}) {
@@ -171,7 +232,7 @@ export async function resolveReleasePlan({
     const rawTag = githubRef.replace('refs/tags/', '');
     const version = rawTag.replace(/^v/, '');
     console.log(`[bump-version] 由 Tag (${rawTag}) 触发，直接使用版本号: ${version}`);
-    const releaseNotes = getGitChangelog({ customNotes });
+    const releaseNotes = getGitChangelog({ customNotes, version });
     return {
       version,
       tag: `v${version}`,
@@ -202,7 +263,7 @@ export async function resolveReleasePlan({
     console.log(`[bump-version] ⚠️ 当前处于 dry-run 预览模式，不会真正创建 Release 或推送 commit。`);
   }
 
-  const releaseNotes = getGitChangelog({ customNotes });
+  const releaseNotes = getGitChangelog({ customNotes, version: targetVersion });
 
   return {
     version: targetVersion,

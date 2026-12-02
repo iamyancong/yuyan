@@ -3,22 +3,34 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import axios from 'axios';
-import { APP_UPDATE_CACHE_DIR } from '../config/constants.mjs';
+import {
+  APP_UPDATE_CACHE_DIR,
+  APP_UPDATE_GITHUB_REPO,
+  APP_UPDATE_MIRROR_URLS,
+  APP_UPDATE_UPSTREAM_CONNECT_TIMEOUT_MS,
+  APP_UPDATE_UPSTREAM_STALL_TIMEOUT_MS,
+} from '../config/constants.mjs';
 
 /** 更新包最小有效体积，避免把错误页或截断响应当作安装包。 */
 const MIN_UPDATE_ASSET_SIZE = 1024 * 1024;
 
-/** 更新包后台预下载最大自动重试次数。 */
+/** 更新包后台预下载最大自动重试次数（官方直连兜底）。 */
 const MAX_PRELOAD_RETRIES = 3;
+
+/** 加速镜像单源最大续传重试次数，避免慢源长时间拖延回退直连。 */
+const MAX_MIRROR_RETRIES = 1;
+
+/** 加速镜像建连超时上限（毫秒）。 */
+const MIRROR_CONNECT_TIMEOUT_CAP_MS = 12_000;
+
+/** 仅允许对官方 GitHub 域名拼装加速镜像前缀。 */
+const GITHUB_ORIGIN_PREFIX = 'https://github.com/';
 
 /** 预下载失败后的冷却时间。 */
 const PRELOAD_FAILURE_COOLDOWN_MS = 30_000;
 
 /** 旧版本缓存清理的保护期：最近 1 小时内写入过的文件不删，避免误删刚按需缓存、仍在下发的安装包。 */
 const CACHE_PRUNE_MIN_AGE_MS = 60 * 60_000;
-
-/** GitHub Release Asset 下载超时。 */
-const PRELOAD_REQUEST_TIMEOUT_MS = 5 * 60_000;
 
 /**
  * 等待指定毫秒数。
@@ -51,12 +63,17 @@ export function normalizeUpdateAsset(asset = {}) {
     .trim()
     .replace(/^sha256:/i, '')
     .toLowerCase();
+  const rawBrowserDownloadUrl = String(asset.browserDownloadUrl ?? asset.browser_download_url ?? '').trim();
+  const browserDownloadUrl = rawBrowserDownloadUrl.startsWith(GITHUB_ORIGIN_PREFIX)
+    ? rawBrowserDownloadUrl
+    : '';
   return {
     assetId,
     filename,
     size: Number.isSafeInteger(size) && size > 0 ? size : 0,
     sha256: /^[a-f0-9]{64}$/.test(digest) ? digest : '',
     etag: String(asset.etag || '').trim(),
+    ...(browserDownloadUrl ? { browserDownloadUrl } : {}),
   };
 }
 
@@ -153,9 +170,21 @@ export class UpdateAssetCacheManager {
   constructor(options = {}) {
     this.cacheDir = options.cacheDir || APP_UPDATE_CACHE_DIR;
     this.downloadClient = options.downloadClient || ((config) => axios(config));
-    this.githubRepo = options.githubRepo || process.env.GITHUB_REPOSITORY || 'ycwang-dev/yuyan';
+    this.githubRepo = options.githubRepo || APP_UPDATE_GITHUB_REPO;
     this.getGithubToken = options.getGithubToken || (() => String(process.env.GITHUB_TOKEN || '').trim());
+    this.mirrorPrefixes = Array.isArray(options.mirrorPrefixes)
+      ? options.mirrorPrefixes
+      : APP_UPDATE_MIRROR_URLS;
+    this.connectTimeoutMs = Number.isFinite(options.connectTimeoutMs)
+      ? Math.max(100, options.connectTimeoutMs)
+      : APP_UPDATE_UPSTREAM_CONNECT_TIMEOUT_MS;
+    this.stallTimeoutMs = Number.isFinite(options.stallTimeoutMs)
+      ? Math.max(100, options.stallTimeoutMs)
+      : APP_UPDATE_UPSTREAM_STALL_TIMEOUT_MS;
     this.maxRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : MAX_PRELOAD_RETRIES;
+    this.retryDelayBaseMs = Number.isFinite(options.retryDelayBaseMs)
+      ? Math.max(0, options.retryDelayBaseMs)
+      : 1000;
     this.failureCooldownMs = Number.isFinite(options.failureCooldownMs)
       ? options.failureCooldownMs
       : PRELOAD_FAILURE_COOLDOWN_MS;
@@ -163,12 +192,14 @@ export class UpdateAssetCacheManager {
     this.knownAssets = new Map();
     this.failures = new Map();
     this.validatedFiles = new Map();
+    this.readyBySha256 = new Map();
+    this.assetSources = new Map();
   }
 
   /**
    * 合并并保存可信资源元数据。
    * @param {object} asset - 资源元数据
-   * @returns {{ assetId: string, filename: string, size: number, sha256: string, etag: string }} 合并结果
+   * @returns {{ assetId: string, filename: string, size: number, sha256: string, etag: string, browserDownloadUrl?: string }} 合并结果
    */
   registerAsset(asset) {
     const normalized = normalizeUpdateAsset(asset);
@@ -176,12 +207,14 @@ export class UpdateAssetCacheManager {
     if (previous && previous.filename !== normalized.filename) {
       throw new Error('更新资源 ID 与文件名不一致');
     }
+    const browserDownloadUrl = normalized.browserDownloadUrl || previous?.browserDownloadUrl || '';
     const merged = {
       ...previous,
       ...normalized,
       size: normalized.size || previous?.size || 0,
       sha256: normalized.sha256 || previous?.sha256 || '',
       etag: normalized.etag || previous?.etag || '',
+      ...(browserDownloadUrl ? { browserDownloadUrl } : {}),
     };
     this.knownAssets.set(merged.assetId, merged);
     return merged;
@@ -292,8 +325,110 @@ export class UpdateAssetCacheManager {
       retryCount: Number(task.retryCount || 0),
       error: task.error || null,
       etag: task.asset.etag || '',
+      upstreamSource: task.upstreamSource || '',
       updatedAt: task.updatedAt || new Date().toISOString(),
     };
+  }
+
+  /**
+   * 清除指定资源的失败冷却，允许用户主动点击重试后立即重新回源。
+   * @param {string | number} assetId - 资源 ID
+   */
+  clearFailureCooldown(assetId) {
+    const normalizedId = String(assetId || '').trim();
+    if (normalizedId) this.failures.delete(normalizedId);
+  }
+
+  /**
+   * 构造资源的「加速镜像优先（不带 Token）+ GitHub API 直连兜底（带 Token）」回源候选列表。
+   * @param {object} asset - 规范化资源元数据
+   * @returns {Array<{ url: string, isMirror: boolean, sendToken: boolean, label: string }>} 候选回源列表
+   */
+  buildUpstreamCandidates(asset) {
+    const candidates = [];
+    const browserDownloadUrl = String(asset.browserDownloadUrl || '').trim();
+    if (browserDownloadUrl.startsWith(GITHUB_ORIGIN_PREFIX) && Array.isArray(this.mirrorPrefixes)) {
+      for (const mirror of this.mirrorPrefixes) {
+        const trimmed = String(mirror || '').trim();
+        if (!trimmed.startsWith('https://')) continue;
+        const normalizedMirror = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+        const candidateUrl = `${normalizedMirror}${browserDownloadUrl}`;
+        try {
+          const parsed = new URL(candidateUrl);
+          if (parsed.protocol !== 'https:') continue;
+          if (!candidates.some((item) => item.url === candidateUrl)) {
+            candidates.push({
+              url: candidateUrl,
+              isMirror: true,
+              sendToken: false,
+              label: `mirror:${parsed.host}`,
+            });
+          }
+        } catch {
+          // 跳过非法镜像地址
+        }
+      }
+    }
+
+    candidates.push({
+      url: `https://api.github.com/repos/${this.githubRepo}/releases/assets/${asset.assetId}`,
+      isMirror: false,
+      sendToken: true,
+      label: 'direct:api.github.com',
+    });
+    return candidates;
+  }
+
+  /**
+   * 尝试按 SHA-256 复用本地已校验的同内容缓存文件，避免同版本重复资产二次回源。
+   * @param {object} asset - 目标资源元数据
+   * @returns {Promise<{ reused: boolean, size: number }>} 复用结果
+   */
+  async tryReuseBySha256(asset) {
+    if (!asset.sha256) return { reused: false, size: 0 };
+    const { cachePath } = this.getPaths(asset);
+
+    const candidateSources = [];
+    const indexed = this.readyBySha256.get(asset.sha256);
+    if (indexed?.cachePath && indexed.cachePath !== cachePath) {
+      candidateSources.push(indexed.cachePath);
+    }
+    for (const known of this.knownAssets.values()) {
+      if (known.assetId === asset.assetId || known.sha256 !== asset.sha256) continue;
+      const sourcePath = this.getPaths(known).cachePath;
+      if (sourcePath !== cachePath && !candidateSources.includes(sourcePath)) {
+        candidateSources.push(sourcePath);
+      }
+    }
+
+    for (const sourcePath of candidateSources) {
+      const sourceValidation = await this.validateFile(sourcePath, asset);
+      if (!sourceValidation.valid) continue;
+
+      await fs.mkdir(this.cacheDir, { recursive: true });
+      const tempPath = `${cachePath}.dedup.${process.pid}.${Date.now()}.tmp`;
+      try {
+        try {
+          await fs.link(sourcePath, tempPath);
+        } catch {
+          await fs.copyFile(sourcePath, tempPath);
+        }
+        await fs.rm(cachePath, { force: true });
+        await fs.rename(tempPath, cachePath);
+        this.readyBySha256.set(asset.sha256, {
+          cachePath,
+          assetId: asset.assetId,
+          filename: asset.filename,
+        });
+        this.assetSources.set(asset.assetId, 'cache-dedup');
+        console.log(`[Update Cache] 命中同 SHA-256 本地缓存秒级复用: ${asset.filename} <- ${path.basename(sourcePath)}`);
+        return { reused: true, size: sourceValidation.size };
+      } catch (error) {
+        await fs.rm(tempPath, { force: true });
+        console.warn(`[Update Cache] 本地同摘要复用失败，将回退网络预热: ${error.message || error}`);
+      }
+    }
+    return { reused: false, size: 0 };
   }
 
   /**
@@ -309,6 +444,13 @@ export class UpdateAssetCacheManager {
     const { cachePath } = this.getPaths(normalized);
     const validation = await this.validateFile(cachePath, normalized);
     if (validation.valid) {
+      if (normalized.sha256) {
+        this.readyBySha256.set(normalized.sha256, {
+          cachePath,
+          assetId: normalized.assetId,
+          filename: normalized.filename,
+        });
+      }
       return this.snapshotTask({
         status: 'ready',
         asset: normalized,
@@ -317,6 +459,7 @@ export class UpdateAssetCacheManager {
         bytesPerSecond: 0,
         retryCount: 0,
         error: null,
+        upstreamSource: this.assetSources.get(normalized.assetId) || 'cache',
       });
     }
     if (validation.size > 0) {
@@ -367,6 +510,21 @@ export class UpdateAssetCacheManager {
     const existingTask = this.activeTasks.get(normalized.assetId);
     if (existingTask) return this.snapshotTask(existingTask);
 
+    const dedup = await this.tryReuseBySha256(normalized);
+    if (dedup.reused) {
+      this.failures.delete(normalized.assetId);
+      return this.snapshotTask({
+        status: 'ready',
+        asset: normalized,
+        downloadedBytes: dedup.size,
+        totalBytes: dedup.size,
+        bytesPerSecond: 0,
+        retryCount: 0,
+        error: null,
+        upstreamSource: 'cache-dedup',
+      });
+    }
+
     const task = {
       status: 'preparing',
       asset: normalized,
@@ -375,6 +533,7 @@ export class UpdateAssetCacheManager {
       bytesPerSecond: 0,
       retryCount: 0,
       error: null,
+      upstreamSource: '',
       updatedAt: new Date().toISOString(),
       controller: new AbortController(),
       source: null,
@@ -435,7 +594,7 @@ export class UpdateAssetCacheManager {
   }
 
   /**
-   * 执行带断点续传与指数退避的预下载。
+   * 执行带多源加速回退、断点续传、流式 Stall 看门狗与指数退避的预下载。
    * @param {object} task - 内部任务
    * @returns {Promise<void>} 下载完成
    */
@@ -443,103 +602,177 @@ export class UpdateAssetCacheManager {
     await fs.mkdir(this.cacheDir, { recursive: true });
     const { cachePath, partialPath, etagPath } = this.getPaths(task.asset);
     const token = this.getGithubToken();
-    const url = `https://api.github.com/repos/${this.githubRepo}/releases/assets/${task.asset.assetId}`;
-    console.log(`[Update Cache] 开始后台预下载: ${task.asset.assetId} -> ${cachePath}`);
+    const candidates = this.buildUpstreamCandidates(task.asset);
+    const candidateErrors = [];
+    console.log(
+      `[Update Cache] 开始后台预下载: ${task.asset.assetId} (${candidates.map((item) => item.label).join(' -> ')}) -> ${cachePath}`
+    );
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
-      if (task.controller.signal.aborted) throw new Error('更新资源预下载已中断');
-      task.retryCount = attempt;
-      task.error = null;
-      task.updatedAt = new Date().toISOString();
-      try {
-        const partialSize = await fs.stat(partialPath).then((stats) => stats.size).catch(() => 0);
-        if (task.asset.size > 0 && partialSize > task.asset.size) {
-          await fs.rm(partialPath, { force: true });
-          await fs.rm(etagPath, { force: true });
-        }
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
+      const candidate = candidates[candidateIndex];
+      const maxAttempts = candidate.isMirror
+        ? Math.min(this.maxRetries, MAX_MIRROR_RETRIES)
+        : this.maxRetries;
+      task.upstreamSource = candidate.label;
 
-        const currentSize = await fs.stat(partialPath).then((stats) => stats.size).catch(() => 0);
-        if (currentSize > 0 && task.asset.size > 0 && currentSize === task.asset.size) {
-          const existingValidation = await this.validateFile(partialPath, task.asset);
-          if (existingValidation.valid) {
-            await fs.rename(partialPath, cachePath);
-            await fs.rm(etagPath, { force: true });
-            task.downloadedBytes = existingValidation.size;
-            task.totalBytes = existingValidation.size;
-            return;
-          }
-          await fs.rm(partialPath, { force: true });
-          await fs.rm(etagPath, { force: true });
-        }
-
-        await this.downloadAttempt(task, url, partialPath, etagPath, token);
-        const validation = await this.validateFile(partialPath, task.asset);
-        if (!validation.valid) {
-          if (task.asset.size > 0 && validation.size < task.asset.size) {
-            throw new Error(`更新包下载不完整：${validation.size}/${task.asset.size}`);
-          }
-          await fs.rm(partialPath, { force: true });
-          await fs.rm(etagPath, { force: true });
-          throw new Error(validation.error || '更新包校验失败');
-        }
-
-        await fs.rm(cachePath, { force: true });
-        await fs.rename(partialPath, cachePath);
+      if (candidateIndex > 0) {
+        // 切换回源节点时清除上游 ETag，避免跨节点 If-Range 格式差异导致 412/整包重来异常
         await fs.rm(etagPath, { force: true });
-        task.downloadedBytes = validation.size;
-        task.totalBytes = validation.size;
-        console.log(`[Update Cache] 资源预下载完成: ${cachePath}`);
-        return;
-      } catch (error) {
+      }
+
+      for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
         if (task.controller.signal.aborted) throw new Error('更新资源预下载已中断');
-        task.error = error.message || String(error);
+        task.retryCount = attempt;
+        task.error = null;
         task.updatedAt = new Date().toISOString();
-        if (attempt >= this.maxRetries) throw error;
-        await delay(2 ** (attempt + 1) * 1000);
+        try {
+          const partialSize = await fs.stat(partialPath).then((stats) => stats.size).catch(() => 0);
+          if (task.asset.size > 0 && partialSize > task.asset.size) {
+            await fs.rm(partialPath, { force: true });
+            await fs.rm(etagPath, { force: true });
+          }
+
+          const currentSize = await fs.stat(partialPath).then((stats) => stats.size).catch(() => 0);
+          if (currentSize > 0 && task.asset.size > 0 && currentSize === task.asset.size) {
+            const existingValidation = await this.validateFile(partialPath, task.asset);
+            if (existingValidation.valid) {
+              await fs.rename(partialPath, cachePath);
+              await fs.rm(etagPath, { force: true });
+              task.downloadedBytes = existingValidation.size;
+              task.totalBytes = existingValidation.size;
+              if (task.asset.sha256) {
+                this.readyBySha256.set(task.asset.sha256, {
+                  cachePath,
+                  assetId: task.asset.assetId,
+                  filename: task.asset.filename,
+                });
+              }
+              return;
+            }
+            await fs.rm(partialPath, { force: true });
+            await fs.rm(etagPath, { force: true });
+          }
+
+          await this.downloadAttempt(task, candidate, partialPath, etagPath, token);
+          const validation = await this.validateFile(partialPath, task.asset);
+          if (!validation.valid) {
+            if (task.asset.size > 0 && validation.size < task.asset.size) {
+              throw new Error(`更新包下载不完整：${validation.size}/${task.asset.size}`);
+            }
+            await fs.rm(partialPath, { force: true });
+            await fs.rm(etagPath, { force: true });
+            throw new Error(validation.error || '更新包校验失败');
+          }
+
+          await fs.rm(cachePath, { force: true });
+          await fs.rename(partialPath, cachePath);
+          await fs.rm(etagPath, { force: true });
+          task.downloadedBytes = validation.size;
+          task.totalBytes = validation.size;
+          if (task.asset.sha256) {
+            this.readyBySha256.set(task.asset.sha256, {
+              cachePath,
+              assetId: task.asset.assetId,
+              filename: task.asset.filename,
+            });
+          }
+          this.assetSources.set(task.asset.assetId, candidate.label);
+          console.log(`[Update Cache] 资源预下载完成 (${candidate.label}): ${cachePath}`);
+          return;
+        } catch (error) {
+          if (task.controller.signal.aborted) throw new Error('更新资源预下载已中断');
+          const message = error?.message || String(error);
+          task.error = message;
+          task.updatedAt = new Date().toISOString();
+          if (attempt < maxAttempts) {
+            const waitMs = this.retryDelayBaseMs > 0 ? 2 ** (attempt + 1) * this.retryDelayBaseMs : 0;
+            if (waitMs > 0) await delay(waitMs);
+            continue;
+          }
+          candidateErrors.push(`${candidate.label} -> ${message}`);
+          if (candidateIndex + 1 < candidates.length) {
+            console.warn(
+              `[Update Cache] 回源节点 ${candidate.label} 失败 (${message})，自动切换下一个节点 ${candidates[candidateIndex + 1].label}`
+            );
+          }
+        }
       }
     }
+
+    throw new Error(`所有回源节点均下载失败：${candidateErrors.join('；')}`);
   }
 
   /**
-   * 执行一次 GitHub Release Asset 分段下载。
+   * 执行一次带建连超时与流式 Stall 看门狗的分段下载。
    * @param {object} task - 内部任务
-   * @param {string} url - GitHub Asset API 地址
+   * @param {{ url: string, isMirror: boolean, sendToken: boolean, label: string }} candidate - 当前回源节点
    * @param {string} partialPath - 临时文件路径
    * @param {string} etagPath - ETag 记录路径
-   * @param {string} token - GitHub Token
+   * @param {string} token - GitHub Token（仅在 sendToken 为 true 时发送）
    * @returns {Promise<void>} 本次响应写入完成
    */
-  async downloadAttempt(task, url, partialPath, etagPath, token) {
+  async downloadAttempt(task, candidate, partialPath, etagPath, token) {
     const offset = await fs.stat(partialPath).then((stats) => stats.size).catch(() => 0);
     const storedEtag = await fs.readFile(etagPath, 'utf8').then((value) => value.trim()).catch(() => '');
     const headers = {
       'User-Agent': 'yuyan-app',
       'Accept': 'application/octet-stream',
     };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (candidate.sendToken && token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     if (offset > 0) {
       headers.Range = `bytes=${offset}-`;
       const ifRange = storedEtag || task.asset.etag;
       if (ifRange) headers['If-Range'] = ifRange;
     }
 
-    const response = await this.downloadClient({
-      method: 'get',
-      url,
-      responseType: 'stream',
-      headers,
-      timeout: PRELOAD_REQUEST_TIMEOUT_MS,
-      signal: task.controller.signal,
-      validateStatus: (status) => status === 200 || status === 206,
-    });
+    const attemptController = new AbortController();
+    const forwardParentAbort = () => attemptController.abort('parent aborted');
+    if (task.controller.signal.aborted) {
+      attemptController.abort('parent aborted');
+    } else {
+      task.controller.signal.addEventListener('abort', forwardParentAbort, { once: true });
+    }
+
+    const connectTimeoutMs = candidate.isMirror
+      ? Math.min(this.connectTimeoutMs, MIRROR_CONNECT_TIMEOUT_CAP_MS)
+      : this.connectTimeoutMs;
+    let connectTimedOut = false;
+    const connectTimer = setTimeout(() => {
+      connectTimedOut = true;
+      attemptController.abort('connect timeout');
+    }, connectTimeoutMs);
+
+    let response;
+    try {
+      response = await this.downloadClient({
+        method: 'get',
+        url: candidate.url,
+        responseType: 'stream',
+        headers,
+        signal: attemptController.signal,
+        validateStatus: (status) => status === 200 || status === 206,
+      });
+    } catch (error) {
+      if (connectTimedOut && !task.controller.signal.aborted) {
+        throw new Error(`连接更新源 ${candidate.label} 超时 (${Math.round(connectTimeoutMs / 1000)}s)`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(connectTimer);
+    }
+
     const status = Number(response.status);
     if (status !== 200 && status !== 206) {
-      throw new Error(`GitHub 更新资源响应异常: ${status}`);
+      task.controller.signal.removeEventListener('abort', forwardParentAbort);
+      throw new Error(`更新源 ${candidate.label} 响应异常: ${status}`);
     }
 
     const contentRange = parseUpdateContentRange(response.headers?.['content-range']);
     if (status === 206 && (!contentRange || contentRange.start !== offset)) {
-      throw new Error('GitHub 更新资源续传位置不一致');
+      task.controller.signal.removeEventListener('abort', forwardParentAbort);
+      throw new Error('更新资源续传位置不一致');
     }
     const writeOffset = status === 206 ? offset : 0;
     const responseLength = Number(response.headers?.['content-length'] || 0);
@@ -562,11 +795,15 @@ export class UpdateAssetCacheManager {
     task.writer = writer;
 
     /** 中断当前源流和文件写入流。 */
-    const abortTransfer = () => {
-      source.destroy?.(new Error('更新资源预下载已中断'));
-      writer.destroy?.(new Error('更新资源预下载已中断'));
+    const abortTransfer = (reason) => {
+      const error = reason instanceof Error ? reason : new Error(String(reason || '更新资源预下载已中断'));
+      source.destroy?.(error);
+      writer.destroy?.(error);
     };
-    task.controller.signal.addEventListener('abort', abortTransfer, { once: true });
+    const onAttemptAbort = () => abortTransfer('更新资源预下载已中断');
+    attemptController.signal.addEventListener('abort', onAttemptAbort, { once: true });
+
+    let stallTimer = null;
     try {
       await new Promise((resolve, reject) => {
         let settled = false;
@@ -574,10 +811,25 @@ export class UpdateAssetCacheManager {
         const finish = (error) => {
           if (settled) return;
           settled = true;
+          if (stallTimer) clearTimeout(stallTimer);
           if (error) reject(error);
           else resolve();
         };
+        /** 刷新数据流空闲看门狗，长时间无新数据块立即断流以便续传或切源。 */
+        const armStallWatchdog = () => {
+          if (stallTimer) clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            const stallError = new Error(
+              `连续 ${Math.max(1, Math.round(this.stallTimeoutMs / 1000))} 秒未收到更新数据 (${candidate.label})，已中断`
+            );
+            abortTransfer(stallError);
+            finish(stallError);
+          }, this.stallTimeoutMs);
+        };
+
+        armStallWatchdog();
         source.on('data', (chunk) => {
+          armStallWatchdog();
           task.downloadedBytes += chunk.length;
           const elapsedSeconds = Math.max(1, Math.floor((Date.now() - sessionStartedAt) / 1000));
           task.bytesPerSecond = Math.floor((task.downloadedBytes - sessionStartBytes) / elapsedSeconds);
@@ -589,7 +841,9 @@ export class UpdateAssetCacheManager {
         source.pipe(writer);
       });
     } finally {
-      task.controller.signal.removeEventListener('abort', abortTransfer);
+      if (stallTimer) clearTimeout(stallTimer);
+      attemptController.signal.removeEventListener('abort', onAttemptAbort);
+      task.controller.signal.removeEventListener('abort', forwardParentAbort);
       task.source = null;
       task.writer = null;
     }
@@ -636,6 +890,9 @@ export class UpdateAssetCacheManager {
         if (now - stats.mtimeMs < minAgeMs) continue;
         await fs.rm(filePath, { force: true });
         this.validatedFiles.delete(filePath);
+        for (const [sha, entryRef] of this.readyBySha256.entries()) {
+          if (entryRef.cachePath === filePath) this.readyBySha256.delete(sha);
+        }
         result.removed.push(entry.name);
       } catch (error) {
         result.failed.push(entry.name);

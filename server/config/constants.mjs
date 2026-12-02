@@ -99,6 +99,67 @@ export const APP_UPDATE_DIR = process.env.APP_UPDATE_DIR || path.join(DEPLOY_DAT
 export const APP_UPDATE_CACHE_DIR = process.env.APP_UPDATE_CACHE_DIR
   || path.join(DEPLOY_DATA_DIR, 'app-update-cache');
 
+/** 雨燕桌面端 GitHub 托管仓库名。 */
+export const APP_UPDATE_GITHUB_REPO = String(process.env.GITHUB_REPOSITORY || 'iamyancong/yuyan').trim()
+  || 'iamyancong/yuyan';
+
+/** 未显式配置时默认启用的 GitHub 加速镜像前缀（公开仓库回源加速）。 */
+const DEFAULT_APP_UPDATE_MIRROR_URLS = ['https://gh-proxy.org/'];
+
+/**
+ * 解析服务端更新回源加速镜像前缀列表。
+ * @description 显式设为 none/off/direct 时禁用镜像；仅接受 https:// 前缀并自动补齐尾斜杠与去重。
+ * @param {string | undefined} raw - 环境变量原始值
+ * @returns {string[]} 规范化后的 HTTPS 镜像前缀列表
+ */
+export function parseAppUpdateMirrorUrls(raw) {
+  const normalizedRaw = String(raw ?? '').trim();
+  if (!normalizedRaw) return [...DEFAULT_APP_UPDATE_MIRROR_URLS];
+  if (['none', 'off', 'direct'].includes(normalizedRaw.toLowerCase())) return [];
+
+  const result = [];
+  for (const entry of normalizedRaw.split(/[,;\n]/)) {
+    const trimmed = entry.trim();
+    if (!trimmed || !trimmed.startsWith('https://')) continue;
+    const candidate = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:') continue;
+    } catch {
+      continue;
+    }
+    if (!result.includes(candidate)) result.push(candidate);
+  }
+  return result;
+}
+
+/** 服务端回源 GitHub Release 资源时的加速镜像前缀列表。 */
+export const APP_UPDATE_MIRROR_URLS = parseAppUpdateMirrorUrls(process.env.APP_UPDATE_MIRROR_URLS);
+
+/** GitHub Releases 元数据内存短缓存有效期（毫秒）。 */
+export const APP_UPDATE_RELEASES_CACHE_TTL_MS = Math.max(
+  5_000,
+  Number(process.env.APP_UPDATE_RELEASES_CACHE_TTL_MS) || 60_000
+);
+
+/** 服务端主动预热更新包的最大并发数（避免多大包同时挤占出口带宽）。 */
+export const APP_UPDATE_PRELOAD_CONCURRENCY = Math.min(
+  4,
+  Math.max(1, Number(process.env.APP_UPDATE_PRELOAD_CONCURRENCY) || 2)
+);
+
+/** 服务端回源建连与响应头超时（毫秒）。 */
+export const APP_UPDATE_UPSTREAM_CONNECT_TIMEOUT_MS = Math.max(
+  3_000,
+  Number(process.env.APP_UPDATE_UPSTREAM_CONNECT_TIMEOUT_MS) || 15_000
+);
+
+/** 服务端流式回源数据空闲（Stall）断流超时（毫秒）。 */
+export const APP_UPDATE_UPSTREAM_STALL_TIMEOUT_MS = Math.max(
+  10_000,
+  Number(process.env.APP_UPDATE_UPSTREAM_STALL_TIMEOUT_MS) || 45_000
+);
+
 /** 主动检查并预热 GitHub Release 的间隔。 */
 export const APP_UPDATE_PRELOAD_INTERVAL_MS = Math.max(
   60_000,

@@ -7,6 +7,9 @@ import {
   parseSemVer,
   compareSemVer,
   calculateNextVersion,
+  findLatestPublishedVersion,
+  fetchLatestReleaseVersion,
+  formatReleaseNotesFromCommits,
   parseArgs,
   resolveReleasePlan,
 } from './bump-version.js';
@@ -99,4 +102,47 @@ test('resolveReleasePlan: 工作流触发时比对线上与本地并计算下一
   assert.equal(plan.dry_run, true);
 
   fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+test('findLatestPublishedVersion: 过滤 draft 草稿并跨乱序列表取最大正式 SemVer', () => {
+  const latest = findLatestPublishedVersion([
+    { tag_name: 'v9.9.9', draft: true },
+    { tag_name: 'v1.3.20', draft: false },
+    { tag_name: 'v1.3.28', draft: false },
+    { tag_name: 'v1.3.25', draft: false },
+  ]);
+  assert.equal(latest, '1.3.28');
+});
+
+test('fetchLatestReleaseVersion: 拉取 GitHub Releases 失败时立即抛错终止，不静默回退 0.0.0', async () => {
+  await assert.rejects(
+    () => fetchLatestReleaseVersion({
+      repo: 'iamyancong/yuyan',
+      fetchFn: async () => ({ ok: false, status: 502, statusText: 'Bad Gateway' }),
+    }),
+    /HTTP 502/
+  );
+});
+
+test('formatReleaseNotesFromCommits: 过滤工程类提交并生成面向胶囊弹窗的中文标签列表', () => {
+  const notes = formatReleaseNotesFromCommits([
+    'chore(release): bump version to 1.3.29 [skip ci]',
+    'Merge branch main',
+    'docs: 更新 README',
+    'test: 补充单测',
+    'feat(update): 应用内更新支持多源加速回退',
+    'fix(update): 修复 macOS 覆盖安装前停机时序',
+    'perf(update): 内网更新元数据增加 ETag 缓存',
+    'refactor(update): 优化手动检查更新胶囊实时进度展示',
+  ], '1.3.29');
+
+  assert.equal(
+    notes,
+    [
+      '• [新功能] 应用内更新支持多源加速回退',
+      '• [修复] 修复 macOS 覆盖安装前停机时序',
+      '• [性能优化] 内网更新元数据增加 ETag 缓存',
+      '• [体验优化] 优化手动检查更新胶囊实时进度展示',
+    ].join('\n')
+  );
 });
