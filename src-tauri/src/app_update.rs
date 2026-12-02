@@ -1128,7 +1128,10 @@ pub async fn check_public_app_update(
         let manifest: serde_json::Value = match serde_json::from_str(&body_text) {
             Ok(json) => json,
             Err(error) => {
-                errors.push(format!("{} -> 解析 latest.json 失败: {error}", candidate.label));
+                errors.push(format!(
+                    "{} -> 解析 latest.json 失败: {error}",
+                    candidate.label
+                ));
                 continue;
             }
         };
@@ -1185,10 +1188,7 @@ pub async fn check_public_app_update(
         let parsed_download = match reqwest::Url::parse(&download_url) {
             Ok(url) if is_allowed_public_download_url(&url) => url,
             _ => {
-                errors.push(format!(
-                    "{} -> 清单资产下载地址不受信任",
-                    candidate.label
-                ));
+                errors.push(format!("{} -> 清单资产下载地址不受信任", candidate.label));
                 continue;
             }
         };
@@ -1356,7 +1356,10 @@ async fn download_update(
         }
     }
 
-    Err(format!("所有更新下载源均失败：{}", source_errors.join("；")))
+    Err(format!(
+        "所有更新下载源均失败：{}",
+        source_errors.join("；")
+    ))
 }
 
 /** 根据最近 2 秒滑动窗口计算平滑瞬时吞吐（字节/秒）。 */
@@ -1376,10 +1379,7 @@ fn compute_window_speed(samples: &mut VecDeque<(Instant, u64)>, now: Instant, by
     if elapsed_ms < 200 {
         return 0;
     }
-    bytes
-        .saturating_sub(first_bytes)
-        .saturating_mul(1000)
-        / elapsed_ms
+    bytes.saturating_sub(first_bytes).saturating_mul(1000) / elapsed_ms
 }
 
 /** 执行支持 Range、If-Range、滑动窗口速率、实时推送与指数退避重试的流式下载。 */
@@ -1455,19 +1455,19 @@ async fn download_to_partial(
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
                 .and_then(parse_content_range);
-            let (write_offset, total_length, resumable) =
-                if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                    let (range_start, total) = content_range
-                        .ok_or_else(|| "续传响应缺少有效 Content-Range".to_string())?;
-                    if range_start != offset {
-                        return Err(format!(
-                            "续传位置不一致，期望从 {offset} 字节开始，服务器从 {range_start} 字节开始"
-                        ));
-                    }
-                    (offset, Some(total), true)
-                } else {
-                    (0, response.content_length().or(expected_size), false)
-                };
+            let is_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+            let (write_offset, total_length, resumable) = if is_partial {
+                let (range_start, total) =
+                    content_range.ok_or_else(|| "续传响应缺少有效 Content-Range".to_string())?;
+                if range_start != offset {
+                    return Err(format!(
+                        "续传位置不一致，期望从 {offset} 字节开始，服务器从 {range_start} 字节开始"
+                    ));
+                }
+                (offset, Some(total), true)
+            } else {
+                (0, response.content_length().or(expected_size), false)
+            };
 
             let mut options = tokio::fs::OpenOptions::new();
             options.create(true).write(true);
@@ -1979,8 +1979,8 @@ pub async fn install_app_update(
     let read_path = expected_path.clone();
     let verify_sig = expected_signature.clone();
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let data = std::fs::read(&read_path)
-            .map_err(|error| format!("读取签名更新资源失败: {error}"))?;
+        let data =
+            std::fs::read(&read_path).map_err(|error| format!("读取签名更新资源失败: {error}"))?;
         verify_update_signature(&data, &verify_sig)?;
         Ok(data)
     })
@@ -2214,7 +2214,9 @@ mod tests {
         assert_eq!(parse_mirror_prefixes(None), vec!["https://gh-proxy.org/"]);
         assert!(parse_mirror_prefixes(Some("none")).is_empty());
         assert_eq!(
-            parse_mirror_prefixes(Some("https://m1.example.com, http://bad.example.com, https://m1.example.com/")),
+            parse_mirror_prefixes(Some(
+                "https://m1.example.com, http://bad.example.com, https://m1.example.com/"
+            )),
             vec!["https://m1.example.com/".to_string()]
         );
 
@@ -2249,17 +2251,32 @@ mod tests {
         assert_eq!(manifest_candidates.len(), 2);
         assert!(manifest_candidates[0].is_mirror);
         assert!(!manifest_candidates[1].is_mirror);
-        assert_eq!(manifest_attempt_timeout(true, 12_000), Duration::from_secs(5));
-        assert_eq!(manifest_attempt_timeout(false, 12_000), Duration::from_secs(12));
+        assert_eq!(
+            manifest_attempt_timeout(true, 12_000),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            manifest_attempt_timeout(false, 12_000),
+            Duration::from_secs(12)
+        );
     }
 
     /** 验证语义版本号比较（供公网版本判断与启动自动清理旧缓存使用）。 */
     #[test]
     fn compares_semver_versions_correctly() {
-        assert_eq!(compare_semver("1.3.29", "1.3.28"), Some(CmpOrdering::Greater));
-        assert_eq!(compare_semver("v1.3.28", "1.3.28"), Some(CmpOrdering::Equal));
+        assert_eq!(
+            compare_semver("1.3.29", "1.3.28"),
+            Some(CmpOrdering::Greater)
+        );
+        assert_eq!(
+            compare_semver("v1.3.28", "1.3.28"),
+            Some(CmpOrdering::Equal)
+        );
         assert_eq!(compare_semver("1.3.27", "1.3.28"), Some(CmpOrdering::Less));
-        assert_eq!(compare_semver("1.3.29", "1.3.29-beta.1"), Some(CmpOrdering::Greater));
+        assert_eq!(
+            compare_semver("1.3.29", "1.3.29-beta.1"),
+            Some(CmpOrdering::Greater)
+        );
         assert_eq!(compare_semver("invalid", "1.3.28"), None);
     }
 
@@ -2303,14 +2320,7 @@ mod tests {
             Some("signed-updater".to_string()),
             Some("intranet:192.168.167.8".to_string()),
         );
-        manager.set_download_progress(
-            420,
-            Some(1000),
-            100,
-            true,
-            1,
-            Some("mirror:gh-proxy.org"),
-        );
+        manager.set_download_progress(420, Some(1000), 100, true, 1, Some("mirror:gh-proxy.org"));
         let downloading = manager.snapshot();
         assert_eq!(downloading.status, "downloading");
         assert_eq!(downloading.progress, 42);

@@ -80,7 +80,9 @@ pub fn terminate_unix_process_tree(root_pid: u32, force: bool) {
     }
 
     let group_pid = format!("-{root_pid}");
-    let _ = Command::new("/bin/kill").args([signal, &group_pid]).output();
+    let _ = Command::new("/bin/kill")
+        .args([signal, &group_pid])
+        .output();
     let _ = Command::new("/bin/kill")
         .args([signal, &root_pid.to_string()])
         .output();
@@ -198,8 +200,12 @@ $procs = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath } | Se
 if ($null -eq $procs) { '[]' } else { @($procs) | ConvertTo-Json -Compress -Depth 2 }
 "#;
         let mut cmd = Command::new("powershell.exe");
-        cmd.creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        cmd.creation_flags(CREATE_NO_WINDOW).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ]);
         let output = cmd
             .output()
             .map_err(|error| format!("查询本机进程列表失败: {error}"))?;
