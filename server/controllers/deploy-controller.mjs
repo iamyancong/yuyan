@@ -314,6 +314,7 @@ function serializeDeployTask(task, options = {}) {
   const stats = deployTaskScheduler.getStats();
   // 非流式快照只带最近若干条事件（#61），完整过程由流式订阅按 afterSeq 续传，避免整份日志发两遍
   const eventTail = getTaskEventTail(task, options.eventTail ?? DEFAULT_SNAPSHOT_EVENT_TAIL);
+  const latestStage = task.latestStageEvent || findLatestStageEvent(task.events);
   return {
     taskId: task.persistentId,
     targetId: task.targetId,
@@ -321,6 +322,8 @@ function serializeDeployTask(task, options = {}) {
     operator: task.operator,
     startedAt: task.startedAt,
     currentStage: task.currentStage,
+    percent: Number(latestStage?.percent ?? 0),
+    stageMessage: String(latestStage?.message || ''),
     queued: Boolean(task.queued || task.currentStage === 'queued'),
     queuePosition: Number(task.queuePosition || 0),
     queueReason: task.queued || task.currentStage === 'queued' ? task.queueReason || 'slot' : '',
@@ -352,6 +355,8 @@ function serializeIdleDeployTask(targetId) {
     operator: '',
     startedAt: '',
     currentStage: '',
+    percent: 0,
+    stageMessage: '',
     queued: false,
     queuePosition: 0,
     queuedCount: stats.queuedCount,
@@ -445,7 +450,14 @@ function createProgressEmitter(task) {
       return write({ type: 'result', data });
     },
     error(message, stage = '', extra = {}) {
-      return write({ type: 'error', stage, message, ...(extra?.code ? { code: extra.code } : {}), ...(extra?.failure ? { failure: extra.failure } : {}) });
+      return write({
+        type: 'error',
+        stage,
+        message,
+        ...(extra?.code ? { code: extra.code } : {}),
+        ...(extra?.failure ? { failure: extra.failure } : {}),
+        ...(extra?.recordId ? { recordId: Number(extra.recordId) } : {}),
+      });
     },
   };
 }
@@ -623,8 +635,15 @@ function startDeployTask(task, runner, emit) {
         failedTask.failureCode = error.code;
         failedTask.failure = error.toJSON();
       }
-      if (!hasTaskErrorEvent(failedTask)) emit.error(failedTask.error, failedTask.currentStage, getSshFailureEventExtra(error));
       const failedRecord = error?.deployRecord || null;
+      if (!hasTaskErrorEvent(failedTask)) {
+        const sshExtra = getSshFailureEventExtra(error);
+        emit.error(failedTask.error, failedTask.currentStage, {
+          ...sshExtra,
+          ...(error?.code && !sshExtra?.code ? { code: error.code } : {}),
+          ...(failedRecord?.id ? { recordId: Number(failedRecord.id) } : {}),
+        });
+      }
       await updatePersistentDeployTask(failedTask.persistentId, {
         status: 'failed',
         error: failedTask.error,
@@ -784,7 +803,11 @@ function sendError(res, error, status = 500) {
       : (Number.isInteger(error?.status) ? error.status : status);
     const payload = { success: false, error: message };
     if (typeof error?.code === 'string' && error.code) payload.code = error.code;
-    if (error?.details && typeof error.details === 'object') payload.details = error.details;
+    const details = error?.details && typeof error.details === 'object' ? { ...error.details } : {};
+    if (error?.deployRecord?.id && !details.recordId) {
+      details.recordId = Number(error.deployRecord.id);
+    }
+    if (Object.keys(details).length > 0) payload.details = details;
     res.status(responseStatus).json(payload);
   }
 }
@@ -2117,6 +2140,16 @@ export async function handleGetTargetDeployProgress(req, res) {
     const target = await getTarget(targetId);
     if (!target) {
       sendError(res, new Error('部署目标不存在'), 404);
+      return;
+    }
+    const centralOperations = await listActiveCentralDeployOperations().catch(() => []);
+    const activeSnapshots = mergeDeployRuntimeSnapshots({
+      targetIds: [targetId],
+      inMemorySnapshots: [],
+      centralOperations,
+    });
+    if (activeSnapshots.length > 0) {
+      res.json({ success: true, data: activeSnapshots[0] });
       return;
     }
     res.json({ success: true, data: serializeIdleDeployTask(targetId) });

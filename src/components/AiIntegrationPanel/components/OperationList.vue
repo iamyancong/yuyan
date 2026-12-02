@@ -32,7 +32,10 @@ const getExecutionReport = (operation: AgentOperation) => operation.result?.exec
     <article v-for="item in operations" :key="item.id" class="ai-operation-item">
       <div class="ai-operation-item__head">
         <strong>{{ item.approvalSummary?.title || item.toolName }}</strong>
-        <a-tag :color="AGENT_STATUS_META[item.status].color">{{ AGENT_STATUS_META[item.status].label }}</a-tag>
+        <div class="ai-operation-item__tags">
+          <a-tag v-if="item.approvalSummary?.productionApprovalRequired" color="red">生产回滚</a-tag>
+          <a-tag :color="AGENT_STATUS_META[item.status].color">{{ AGENT_STATUS_META[item.status].label }}</a-tag>
+        </div>
       </div>
       <div class="ai-operation-item__meta">
         {{ item.client }} · {{ AGENT_RISK_LABELS[item.riskLevel] }} · {{ item.executionScope === 'local' ? '本机执行' : '中央执行' }} · {{ formatAgentOperationTime(item.updatedAt) }}

@@ -640,14 +640,36 @@
   border: 1px solid color-mix(in srgb, var(--ai-border) 82%, transparent);
   border-radius: 8px;
 
-  > span {
-    overflow: hidden;
-    color: var(--text-color);
-    font-size: 10px;
-    font-weight: 620;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .ai-account-policy-tool__copy {
+    display: grid;
+    min-width: 0;
+    gap: 1px;
+
+    span {
+      overflow: hidden;
+      color: var(--text-color);
+      font-size: 10px;
+      font-weight: 620;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    small {
+      overflow: hidden;
+      color: var(--ai-muted);
+      font-size: 9px;
+      line-height: 12px;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   }
+}
+
+.ai-operation-item__tags {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
 }
 
 .ai-audit-statuses {

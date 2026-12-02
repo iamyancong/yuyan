@@ -496,6 +496,54 @@ export function getCurrentRecordIdsByTarget(db, targetIds) {
 }
 
 /**
+ * 批量获取部署目标当前线上成功版本的摘要信息。
+ * @param {DatabaseSync} db - SQLite 数据库实例
+ * @param {number[]} targetIds - 部署目标 ID 列表
+ * @returns {Map<number, {recordId: number, commitSha: string, commitMessage: string, branch: string, action: string, operator: string, finishedAt: string, verifyStatus: string|null}>} 目标当前版本映射
+ */
+export function getCurrentVersionsByTarget(db, targetIds) {
+  const result = new Map();
+  const ids = Array.from(new Set((targetIds || []).map(normalizeRecordId).filter(Boolean)));
+  if (!ids.length) return result;
+
+  const BATCH_SIZE = 500;
+  let stmt = null;
+  let stmtSize = 0;
+  for (let offset = 0; offset < ids.length; offset += BATCH_SIZE) {
+    const chunk = ids.slice(offset, offset + BATCH_SIZE);
+    if (!stmt || stmtSize !== chunk.length) {
+      stmt = db.prepare(
+        `SELECT *
+         FROM (
+           SELECT r.*,
+                  ROW_NUMBER() OVER (PARTITION BY r.target_id ORDER BY r.started_at DESC, r.id DESC) AS rn
+           FROM deploy_records r
+           WHERE r.status = 'success' AND r.target_id IN (${chunk.map(() => '?').join(',')})
+         )
+         WHERE rn = 1`
+      );
+      stmtSize = chunk.length;
+    }
+    stmt.all(...chunk).forEach((row) => {
+      const mapped = mapRecord(row, { includeLogs: false });
+      if (!mapped?.id) return;
+      const effective = resolveEffectiveCommitSnapshot(db, mapped);
+      result.set(Number(row.target_id), {
+        recordId: Number(mapped.id),
+        commitSha: effective.commitSha || mapped.commitSha || '',
+        commitMessage: mapped.commitMessage || effective.commitMessage || '',
+        branch: mapped.branch || '',
+        action: mapped.action || 'deploy',
+        operator: mapped.operator || '',
+        finishedAt: mapped.finishedAt || mapped.startedAt || '',
+        verifyStatus: mapped.verifyStatus ?? null,
+      });
+    });
+  }
+  return result;
+}
+
+/**
  * 获取存在的发布记录 ID 集合。
  * @param {DatabaseSync} db - SQLite 数据库实例
  * @param {number[]} recordIds - 发布记录 ID 列表
@@ -3415,9 +3463,24 @@ export async function listTargets(query = {}) {
     whereParts.push('t.project_type = ?');
     queryParams.push(projectType);
   }
+  const envName = String(query.envName || '').trim();
+  if (envName) {
+    whereParts.push('LOWER(t.env_name) LIKE LOWER(?)');
+    queryParams.push(`%${envName}%`);
+  }
   if (whereParts.length) sql += ` WHERE ${whereParts.join(' AND ')}`;
   sql += ' ORDER BY t.updated_at DESC, t.id DESC';
-  return db.prepare(sql).all(...queryParams).map(mapTarget);
+  const targets = db.prepare(sql).all(...queryParams).map(mapTarget);
+  const includeCurrentVersion = query.includeCurrentVersion === true
+    || query.includeCurrentVersion === '1'
+    || query.includeCurrentVersion === 'true';
+  if (includeCurrentVersion && targets.length) {
+    const versionMap = getCurrentVersionsByTarget(db, targets.map((item) => item.id));
+    targets.forEach((item) => {
+      item.currentVersion = versionMap.get(Number(item.id)) || null;
+    });
+  }
+  return targets;
 }
 
 /**

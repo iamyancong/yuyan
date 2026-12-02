@@ -7,8 +7,10 @@ import crypto from 'node:crypto';
 
 const SENSITIVE_KEY_PATTERN = /(?:authorization|credential|password|passphrase|private.?key|secret|token)/i;
 const SENSITIVE_TEXT_PATTERNS = [
-  [/\b(Bearer|Private-Token|X-Deploy-Token)\s*[:=]?\s*[^\s,;]+/gi, '$1 ***'],
-  [/([?&](?:token|access_token|private_token|password)=)[^&\s]+/gi, '$1***'],
+  [/\b(Authorization['"]?\s*[:=]\s*['"]?(?:Bearer|Basic|Token)\s+|(?:Bearer|Private-Token|X-GitLab-Token|X-Deploy-Token)(?:['"]?\s*[:=]\s*['"]?|\s+['"]?))[^\s,;)\]}>"']+/gi, '$1***'],
+  [/\bglpat-[A-Za-z0-9._-]{4,}/gi, '***'],
+  [/\b([A-Z0-9_]*(?:API_TOKEN|SECRET_KEY|ACCESS_TOKEN|PRIVATE_TOKEN|GITLAB_TOKEN|DEPLOY_TOKEN|SESSION_TOKEN|PASSWORD)=['"]?)[^\s,;)\]}>"']+/g, '$1***'],
+  [/([?&](?:token|access_token|private_token|password)=)[^&#\s)\]}>"']+/gi, '$1***'],
   [/(https?:\/\/)[^/@\s]+:[^/@\s]+@/gi, '$1***:***@'],
   [/-----BEGIN [^-]+ PRIVATE KEY-----[\s\S]*?-----END [^-]+ PRIVATE KEY-----/gi, '[PRIVATE KEY REDACTED]'],
 ];

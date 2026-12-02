@@ -38,8 +38,8 @@ const changeToolApproval = (toolName: string, required: boolean) => {
     <div class="ai-policy-card ai-policy-card--switch">
       <div class="ai-policy-card__copy">
         <strong>普通操作默认直接执行</strong>
-        <small>MCP 安装后，已授权项目的配置、发布和服务操作无需再返回雨燕确认。</small>
-        <small class="ai-policy-card__guard">高危删除始终逐次确认，不受此开关影响。</small>
+        <small>MCP 安装后，已授权项目的配置、发布、非生产回滚与服务操作无需再返回雨燕确认。</small>
+        <small class="ai-policy-card__guard">高危删除与生产环境回滚始终人工确认，不受此开关影响。</small>
       </div>
       <a-switch :checked="policy?.autoApproveGrantedProjects ?? true" @change="(checked: boolean) => emit('change', checked)" />
     </div>
@@ -53,8 +53,11 @@ const changeToolApproval = (toolName: string, required: boolean) => {
         <span>{{ selectedTools.length }} 项需确认</span>
       </div>
       <div class="ai-account-policy-card__tools">
-        <div v-for="option in ACCOUNT_APPROVAL_TOOL_OPTIONS" :key="option.value" class="ai-account-policy-tool">
-          <span>{{ option.label }}</span>
+        <div v-for="option in ACCOUNT_APPROVAL_TOOL_OPTIONS" :key="option.value" class="ai-account-policy-tool" :title="option.hint || option.label">
+          <div class="ai-account-policy-tool__copy">
+            <span>{{ option.label }}</span>
+            <small v-if="option.hint">{{ option.hint }}</small>
+          </div>
           <a-switch
             size="small"
             :checked="isToolApprovalRequired(option.value)"

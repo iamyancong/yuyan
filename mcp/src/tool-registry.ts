@@ -43,14 +43,65 @@ export const YUYAN_TOOL_DEFINITIONS = [
   },
   {
     name: 'yuyan_list_deploy_targets',
-    description: '列出与项目或筛选条件匹配的部署目标，返回脱敏配置与游标，支持 toon 紧凑格式。',
-    schema: z.object({ workspacePath, keyword: z.string().max(200).optional(), projectType: z.enum(['frontend', 'backend']).optional(), cursor, limit, responseLength, format }).strict(),
+    description: '列出当前授权项目匹配的部署目标，支持按环境名称筛选，返回脱敏配置、当前线上版本与游标，支持 toon 紧凑格式。',
+    schema: z.object({
+      workspacePath,
+      keyword: z.string().max(200).optional(),
+      envName: z.string().max(100).optional().describe('可选，按部署环境名称筛选（如 测试、生产、SIT）'),
+      projectType: z.enum(['frontend', 'backend']).optional(),
+      cursor,
+      limit,
+      responseLength,
+      format,
+    }).strict(),
+    readOnly: true,
+  },
+  {
+    name: 'yuyan_list_deploy_environments',
+    description: '列出雨燕中已配置的部署环境脱敏信息（环境名称、网关公开地址、Nacos 地址等），绝不返回 Nacos 凭据，支持 toon 紧凑格式。',
+    schema: z.object({ workspacePath, cursor, limit, responseLength, format }).strict(),
     readOnly: true,
   },
   {
     name: 'yuyan_get_deploy_history',
     description: '查询脱敏发布历史。不会返回 GitLab Token、SSH 凭据或私钥，支持 toon 紧凑格式。',
     schema: z.object({ workspacePath, targetId: z.number().int().positive().optional(), cursor, limit, responseLength, format }).strict(),
+    readOnly: true,
+  },
+  {
+    name: 'yuyan_get_deploy_status',
+    description: '查询部署目标的实时发布状态（不分 MCP 或雨燕界面发起）、最近一条发布记录摘要与下一步建议；targetId、recordId、operationId 至少提供一个。',
+    schema: z.object({
+      workspacePath,
+      targetId: targetId.optional().describe('雨燕部署目标 ID（与 recordId、operationId 三选一）'),
+      recordId: z.number().int().positive().optional().describe('发布记录 ID（与 targetId、operationId 三选一）'),
+      operationId: z.string().uuid().optional().describe('Agent 任务 ID（与 targetId、recordId 三选一）'),
+    }).strict(),
+    readOnly: true,
+  },
+  {
+    name: 'yuyan_get_deploy_record',
+    description: '查询单条发布记录详情、按级别/阶段过滤并脱敏后的日志尾部、errorSummary、共享构建失败诊断与可回滚状态。本次敏感读取会写入本机 HMAC 审计链（不含日志正文）。',
+    schema: z.object({
+      workspacePath,
+      recordId: z.number().int().positive().describe('雨燕发布记录 ID'),
+      logLevel: z.enum(['error', 'warn', 'all']).default('all').describe('日志过滤级别：error（仅错误）、warn（告警与错误）或 all（全部，默认）'),
+      stage: z.string().max(100).optional().describe('可选，按阶段筛选日志（如 clone、install、build、upload、verify）'),
+      tailLines: z.number().int().min(1).max(1000).default(200).describe('返回过滤后日志尾部行数，默认 200，最多 1000'),
+      responseLength,
+    }).strict(),
+    readOnly: true,
+  },
+  {
+    name: 'yuyan_list_target_versions',
+    description: '列出当前授权项目指定目标的当前线上版本、可回滚版本及最近 N 条成功发布记录，用于确认回滚前后的 Commit，支持 toon 紧凑格式。',
+    schema: z.object({
+      workspacePath,
+      targetId,
+      limit: z.number().int().min(1).max(50).default(10).describe('返回最近成功发布的版本条数，默认 10，最多 50'),
+      responseLength,
+      format,
+    }).strict(),
     readOnly: true,
   },
   {
@@ -113,20 +164,32 @@ export const YUYAN_TOOL_DEFINITIONS = [
   },
   {
     name: 'yuyan_preflight_deploy_target',
-    description: '发布前检查目标、分支、Commit、工作区状态、服务器和实际执行位置，不产生外部副作用。',
+    description: '发布前检查工作区状态、Commit、远程分支推送一致性（commit_pushed）、#49 清理门禁（cleanup_gate）、目标空闲状态（target_idle）、当前角色（role）与服务器配置，不产生外部副作用。',
     schema: z.object({ workspacePath, targetId, branch: z.string().max(200).optional() }).strict(),
     readOnly: true,
   },
   {
     name: 'yuyan_deploy_target',
-    description: '发布当前授权项目的指定目标。返回后台 operation，Commit 或项目授权变化会使任务失效。',
-    schema: z.object({ workspacePath, targetId, branch: z.string().max(200).optional(), idempotencyKey }).strict(),
+    description: '发布当前授权项目的指定目标，支持 expectedCommitSha 锁定构建版本并返回实时进度可查的后台 operation；不接受清理确认参数绕过 #49 门禁。',
+    schema: z.object({
+      workspacePath,
+      targetId,
+      branch: z.string().max(200).optional(),
+      expectedCommitSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe('可选，锁定要发布的 Git Commit SHA（7-40 位十六进制）；不传默认锁定本地 HEAD，经用户确认按远程 HEAD 发布时传预检返回的 remoteCommitSha'),
+      idempotencyKey,
+    }).strict(),
     readOnly: false,
   },
   {
     name: 'yuyan_rollback_deployment',
-    description: '回滚当前授权项目的指定发布记录，按雨燕审批策略执行并返回明确执行回执。',
-    schema: z.object({ workspacePath, recordId: z.number().int().positive(), idempotencyKey }).strict(),
+    description: '回滚当前授权项目的指定发布记录，必须传 expectedCurrentCommitSha 校验当前线上版本以防并发覆盖；生产环境强制人工审批，不开放撤销回滚。',
+    schema: z.object({
+      workspacePath,
+      recordId: z.number().int().positive().describe('当前线上可回滚的发布记录 ID（取自 yuyan_list_target_versions 的 currentVersion.recordId）'),
+      expectedCurrentCommitSha: z.string().trim().min(7).max(64).describe('必填，从 yuyan_list_target_versions 获取的当前线上 Commit SHA，不匹配将被拒绝'),
+      reason: z.string().trim().max(500).optional().describe('可选，回滚原因说明，写入审批摘要与审计记录'),
+      idempotencyKey,
+    }).strict(),
     readOnly: false,
   },
   {
@@ -199,8 +262,9 @@ export function createToolResult(data: unknown, outputFormat: 'json' | 'toon' = 
   const report = result?.executionReport && typeof result.executionReport === 'object'
     ? result.executionReport as Record<string, unknown>
     : null;
+  const reportFailed = operation?.status === 'failed' || report?.status === 'failed';
   const text = report?.summary
-    ? `雨燕执行完成：${String(report.summary)}\n执行回执：${JSON.stringify(report, null, 2)}`
+    ? `${reportFailed ? '雨燕执行失败' : '雨燕执行完成'}：${String(report.summary)}\n执行回执：${JSON.stringify(report, null, 2)}`
     : operation?.status === 'pending_approval'
       ? `雨燕已创建高风险待审批任务 ${String(operation.id || '')}，尚未执行。请等待用户在雨燕中确认。`
       : ['queued', 'running'].includes(String(operation?.status || ''))

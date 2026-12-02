@@ -42,6 +42,30 @@ async function runGit(cwd, args, fallback = '') {
   }
 }
 
+/**
+ * 计算本地 HEAD 相对于远程提交的未推送提交数。
+ * @param {string} workspacePath 真实 Git 工作区根目录
+ * @param {string} remoteCommitSha 远程分支 HEAD Commit SHA
+ * @param {string} [branch] 目标分支名（用于兜底比较 origin/<branch>）
+ * @returns {Promise<number|null>} 未推送提交数；无法计算时返回 null
+ */
+export async function countUnpushedCommits(workspacePath, remoteCommitSha = '', branch = '') {
+  if (!workspacePath) return null;
+  const sha = String(remoteCommitSha || '').trim();
+  if (sha && /^[0-9a-f]{7,40}$/i.test(sha)) {
+    const count = await runGit(workspacePath, ['rev-list', '--count', `${sha}..HEAD`]);
+    if (count && /^\d+$/.test(count)) return Number(count);
+  }
+  const safeBranch = String(branch || '').trim();
+  if (safeBranch && !safeBranch.startsWith('-')) {
+    const originCount = await runGit(workspacePath, ['rev-list', '--count', `origin/${safeBranch}..HEAD`]);
+    if (originCount && /^\d+$/.test(originCount)) return Number(originCount);
+  }
+  const upstreamCount = await runGit(workspacePath, ['rev-list', '--count', '@{u}..HEAD']);
+  if (upstreamCount && /^\d+$/.test(upstreamCount)) return Number(upstreamCount);
+  return null;
+}
+
 /** 规范化远程仓库标识，剔除协议、URL 凭据与默认端口，实现 SSH 与 HTTP 智能兼容。 */
 export function normalizeRepositoryUrl(value) {
   let source = String(value || '').trim();

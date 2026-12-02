@@ -4414,7 +4414,7 @@ async function deployTargetInLease(targetId, payload, emit) {
     deployAccess = await effectiveWithSsh(server, async (conn) => resolveDeployRootAccess(conn, server, target, deployUseSudo, log));
 
     if (testHooks?.skipBuild) {
-      commitSha = 'test-sha-123456';
+      commitSha = String(testHooks.commitSha || 'test-sha-123456');
       commitMessage = 'test commit message';
       commitAuthor = 'test-author';
       if (typeof testHooks.prepareArtifacts === 'function') {
@@ -4442,6 +4442,21 @@ async function deployTargetInLease(targetId, payload, emit) {
       commitMessage = gitlabCommitMeta?.message || commitMessage;
       commitAuthor = gitlabCommitMeta?.author || commitAuthor;
       log('success', `代码拉取完成：${commitSha.slice(0, 8)}${commitMessage ? ` ${commitMessage}` : ''}`, 'clone');
+    }
+
+    const expectedCommitSha = String(payload.expectedCommitSha || '').trim();
+    if (expectedCommitSha && !String(commitSha || '').toLowerCase().startsWith(expectedCommitSha.toLowerCase())) {
+      const mismatchMessage = `远程分支 ${branch} 当前 HEAD（${String(commitSha || '').slice(0, 8) || '未知'}）与期望 Commit（${expectedCommitSha.slice(0, 8)}）不一致，已中止发布且未进入构建`;
+      log('error', mismatchMessage, 'clone', '', { code: 'commit_mismatch' });
+      const mismatchError = new Error(mismatchMessage);
+      mismatchError.code = 'commit_mismatch';
+      mismatchError.statusCode = 409;
+      mismatchError.details = {
+        expectedCommitSha,
+        actualCommitSha: commitSha,
+        branch,
+      };
+      throw mismatchError;
     }
     const isBackend = target.projectType === 'backend';
     const jdkEnv = {};
@@ -5271,7 +5286,15 @@ async function deployTargetInLease(targetId, payload, emit) {
     if (pruneResult.deletedRecords > 0) {
       failedRecord = await updateRecord(record.id, { logs });
     }
-    emit?.error(error instanceof Error ? error.message : String(error), currentStage, getSshFailureEventExtra(error));
+    if (error && typeof error === 'object') {
+      error.deployRecord = failedRecord;
+    }
+    const sshExtra = getSshFailureEventExtra(error);
+    emit?.error(error instanceof Error ? error.message : String(error), currentStage, {
+      ...sshExtra,
+      ...(error?.code && !sshExtra?.code ? { code: error.code } : {}),
+      ...(failedRecord?.id ? { recordId: Number(failedRecord.id) } : {}),
+    });
     throw error;
   } finally {
     await fs.rm(path.join(repoDir, '.yuyan.npmrc'), { force: true }).catch(() => {});

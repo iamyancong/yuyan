@@ -16,6 +16,7 @@ import OperationRetentionBar from './components/OperationRetentionBar.vue';
 import IdentityDeviceCard from './components/IdentityDeviceCard.vue';
 import { useAiIntegration } from './hooks/useAiIntegration';
 import { useAiSections } from './hooks/useAiSections';
+import { formatAgentAuditAction, formatAgentAuditMeta } from './constant';
 
 defineOptions({ name: 'AiIntegrationPanel' });
 
@@ -94,7 +95,7 @@ const { isSectionExpanded, toggleSection } = useAiSections();
             </div>
             <ul class="ai-audit-list">
               <li v-for="item in centralAudit?.items.slice(0, 8) || []" :key="`central-${String(item.eventId)}`"><span>账号 · {{ item.action || 'operation' }}</span><small>{{ item.createdAt }}</small></li>
-              <li v-for="item in snapshot?.audit.items.slice(0, 8) || []" :key="String(item.eventId)"><span>{{ item.action }}</span><small>{{ item.toolName || item.client || 'control-plane' }} · {{ item.createdAt }}</small></li>
+              <li v-for="item in snapshot?.audit.items.slice(0, 8) || []" :key="String(item.eventId)"><span>{{ formatAgentAuditAction(item.action) }}</span><small>{{ formatAgentAuditMeta(item) }}</small></li>
             </ul>
           </AiSectionShell>
         </div>

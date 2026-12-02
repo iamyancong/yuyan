@@ -37,6 +37,9 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
   execFileSync('git', ['commit', '-m', 'test'], { cwd: repoDir, windowsHide: true });
   execFileSync('git', ['remote', 'add', 'origin', 'https://git.example.com/team/flow-demo.git'], { cwd: repoDir, windowsHide: true });
 
+  const initialCommitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8', windowsHide: true }).trim();
+  const previousCommitSha = '1111111222222233333334444444555555566666';
+
   let target = null;
   let blockDeploy = false;
   let failDeploy = false;
@@ -45,6 +48,10 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
     const url = new URL(request.url, 'http://127.0.0.1');
     calls.push(`${request.method} ${url.pathname}`);
     response.setHeader('Content-Type', 'application/json');
+    if (request.method === 'GET' && url.pathname.startsWith('/api/v4/projects/')) {
+      response.end(JSON.stringify({ name: 'master', commit: { id: initialCommitSha, title: 'test' } }));
+      return;
+    }
     if (request.method === 'GET' && url.pathname === '/deploy-api/v2/servers') {
       response.end(JSON.stringify({ success: true, data: [{
         id: 1,
@@ -61,8 +68,41 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
       response.end(JSON.stringify({ success: true, data: target ? [target] : [] }));
       return;
     }
+    if (request.method === 'GET' && url.pathname === '/deploy-api/v2/targets/11/deploy-progress') {
+      response.end(JSON.stringify({ success: true, data: { targetId: 11, running: false, events: [] } }));
+      return;
+    }
     if (request.method === 'GET' && url.pathname === '/deploy-api/v2/records/88') {
-      response.end(JSON.stringify({ success: true, data: { id: 88, targetId: 11, projectName: 'flow-demo' } }));
+      response.end(JSON.stringify({
+        success: true,
+        data: {
+          id: 88,
+          targetId: 11,
+          projectName: 'flow-demo',
+          status: 'success',
+          action: 'deploy',
+          commitSha: initialCommitSha,
+          commitMessage: 'test',
+          isCurrentVersion: true,
+          canRollback: true,
+          backupRecordId: 80,
+        },
+      }));
+      return;
+    }
+    if (request.method === 'GET' && url.pathname === '/deploy-api/v2/records/80') {
+      response.end(JSON.stringify({
+        success: true,
+        data: {
+          id: 80,
+          targetId: 11,
+          projectName: 'flow-demo',
+          status: 'success',
+          action: 'deploy',
+          commitSha: previousCommitSha,
+          commitMessage: 'prev release',
+        },
+      }));
       return;
     }
     if (request.method === 'POST' && url.pathname === '/deploy-api/v2/targets') {
@@ -117,6 +157,8 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
   });
   await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
   const port = mockServer.address().port;
+  const previousAllowedGitlabHosts = process.env.YUYAN_ALLOWED_GITLAB_HOSTS;
+  process.env.YUYAN_ALLOWED_GITLAB_HOSTS = `http://127.0.0.1:${port}`;
   process.env.PORT = String(port);
   process.env.YUYAN_AGENT_DB_PATH = path.join(tempRoot, 'agent.sqlite');
   process.env.DEPLOY_SECRET_KEY = 'agent-operation-flow-key';
@@ -130,7 +172,7 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
       centralApiBase: `http://127.0.0.1:${port}`,
       centralAccessToken: 'central-access-token',
       centralAccessExpiresAt: new Date(Date.now() + 60_000).toISOString(),
-      gitlabHost: 'https://git.example.com',
+      gitlabHost: `http://127.0.0.1:${port}`,
       gitlabToken: 'runtime-only-token',
       accountId: 'gitlab:test:101',
       deviceId: '11111111-1111-4111-8111-111111111111',
@@ -188,7 +230,7 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
     assert.equal(deployed.result.executionReport.actor.deviceId, '11111111-1111-4111-8111-111111111111');
 
     for (const [toolName, args, key] of [
-      ['yuyan_rollback_deployment', { recordId: 88 }, 'rollback-flow-0001'],
+      ['yuyan_rollback_deployment', { recordId: 88, expectedCurrentCommitSha: workspace.commitSha, reason: '回归测试回滚' }, 'rollback-flow-0001'],
       ['yuyan_control_service', { targetId: 11, action: 'restart' }, 'control-flow-0001'],
     ]) {
       const operation = await commands.executeAgentTool(toolName, 'codex', { workspacePath: repoDir, ...args, idempotencyKey: key });
@@ -293,6 +335,8 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
     commands.approveAgentOperation(deleteServerOperation.id, 'test-user');
     assert.equal((await waitForOperation(store.getAgentOperation, deleteServerOperation.id)).status, 'succeeded');
   } finally {
+    if (previousAllowedGitlabHosts === undefined) delete process.env.YUYAN_ALLOWED_GITLAB_HOSTS;
+    else process.env.YUYAN_ALLOWED_GITLAB_HOSTS = previousAllowedGitlabHosts;
     store.closeAgentDb();
     mockServer.closeAllConnections?.();
     await new Promise((resolve) => mockServer.close(resolve));

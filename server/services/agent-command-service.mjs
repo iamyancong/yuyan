@@ -9,6 +9,7 @@ import path from 'node:path';
 import { DEPLOY_OPENAPI_DIR, PORT } from '../config/constants.mjs';
 import {
   appendAgentAudit,
+  appendAgentToolReadAudit,
   clearCompletedAgentOperationRecords,
   createAgentOperation,
   createAgentPlan,
@@ -39,6 +40,20 @@ import { AgentError, inspectAgentWorkspace, normalizeRepositoryUrl, requireProje
 import { getAgentRuntimeSettings } from './agent-runtime-service.mjs';
 import { buildBackendArtifactOnDevice } from './backend-runtime-service.mjs';
 import { generateOpenApiFromTargetConfig } from './backend-project-service.mjs';
+import {
+  buildDeployRecordDiagnosis,
+  buildDeployStatusPayload,
+  buildTargetVersionsPayload,
+  checkRemoteBranchCommit,
+  evaluateCleanupGateCheck,
+  filterAndRedactRecordLogs,
+  filterTargetsByEnvName,
+  isProductionEnvironmentName,
+  isTargetWorkspaceMatch,
+  matchesCommitShaPrefix,
+  normalizeTargetWithCurrentVersion,
+  sanitizeDeployEnvironment,
+} from './agent-deploy-helpers.mjs';
 
 const VALID_CLIENTS = new Set(['codex', 'cursor', 'antigravity', 'generic']);
 const VALID_OPERATION_STATUSES = new Set(['pending_approval', 'queued', 'running', 'succeeded', 'failed', 'rejected', 'cancelled', 'expired']);
@@ -126,13 +141,164 @@ async function callYuyanApi(route, options = {}) {
   const body = contentType.includes('application/json') ? await response.json().catch(() => null) : await response.text();
   if (!response.ok) {
     const message = typeof body === 'string' ? body : body?.error?.message || body?.error || body?.message || `雨燕接口返回 HTTP ${response.status}`;
-    const code = response.status === 401 ? 'central_session_required' : response.status === 403 ? 'forbidden_role' : 'yuyan_api_error';
+    const bodyCode = typeof body === 'object' && body ? String(body?.error?.code || body?.code || '').trim() : '';
+    const code = response.status === 401 ? 'central_session_required' : response.status === 403 ? 'forbidden_role' : (bodyCode || 'yuyan_api_error');
+    const extraDetails = {
+      ...(typeof body === 'object' && body?.details && typeof body.details === 'object' ? body.details : {}),
+      ...(typeof body === 'object' && body?.error?.details && typeof body.error.details === 'object' ? body.error.details : {}),
+    };
     throw new AgentError(code, redactAgentText(message), {
       retryable: response.status >= 500,
-      details: { status: response.status },
+      details: { status: response.status, ...extraDetails },
     });
   }
   return { data: body?.data ?? body, executionScope: context.executionScope };
+}
+
+/** 批量追加操作阶段日志，避免构建期间高频写库。 */
+function appendOperationLogsBatch(operationId, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  const current = getAgentOperationInternal(operationId);
+  if (!current) return;
+  const normalized = entries.map((entry) => ({
+    timestamp: String(entry.timestamp || new Date().toISOString()),
+    level: String(entry.level || 'info'),
+    stage: String(entry.stage || ''),
+    ...(entry.source ? { source: String(entry.source) } : {}),
+    message: redactAgentText(entry.message || ''),
+  }));
+  const logs = [...(current.logs || []), ...normalized].slice(-300);
+  updateAgentOperationInternal(operationId, { logs });
+}
+
+/** 以流式方式调用中央前端发布接口，实时回写阶段与关键日志；同时兼容普通 JSON 响应。 */
+async function deployFrontendViaCentral(operation, { targetId, body: bodyPayload }, signal) {
+  const context = resolveApiContext('server');
+  const route = `/deploy-api/targets/${targetId}/deploy?stream=1`.replace(/^\/deploy-api(?=\/|$)/, context.routePrefix);
+  const headers = {
+    Accept: 'application/x-ndjson, application/json',
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${context.settings.centralAccessToken}`,
+    'X-Yuyan-Team-Id': context.settings.teamId,
+    'X-Yuyan-Client': String(operation.client || 'mcp'),
+    'X-GitLab-Token': context.settings.gitlabToken,
+    'X-GitLab-Host': context.settings.gitlabHost,
+  };
+  let response;
+  try {
+    response = await fetch(`${context.baseUrl}${route}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyPayload),
+      signal,
+    });
+  } catch (error) {
+    throw new AgentError('central_unavailable', `中央服务当前不可用：${redactAgentText(error?.message || '网络连接失败')}`, { retryable: true });
+  }
+  const contentType = response.headers.get('content-type') || '';
+  if (!response.ok) {
+    const body = contentType.includes('application/json') ? await response.json().catch(() => null) : await response.text();
+    const message = typeof body === 'string' ? body : body?.error?.message || body?.error || body?.message || `雨燕接口返回 HTTP ${response.status}`;
+    const bodyCode = typeof body === 'object' && body ? String(body?.error?.code || body?.code || '').trim() : '';
+    const code = response.status === 401 ? 'central_session_required' : response.status === 403 ? 'forbidden_role' : (bodyCode || 'yuyan_api_error');
+    const extraDetails = {
+      ...(typeof body === 'object' && body?.details && typeof body.details === 'object' ? body.details : {}),
+      ...(typeof body === 'object' && body?.error?.details && typeof body.error.details === 'object' ? body.error.details : {}),
+    };
+    throw new AgentError(code, redactAgentText(message), {
+      retryable: response.status >= 500,
+      details: { status: response.status, ...extraDetails },
+    });
+  }
+  if (!contentType.includes('application/x-ndjson') || !response.body) {
+    const body = contentType.includes('application/json') ? await response.json().catch(() => null) : await response.text();
+    return body?.data ?? body;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result = null;
+  let streamError = null;
+  let pendingLogs = [];
+  let lastFlushAt = Date.now();
+  const flushLogs = () => {
+    if (!pendingLogs.length) return;
+    appendOperationLogsBatch(operation.id, pendingLogs);
+    pendingLogs = [];
+    lastFlushAt = Date.now();
+  };
+  const consumeLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (event.type === 'stage') {
+      flushLogs();
+      const stageMessage = event.detail ? `${event.message || event.stage}：${event.detail}` : String(event.message || event.stage || '');
+      updateOperationProgress(operation.id, String(event.stage || 'deploy'), Number(event.percent ?? 0), stageMessage);
+      return;
+    }
+    if (event.type === 'log') {
+      const level = String(event.level || 'info');
+      pendingLogs.push({
+        timestamp: event.timestamp,
+        level,
+        stage: event.stage || '',
+        source: event.source || '',
+        message: event.message || '',
+      });
+      if (['error', 'warn', 'success'].includes(level) || pendingLogs.length >= 20 || Date.now() - lastFlushAt >= 250) {
+        flushLogs();
+      }
+      return;
+    }
+    if (event.type === 'result') {
+      flushLogs();
+      result = event.data;
+      return;
+    }
+    if (event.type === 'error') {
+      flushLogs();
+      streamError = event;
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIndex = buffer.indexOf('\n');
+    while (newlineIndex >= 0) {
+      consumeLine(buffer.slice(0, newlineIndex));
+      buffer = buffer.slice(newlineIndex + 1);
+      newlineIndex = buffer.indexOf('\n');
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) consumeLine(buffer);
+  flushLogs();
+
+  if (streamError) {
+    const details = {
+      ...(streamError.recordId ? { recordId: Number(streamError.recordId) } : {}),
+      ...(streamError.stage ? { stage: String(streamError.stage) } : {}),
+      ...(streamError.failure ? { failure: streamError.failure } : {}),
+    };
+    throw new AgentError(
+      String(streamError.code || 'deploy_failed'),
+      redactAgentText(streamError.message || '发布失败'),
+      { details: Object.keys(details).length ? details : undefined }
+    );
+  }
+  if (!result) {
+    throw new AgentError('deploy_stream_incomplete', '中央发布流已结束但未返回最终结果', { retryable: true });
+  }
+  return result;
 }
 
 /** 上传一个中央产物分块。 */
@@ -194,8 +360,13 @@ async function deployBackendViaCentral(operation, payload, target, settings, sig
     stage: (stage, percent, message) => updateOperationProgress(operation.id, stage, Math.min(48, percent), message),
     log: (level, message, stage, source) => appendOperationLog(operation.id, level, message, stage, source),
   });
-  if (payload.commitSha && artifact.commitSha !== payload.commitSha) {
-    throw new AgentError('commit_changed', `设备构建的 Commit ${artifact.commitSha} 与审批绑定 Commit ${payload.commitSha} 不一致`);
+  const lockedCommitSha = String(payload.expectedCommitSha || payload.commitSha || '').trim();
+  if (lockedCommitSha && !matchesCommitShaPrefix(artifact.commitSha, lockedCommitSha)) {
+    throw new AgentError(
+      payload.expectedCommitSha ? 'commit_mismatch' : 'commit_changed',
+      `设备构建的 Commit ${artifact.commitSha} 与锁定 Commit ${lockedCommitSha} 不一致`,
+      { details: { expectedCommitSha: lockedCommitSha, actualCommitSha: artifact.commitSha } }
+    );
   }
   updateOperationProgress(operation.id, 'artifact_job', 50, '正在中央创建受控产物任务');
   const job = (await callYuyanApi('/deploy-api/artifact-jobs', {
@@ -286,14 +457,7 @@ async function getConfiguredServer(serverId) {
 
 /** 校验部署目标确实属于当前授权工作区。 */
 function requireTargetWorkspaceMatch(target, workspace) {
-  const targetRepository = normalizeRepositoryUrl(target?.repositoryUrl || '');
-  const workspaceRepository = normalizeRepositoryUrl(workspace?.remoteUrl || '');
-  const repositoryMatched = targetRepository && workspaceRepository && targetRepository === workspaceRepository;
-  const fallbackMatched = !targetRepository && (
-    String(target?.projectPath || '') === String(workspace?.projectName || '')
-    || String(target?.projectName || '') === String(workspace?.projectName || '')
-  );
-  if (!repositoryMatched && !fallbackMatched) {
+  if (!isTargetWorkspaceMatch(target, workspace)) {
     throw new AgentError('target_workspace_mismatch', '部署目标不属于当前已授权项目，雨燕已阻止跨项目操作');
   }
   return target;
@@ -356,7 +520,19 @@ function queueAgentOperation(operation, approvedBy, auditAction = 'operation_app
 }
 
 /** 创建受审批策略控制的幂等操作。 */
-function createPendingOperation({ toolName, client, workspacePath = '', riskLevel, executionScope, idempotencyKey, payload, approvalSummary, projectGrantValidated = false }) {
+function createPendingOperation({
+  toolName,
+  client,
+  workspacePath = '',
+  riskLevel,
+  executionScope,
+  idempotencyKey,
+  payload,
+  approvalSummary,
+  projectGrantValidated = false,
+  forceApproval = false,
+  auditExtra = null,
+}) {
   if (!idempotencyKey || typeof idempotencyKey !== 'string') {
     throw new AgentError('idempotency_key_required', '写操作必须提供 idempotencyKey');
   }
@@ -382,6 +558,7 @@ function createPendingOperation({ toolName, client, workspacePath = '', riskLeve
     executionScope,
     payloadHash,
     parameterSummary: approvalSummary,
+    ...(auditExtra && typeof auditExtra === 'object' ? auditExtra : {}),
   });
   const policy = getAgentApprovalPolicy();
   const runtimePolicy = getAgentRuntimeSettings();
@@ -389,6 +566,7 @@ function createPendingOperation({ toolName, client, workspacePath = '', riskLeve
     && projectGrantValidated
     && Boolean(workspacePath)
     && riskLevel !== 'destructive'
+    && !forceApproval
     && toolName !== 'yuyan_authorize_workspace'
     && (runtimePolicy.accountApprovalPolicyReady ?? true)
     && !(runtimePolicy.forcedApprovalTools || []).includes(toolName);
@@ -600,12 +778,33 @@ async function executeScaffoldOperation(operation, payload, signal) {
 
 /** 为成功任务生成供 Agent 明确复述的统一执行回执。 */
 function createExecutionReport(operation, payload, result) {
+  const actualCommitSha = String(result?.commitSha || payload.expectedCommitSha || payload.commitSha || '').trim();
+  const visitUrl = String(result?.visitUrl || payload.visitUrl || '').trim();
+  const fromShort = String(payload.fromCommitSha || payload.expectedCurrentCommitSha || '').slice(0, 8) || '-';
+  const toShort = String(payload.restoreToCommitSha || result?.commitSha || '').slice(0, 8) || '-';
   const reportMeta = {
     yuyan_authorize_workspace: { summary: `已授权 ${operation.client} 访问项目`, objectType: 'workspace', objectId: operation.workspacePath, changes: ['新增或刷新项目访问授权'] },
     yuyan_apply_project_config: { summary: '已应用项目部署配置', objectType: 'deploy_target', objectId: result?.id || '', changes: ['创建或更新雨燕部署目标配置'] },
     yuyan_create_microapp: { summary: `已创建微应用 ${payload.appName || ''}`.trim(), objectType: 'microapp', objectId: payload.appName || '', changes: [payload.createRepo ? '生成脚手架并创建 GitLab 仓库' : '生成微应用脚手架'] },
-    yuyan_deploy_target: { summary: `已发布部署目标 ${payload.targetId}`, objectType: 'deploy_target', objectId: payload.targetId, changes: [`发布分支 ${payload.branch || '-'}`, `绑定 Commit ${payload.commitSha || '-'}`] },
-    yuyan_rollback_deployment: { summary: `已回滚发布记录 ${payload.recordId}`, objectType: 'deployment_record', objectId: payload.recordId, changes: ['恢复指定历史发布版本'] },
+    yuyan_deploy_target: {
+      summary: `已发布部署目标 ${payload.targetId}`,
+      objectType: 'deploy_target',
+      objectId: payload.targetId,
+      changes: [
+        `发布分支 ${payload.branch || '-'}`,
+        `发布 Commit ${actualCommitSha || '-'}`,
+        ...(visitUrl ? [`访问地址 ${visitUrl}`] : []),
+      ],
+    },
+    yuyan_rollback_deployment: {
+      summary: `已回滚发布记录 ${payload.recordId}`,
+      objectType: 'deployment_record',
+      objectId: payload.recordId,
+      changes: [
+        `从记录 #${payload.recordId}（${fromShort}）回滚到记录 #${payload.restoreToRecordId || '?'}（${toShort}）`,
+        ...(payload.reason ? [`回滚原因：${payload.reason}`] : []),
+      ],
+    },
     yuyan_control_service: { summary: `已${payload.action || '控制'}服务目标 ${payload.targetId}`, objectType: 'service', objectId: payload.targetId, changes: [`执行受控服务动作 ${payload.action}`] },
     yuyan_generate_openapi: { summary: `已为目标 ${payload.targetId} 生成 OpenAPI`, objectType: 'openapi', objectId: payload.targetId, changes: [`生成分支 ${payload.branch || '-'}`, payload.force ? '强制刷新缓存' : '允许复用有效缓存'] },
     yuyan_delete_deploy_target: { summary: `已删除部署目标 ${payload.projectName}`, objectType: 'deploy_target', objectId: payload.targetId, changes: ['删除目标配置、关联发布历史、任务记录和 OpenAPI 产物索引'] },
@@ -613,8 +812,15 @@ function createExecutionReport(operation, payload, result) {
   }[operation.toolName] || { summary: `已执行 ${operation.toolName}`, objectType: 'operation', objectId: operation.id, changes: [] };
   const verification = [];
   if (result?.health) verification.push(`健康检查：${result.health}`);
+  const verifyStatus = result?.verifyStatus ?? result?.verifyResult?.status ?? '';
+  if (verifyStatus) {
+    const verifyDetail = result?.verifyResult?.summary || result?.verifyResult?.message || '';
+    verification.push(`发布后验证：${verifyStatus}${verifyDetail ? `（${verifyDetail}）` : ''}`);
+  }
+  if (visitUrl && operation.toolName === 'yuyan_deploy_target') verification.push(`访问地址：${visitUrl}`);
   if (result?.status) verification.push(`最终状态：${result.status}`);
-  if (result?.recordId) verification.push(`发布记录：${result.recordId}`);
+  const recordId = result?.recordId || (['yuyan_deploy_target', 'yuyan_rollback_deployment'].includes(operation.toolName) ? result?.id : '');
+  if (recordId) verification.push(`发布记录：${recordId}`);
   return {
     summary: reportMeta.summary,
     action: operation.toolName,
@@ -623,8 +829,45 @@ function createExecutionReport(operation, payload, result) {
     object: { type: reportMeta.objectType, id: reportMeta.objectId },
     changes: reportMeta.changes.filter(Boolean),
     verification,
+    ...(recordId ? { recordId: Number(recordId) } : {}),
+    ...(verifyStatus ? { verifyStatus } : {}),
+    ...(result?.verifyResult ? { verifyResult: result.verifyResult } : {}),
     completedAt: new Date().toISOString(),
   };
+}
+
+/** 为失败任务生成供 Agent 明确复述与衔接诊断的统一执行回执。 */
+function createFailureExecutionReport(operation, payload, serializedError, failureRecordId = 0) {
+  const objectMeta = {
+    yuyan_authorize_workspace: { label: `授权 ${operation.client} 访问项目`, objectType: 'workspace', objectId: operation.workspacePath },
+    yuyan_apply_project_config: { label: '应用项目部署配置', objectType: 'deploy_target', objectId: payload.planId || '' },
+    yuyan_create_microapp: { label: `创建微应用 ${payload.appName || ''}`.trim(), objectType: 'microapp', objectId: payload.appName || '' },
+    yuyan_deploy_target: { label: `发布部署目标 ${payload.targetId}`, objectType: 'deploy_target', objectId: payload.targetId },
+    yuyan_rollback_deployment: { label: `回滚发布记录 ${payload.recordId}`, objectType: 'deployment_record', objectId: payload.recordId },
+    yuyan_control_service: { label: `${payload.action || '控制'}服务目标 ${payload.targetId}`, objectType: 'service', objectId: payload.targetId },
+    yuyan_generate_openapi: { label: `为目标 ${payload.targetId} 生成 OpenAPI`, objectType: 'openapi', objectId: payload.targetId },
+    yuyan_delete_deploy_target: { label: `删除部署目标 ${payload.projectName}`, objectType: 'deploy_target', objectId: payload.targetId },
+    yuyan_delete_deploy_server: { label: `删除空闲部署服务器 ${payload.serverName}`, objectType: 'deploy_server', objectId: payload.serverId },
+  }[operation.toolName] || { label: `执行 ${operation.toolName}`, objectType: 'operation', objectId: operation.id };
+  const recordId = Number(failureRecordId || 0);
+  const verification = [
+    '最终状态：failed',
+    ...(serializedError?.code ? [`错误代码：${serializedError.code}`] : []),
+    ...(recordId > 0 ? [`发布记录：${recordId}`] : []),
+  ];
+  return redactAgentValue({
+    summary: `${objectMeta.label} 失败：${serializedError?.message || '操作失败'}`,
+    status: 'failed',
+    action: operation.toolName,
+    executionScope: operation.executionScope === 'server' ? 'central' : 'device',
+    actor: operation.actor,
+    object: { type: objectMeta.objectType, id: objectMeta.objectId },
+    changes: [],
+    verification,
+    ...(recordId > 0 ? { recordId } : {}),
+    error: serializedError,
+    completedAt: new Date().toISOString(),
+  });
 }
 
 /** 合并领域结果与统一执行回执。 */
@@ -686,8 +929,16 @@ async function runApprovedOperation(operationId) {
   }
   const controller = new AbortController();
   activeOperationControllers.set(operationId, { controller, actor: operation.actor });
+  const rollbackAuditMeta = operation.toolName === 'yuyan_rollback_deployment'
+    ? {
+        expectedCurrentCommitSha: payload.expectedCurrentCommitSha || '',
+        reason: payload.reason || '',
+        sourceRecordId: Number(payload.recordId || 0) || null,
+        restoreToRecordId: Number(payload.restoreToRecordId || 0) || null,
+      }
+    : {};
   updateAgentOperationInternal(operationId, { status: 'running', progress: { stage: 'start', percent: 2, message: '已进入雨燕执行队列' } });
-  appendAgentAudit({ action: 'operation_started', operationId, toolName: operation.toolName, client: operation.client, payloadHash: operation.payloadHash, actor: operation.actor });
+  appendAgentAudit({ action: 'operation_started', operationId, toolName: operation.toolName, client: operation.client, payloadHash: operation.payloadHash, actor: operation.actor, ...rollbackAuditMeta });
   try {
     let result;
     if (operation.toolName === 'yuyan_authorize_workspace') {
@@ -734,7 +985,7 @@ async function runApprovedOperation(operationId) {
     } else if (operation.toolName === 'yuyan_create_microapp') {
       result = await executeScaffoldOperation(operation, payload, controller.signal);
     } else if (operation.toolName === 'yuyan_deploy_target') {
-      if (payload.workspacePath && payload.commitSha) {
+      if (!payload.explicitExpectedCommitSha && payload.workspacePath && payload.commitSha) {
         const current = await inspectAgentWorkspace(payload.workspacePath);
         if (current.commitSha !== payload.commitSha) throw new AgentError('commit_changed', '当前项目 Commit 已变化，部署审批已作废');
       }
@@ -742,18 +993,33 @@ async function runApprovedOperation(operationId) {
       if (!settings.hasGitlabCredential) throw new AgentError('credential_required', '发布需要先在雨燕登录 GitLab');
       const { target } = await getConfiguredTarget(payload.targetId);
       updateOperationProgress(operationId, 'deploy', 8, `正在发布目标 ${payload.targetId}`);
+      const expectedCommitPatch = payload.expectedCommitSha ? { expectedCommitSha: payload.expectedCommitSha } : null;
       result = target.projectType === 'backend'
         ? await deployBackendViaCentral(operation, payload, target, settings, controller.signal)
-        : (await callYuyanApi(`/deploy-api/targets/${payload.targetId}/deploy`, {
-            scope: 'server',
-            method: 'POST',
-            body: { branch: payload.branch, gitlabToken: settings.gitlabToken, operator: `mcp:${operation.client}` },
-            signal: controller.signal,
-          })).data;
+        : await deployFrontendViaCentral(operation, {
+            targetId: payload.targetId,
+            body: {
+              branch: payload.branch,
+              gitlabToken: settings.gitlabToken,
+              operator: `mcp:${operation.client}`,
+              ...expectedCommitPatch,
+            },
+          }, controller.signal);
     } else if (operation.toolName === 'yuyan_rollback_deployment') {
+      const { data: latestRecord } = await callYuyanApi(`/deploy-api/records/${payload.recordId}`, { scope: 'server', signal: controller.signal });
+      if (!latestRecord) throw new AgentError('record_not_found', '发布记录不存在，回滚已中止');
+      if (!latestRecord.canRollback || latestRecord.action === 'rollback') {
+        throw new AgentError('rollback_unavailable', '目标发布记录当前已不可回滚，旧审批已中止');
+      }
+      if (payload.expectedCurrentCommitSha && !matchesCommitShaPrefix(latestRecord.commitSha, payload.expectedCurrentCommitSha)) {
+        throw new AgentError('rollback_target_changed', `当前线上 Commit（${latestRecord.commitSha || '未知'}）与审批绑定 Commit（${payload.expectedCurrentCommitSha}）不一致，回滚已中止`);
+      }
       updateOperationProgress(operationId, 'rollback', 25, `正在回滚发布记录 ${payload.recordId}`);
       result = (await callYuyanApi(`/deploy-api/records/${payload.recordId}/rollback`, {
-        scope: 'server', method: 'POST', body: { operator: `mcp:${operation.client}` }, signal: controller.signal,
+        scope: 'server',
+        method: 'POST',
+        body: { operator: `mcp:${operation.client}`, ...(payload.reason ? { reason: payload.reason } : {}) },
+        signal: controller.signal,
       })).data;
     } else if (operation.toolName === 'yuyan_control_service') {
       updateOperationProgress(operationId, payload.action, 30, `正在${payload.action}服务`);
@@ -809,14 +1075,35 @@ async function runApprovedOperation(operationId) {
     }
     const reportedResult = attachExecutionReport(operation, payload, result);
     updateAgentOperationInternal(operationId, { status: 'succeeded', progress: { stage: 'finish', percent: 100, message: reportedResult.executionReport.summary }, result: reportedResult });
-    appendAgentAudit({ action: 'operation_succeeded', operationId, toolName: operation.toolName, client: operation.client, resultSummary: reportedResult.executionReport, actor: operation.actor });
+    appendAgentAudit({ action: 'operation_succeeded', operationId, toolName: operation.toolName, client: operation.client, resultSummary: reportedResult.executionReport, actor: operation.actor, ...rollbackAuditMeta });
   } catch (error) {
     const cancelled = controller.signal.aborted;
+    const serialized = cancelled ? { code: 'cancelled', message: '任务已取消', retryable: true } : serializeAgentError(error);
+    const failureRecordId = Number(serialized?.details?.recordId || 0);
+    const currentResult = getAgentOperationInternal(operationId)?.result;
+    const failureReport = cancelled ? null : createFailureExecutionReport(operation, payload, serialized, failureRecordId);
+    const nextResult = failureReport
+      ? {
+          ...(currentResult && typeof currentResult === 'object' ? currentResult : {}),
+          ...(failureRecordId > 0 ? { recordId: failureRecordId } : {}),
+          executionReport: failureReport,
+        }
+      : undefined;
     updateAgentOperationInternal(operationId, {
       status: cancelled ? 'cancelled' : 'failed',
-      error: cancelled ? { code: 'cancelled', message: '任务已取消', retryable: true } : serializeAgentError(error),
+      error: serialized,
+      ...(nextResult ? { result: nextResult } : {}),
     });
-    appendAgentAudit({ action: cancelled ? 'operation_cancelled' : 'operation_failed', operationId, toolName: operation.toolName, client: operation.client, error: serializeAgentError(error), actor: operation.actor });
+    appendAgentAudit({
+      action: cancelled ? 'operation_cancelled' : 'operation_failed',
+      operationId,
+      toolName: operation.toolName,
+      client: operation.client,
+      error: serialized,
+      ...(failureReport ? { resultSummary: failureReport } : {}),
+      actor: operation.actor,
+      ...rollbackAuditMeta,
+    });
   } finally {
     activeOperationControllers.delete(operationId);
   }
@@ -1023,11 +1310,149 @@ export async function executeAgentTool(toolName, client, args = {}) {
       return { ...paginateItems(redactAgentValue(Array.isArray(data) ? data : []), args), executionScope };
     }
     if (toolName === 'yuyan_list_deploy_targets') {
-      const search = new URLSearchParams();
+      const search = new URLSearchParams({ includeCurrentVersion: '1' });
       if (args.keyword) search.set('keyword', String(args.keyword));
       if (args.projectType) search.set('projectType', String(args.projectType));
-      const { data, executionScope } = await callYuyanApi(`/deploy-api/targets${search.size ? `?${search}` : ''}`, { scope: 'server' });
-      return { ...paginateItems(redactAgentValue(Array.isArray(data) ? data : []), args), executionScope };
+      const { data, executionScope } = await callYuyanApi(`/deploy-api/targets?${search}`, { scope: 'server' });
+      const workspaceTargets = (Array.isArray(data) ? data : []).filter((item) => isTargetWorkspaceMatch(item, workspace));
+      const envFiltered = args.envName ? filterTargetsByEnvName(workspaceTargets, args.envName) : workspaceTargets;
+      const items = envFiltered.map((item) => normalizeTargetWithCurrentVersion(item));
+      return { ...paginateItems(items, args), executionScope };
+    }
+    if (toolName === 'yuyan_list_deploy_environments') {
+      const { data, executionScope } = await callYuyanApi('/deploy-api/environments', { scope: 'server' });
+      const items = (Array.isArray(data) ? data : []).map((item) => sanitizeDeployEnvironment(item));
+      return { ...paginateItems(items, args), executionScope };
+    }
+    if (toolName === 'yuyan_get_deploy_status') {
+      let targetId = Number(args.targetId || 0);
+      let recordId = Number(args.recordId || 0);
+      let queriedOperation = null;
+      if (args.operationId) {
+        const operation = getAgentOperation(String(args.operationId));
+        if (!operation || operation.client !== normalizedClient) {
+          throw new AgentError('operation_not_found', '操作不存在或不属于当前客户端');
+        }
+        if (operation.workspacePath && operation.workspacePath !== workspace.workspacePath) {
+          throw new AgentError('target_workspace_mismatch', '该任务不属于当前已授权项目，雨燕已阻止跨项目访问');
+        }
+        queriedOperation = operation;
+        const operationPayload = getAgentOperationPayload(operation.id);
+        targetId = targetId || Number(operationPayload?.targetId || operation.result?.targetId || 0);
+        recordId = recordId || Number(operationPayload?.recordId || operation.result?.recordId || operation.result?.id || 0);
+      }
+      let queriedRecord = null;
+      if (recordId > 0) {
+        const { data } = await callYuyanApi(`/deploy-api/records/${recordId}`, { scope: 'server' });
+        if (!data) throw new AgentError('record_not_found', '发布记录不存在');
+        queriedRecord = data;
+        targetId = targetId || Number(data.targetId || 0);
+      }
+      if (!targetId) {
+        throw new AgentError('status_selector_required', '必须提供 targetId、recordId 或 operationId 之一以查询发布状态');
+      }
+      const { target, configScope } = await getConfiguredTarget(targetId);
+      requireTargetWorkspaceMatch(target, workspace);
+      let progress = null;
+      try {
+        progress = (await callYuyanApi(`/deploy-api/targets/${target.id}/deploy-progress`, { scope: 'server' })).data;
+      } catch (error) {
+        if (error?.details?.status !== 404) throw error;
+      }
+      let latestRecord = queriedRecord;
+      if (!latestRecord) {
+        const { data: recordPage } = await callYuyanApi(`/deploy-api/records?targetId=${target.id}&page=1&pageSize=1`, { scope: 'server' });
+        latestRecord = Array.isArray(recordPage?.items) ? recordPage.items[0] || null : null;
+      }
+      return {
+        ...buildDeployStatusPayload({ target, progress, latestRecord, operation: queriedOperation }),
+        executionScope: configScope,
+      };
+    }
+    if (toolName === 'yuyan_get_deploy_record') {
+      const recordId = Number(args.recordId || 0);
+      const { data: record, executionScope } = await callYuyanApi(`/deploy-api/records/${recordId}`, { scope: 'server' });
+      if (!record) throw new AgentError('record_not_found', '发布记录不存在');
+      const { target } = await getConfiguredTarget(record.targetId);
+      requireTargetWorkspaceMatch(target, workspace);
+      const logLevel = ['error', 'warn', 'all'].includes(args.logLevel) ? args.logLevel : 'all';
+      const stage = String(args.stage || '').trim();
+      const tailLines = Math.min(1000, Math.max(1, Number(args.tailLines || 200)));
+      const filtered = filterAndRedactRecordLogs(record.logs, { logLevel, stage, tailLines });
+      const { errorSummary, diagnosis } = buildDeployRecordDiagnosis(record);
+      const verifyResult = record.verifyResult
+        ? redactAgentValue(record.verifyResult)
+        : (record.verifyStatus ? { status: String(record.verifyStatus) } : null);
+      const auditPayloadHash = hashAgentPayload({
+        workspacePath: workspace.workspacePath,
+        recordId: Number(record.id),
+        logLevel,
+        stage,
+        tailLines,
+      });
+      appendAgentToolReadAudit({
+        toolName: 'yuyan_get_deploy_record',
+        client: normalizedClient,
+        workspacePath: workspace.workspacePath,
+        recordId: Number(record.id),
+        targetId: Number(record.targetId),
+        returnedLines: filtered.returnedLines,
+        payloadHash: auditPayloadHash,
+        parameterSummary: {
+          recordId: Number(record.id),
+          targetId: Number(record.targetId),
+          projectName: String(target.projectName || ''),
+          logLevel,
+          stage,
+          tailLines,
+          returnedLines: filtered.returnedLines,
+        },
+      });
+      const { logs: _rawLogs, ...recordWithoutLogs } = record;
+      const safeRecord = redactAgentValue(recordWithoutLogs);
+      return {
+        record: {
+          ...safeRecord,
+          errorSummary,
+          verifyResult,
+          canRollback: Boolean(record.canRollback),
+          isCurrentVersion: Boolean(record.isCurrentVersion),
+        },
+        logFilter: { logLevel, stage: stage || null, tailLines },
+        logs: filtered.logs,
+        totalLogs: filtered.totalLogs,
+        filteredLogs: filtered.filteredLogs,
+        returnedLines: filtered.returnedLines,
+        truncated: filtered.truncated,
+        errorSummary,
+        diagnosis,
+        verifyResult,
+        canRollback: Boolean(record.canRollback),
+        isCurrentVersion: Boolean(record.isCurrentVersion),
+        executionScope,
+      };
+    }
+    if (toolName === 'yuyan_list_target_versions') {
+      const { target, configScope } = await getConfiguredTarget(args.targetId);
+      requireTargetWorkspaceMatch(target, workspace);
+      const { data: recordPage } = await callYuyanApi(`/deploy-api/records?targetId=${target.id}&page=1&pageSize=100`, { scope: 'server' });
+      const items = Array.isArray(recordPage?.items) ? recordPage.items : [];
+      const currentRaw = items.find((item) => item?.status === 'success' && item?.isCurrentVersion)
+        || items.find((item) => item?.status === 'success')
+        || null;
+      let backupRecord = null;
+      if (currentRaw?.canRollback && Number(currentRaw.backupRecordId) > 0) {
+        backupRecord = items.find((item) => Number(item?.id) === Number(currentRaw.backupRecordId)) || null;
+        if (!backupRecord) {
+          backupRecord = await callYuyanApi(`/deploy-api/records/${Number(currentRaw.backupRecordId)}`, { scope: 'server' })
+            .then((res) => res.data || null)
+            .catch(() => null);
+        }
+      }
+      return {
+        ...buildTargetVersionsPayload(target, items, { limit: args.limit, backupRecord }),
+        executionScope: configScope,
+      };
     }
     if (toolName === 'yuyan_get_deploy_history') {
       const pageSize = Math.min(100, Math.max(1, Number(args.limit || 20)));
@@ -1068,18 +1493,78 @@ export async function executeAgentTool(toolName, client, args = {}) {
       const { target, configScope } = await getConfiguredTarget(args.targetId);
       requireTargetWorkspaceMatch(target, workspace);
       const executionScope = 'server';
+      const branch = String(args.branch || workspace.branch || target.defaultBranch);
+      const fullSettings = getAgentRuntimeSettings({ includeSecrets: true });
+      const roleAllowed = ['operator', 'admin'].includes(settings.role);
+
+      const [remoteCommitResult, targetProgressResult, cleanupPreviewResult] = await Promise.all([
+        checkRemoteBranchCommit({ target, branch, workspace, settings: fullSettings }),
+        callYuyanApi(`/deploy-api/targets/${target.id}/deploy-progress`, { scope: 'server' })
+          .then((res) => ({ data: res.data, error: null }))
+          .catch((error) => ({ data: null, error })),
+        target.projectType !== 'backend' && String(target.uploadStrategy || 'overlayKeepAssets') === 'cleanReplace'
+          ? callYuyanApi(`/deploy-api/targets/${target.id}/cleanup-preview`, { scope: 'server' })
+              .then((res) => ({ data: res.data, error: null }))
+              .catch((error) => ({ data: null, error }))
+          : Promise.resolve({ data: null, error: null }),
+      ]);
+
+      const progress = targetProgressResult.data;
+      const targetIdleCheck = progress?.running
+        ? {
+            key: 'target_idle',
+            passed: false,
+            code: 'deploy_target_busy',
+            message: `目标当前正在执行 ${progress.action || 'deploy'} 任务（操作人：${progress.operator || '未知'}，阶段：${progress.currentStage || 'running'}）`,
+            details: redactAgentValue({
+              running: true,
+              taskId: progress.taskId ?? progress.operationId ?? null,
+              action: progress.action || 'deploy',
+              operator: progress.operator || '未知',
+              stage: progress.currentStage || 'running',
+              startedAt: progress.startedAt || '',
+            }),
+          }
+        : {
+            key: 'target_idle',
+            passed: true,
+            message: '目标当前空闲，无运行中任务',
+          };
+
+      const cleanupGateCheck = evaluateCleanupGateCheck({
+        target,
+        preview: cleanupPreviewResult.data,
+        previewError: cleanupPreviewResult.error,
+      });
+
+      const checks = [
+        { key: 'workspace_clean', passed: !workspace.dirty, message: workspace.dirty ? '工作区存在未提交修改' : '工作区干净' },
+        { key: 'commit_available', passed: Boolean(workspace.commitSha), message: workspace.commitSha || '无法读取 Commit' },
+        { key: 'server_configured', passed: Boolean(target.serverId), message: target.serverName || '未配置服务器' },
+        {
+          key: 'role',
+          passed: roleAllowed,
+          message: roleAllowed
+            ? `当前角色（${settings.role}）允许执行发布`
+            : `当前角色（${settings.role || 'viewer'}）为只读权限，无权执行发布`,
+        },
+        targetIdleCheck,
+        remoteCommitResult.check,
+        cleanupGateCheck,
+      ];
+
       return {
         target: redactAgentValue(target),
         configScope,
         executionScope,
         workspaceCommitSha: workspace.commitSha,
-        branch: String(args.branch || workspace.branch || target.defaultBranch),
+        remoteCommitSha: remoteCommitResult.remoteCommitSha || '',
+        unpushedCount: remoteCommitResult.unpushedCount,
+        recommendedExpectedCommitSha: remoteCommitResult.remoteCommitSha || workspace.commitSha || '',
+        branch,
         phases: target.projectType === 'backend' ? ['device_build', 'central_deploy'] : ['central_build', 'central_deploy'],
-        checks: [
-          { key: 'workspace_clean', passed: !workspace.dirty, message: workspace.dirty ? '工作区存在未提交修改' : '工作区干净' },
-          { key: 'commit_available', passed: Boolean(workspace.commitSha), message: workspace.commitSha || '无法读取 Commit' },
-          { key: 'server_configured', passed: Boolean(target.serverId), message: target.serverName || '未配置服务器' },
-        ],
+        canDeploy: checks.every((item) => item.passed),
+        checks,
       };
     }
     if (toolName === 'yuyan_deploy_target') {
@@ -1087,10 +1572,38 @@ export async function executeAgentTool(toolName, client, args = {}) {
       requireTargetWorkspaceMatch(target, workspace);
       const executionScope = 'server';
       const branch = String(args.branch || workspace.branch || target.defaultBranch);
+      const explicitExpectedCommitSha = String(args.expectedCommitSha || '').trim();
+      const expectedCommitSha = explicitExpectedCommitSha || String(workspace.commitSha || '').trim();
       return createGrantedOperation({
-        toolName, client: normalizedClient, workspacePath: workspace.workspacePath, riskLevel: 'external_effect', executionScope, idempotencyKey: args.idempotencyKey,
-        payload: { targetId: Number(args.targetId), branch, commitSha: workspace.commitSha, workspacePath: workspace.workspacePath },
-        approvalSummary: { title: '发布部署目标', targetId: target.id, projectName: target.projectName, projectType: target.projectType, server: `${target.serverName || ''} ${target.serverHost || ''}`.trim(), environment: target.envName, branch, commitSha: workspace.commitSha, buildCommand: target.buildCommand, deployRoot: target.deployRoot, executionScope },
+        toolName,
+        client: normalizedClient,
+        workspacePath: workspace.workspacePath,
+        riskLevel: 'external_effect',
+        executionScope,
+        idempotencyKey: args.idempotencyKey,
+        payload: {
+          targetId: Number(args.targetId),
+          branch,
+          commitSha: workspace.commitSha || '',
+          expectedCommitSha,
+          explicitExpectedCommitSha: Boolean(explicitExpectedCommitSha),
+          workspacePath: workspace.workspacePath,
+          visitUrl: target.visitUrl || '',
+        },
+        approvalSummary: {
+          title: '发布部署目标',
+          targetId: target.id,
+          projectName: target.projectName,
+          projectType: target.projectType,
+          server: `${target.serverName || ''} ${target.serverHost || ''}`.trim(),
+          environment: target.envName,
+          branch,
+          commitSha: workspace.commitSha || '',
+          expectedCommitSha,
+          buildCommand: target.buildCommand,
+          deployRoot: target.deployRoot,
+          executionScope,
+        },
       });
     }
     if (toolName === 'yuyan_rollback_deployment') {
@@ -1098,9 +1611,96 @@ export async function executeAgentTool(toolName, client, args = {}) {
       if (!record) throw new AgentError('record_not_found', '发布记录不存在');
       const { target } = await getConfiguredTarget(record.targetId);
       requireTargetWorkspaceMatch(target, workspace);
+      if (!record.canRollback || record.action === 'rollback') {
+        const reasonMessage = record.action === 'rollback'
+          ? '该记录是回滚记录，MCP 不开放撤销回滚操作'
+          : !record.isCurrentVersion
+            ? '仅支持回滚当前线上版本，请先调用 yuyan_list_target_versions 确认当前版本'
+            : '该发布记录没有可恢复的备份，无法回滚';
+        throw new AgentError('rollback_unavailable', reasonMessage, {
+          details: {
+            recordId: Number(record.id),
+            targetId: Number(record.targetId),
+            isCurrentVersion: Boolean(record.isCurrentVersion),
+            canRollback: false,
+          },
+        });
+      }
+      const expectedCurrentCommitSha = String(args.expectedCurrentCommitSha || '').trim();
+      if (!matchesCommitShaPrefix(record.commitSha, expectedCurrentCommitSha)) {
+        throw new AgentError(
+          'rollback_target_changed',
+          `当前线上 Commit（${record.commitSha || '未知'}）与 expectedCurrentCommitSha（${expectedCurrentCommitSha || '空'}）不一致，请重新调用 yuyan_list_target_versions 确认`,
+          {
+            details: {
+              recordId: Number(record.id),
+              expectedCurrentCommitSha,
+              currentCommitSha: String(record.commitSha || ''),
+            },
+          }
+        );
+      }
+      const backupRecordId = Number(record.backupRecordId || 0);
+      const restoreToRecord = backupRecordId > 0
+        ? await callYuyanApi(`/deploy-api/records/${backupRecordId}`, { scope: 'server' })
+            .then((res) => res.data || null)
+            .catch(() => null)
+        : null;
+      const reason = String(args.reason || '').trim();
+      const isProdEnv = isProductionEnvironmentName(target.envName);
+      const fromShort = String(record.commitSha || '').slice(0, 8) || '-';
+      const toRecordId = Number(restoreToRecord?.id || backupRecordId || 0);
+      const toShort = String(restoreToRecord?.commitSha || '').slice(0, 8) || '-';
+      const approvalSummary = {
+        title: `回滚发布记录：从 #${record.id}（${fromShort}）回滚到 #${toRecordId || '?'}（${toShort}）`,
+        recordId: Number(record.id),
+        targetId: Number(record.targetId),
+        projectName: target.projectName,
+        environment: target.envName || '',
+        productionApprovalRequired: isProdEnv,
+        expectedCurrentCommitSha,
+        ...(reason ? { reason } : {}),
+        fromVersion: {
+          recordId: Number(record.id),
+          commitSha: String(record.commitSha || ''),
+          commitMessage: String(record.commitMessage || ''),
+          branch: String(record.branch || ''),
+        },
+        toVersion: {
+          recordId: toRecordId || null,
+          commitSha: String(restoreToRecord?.commitSha || ''),
+          commitMessage: String(restoreToRecord?.commitMessage || ''),
+          branch: String(restoreToRecord?.branch || ''),
+        },
+        executionScope: 'server',
+      };
       return createGrantedOperation({
-        toolName, client: normalizedClient, workspacePath: workspace.workspacePath, riskLevel: 'external_effect', executionScope: 'server', idempotencyKey: args.idempotencyKey,
-        payload: { recordId: Number(args.recordId), targetId: Number(record.targetId) }, approvalSummary: { title: '回滚发布记录', recordId: Number(args.recordId), targetId: Number(record.targetId), projectName: target.projectName, executionScope: 'server' },
+        toolName,
+        client: normalizedClient,
+        workspacePath: workspace.workspacePath,
+        riskLevel: 'external_effect',
+        executionScope: 'server',
+        idempotencyKey: args.idempotencyKey,
+        forceApproval: isProdEnv,
+        payload: {
+          recordId: Number(record.id),
+          targetId: Number(record.targetId),
+          expectedCurrentCommitSha,
+          reason,
+          environment: target.envName || '',
+          fromCommitSha: String(record.commitSha || ''),
+          fromCommitMessage: String(record.commitMessage || ''),
+          restoreToRecordId: toRecordId,
+          restoreToCommitSha: String(restoreToRecord?.commitSha || ''),
+          restoreToCommitMessage: String(restoreToRecord?.commitMessage || ''),
+        },
+        approvalSummary,
+        auditExtra: {
+          expectedCurrentCommitSha,
+          reason,
+          sourceRecordId: Number(record.id),
+          restoreToRecordId: toRecordId || null,
+        },
       });
     }
     if (toolName === 'yuyan_get_service_status') {

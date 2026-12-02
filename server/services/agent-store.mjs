@@ -491,6 +491,28 @@ export function appendAgentAudit(event) {
   return { ...body, previousHash, entryHash };
 }
 
+/**
+ * 记录敏感只读工具访问审计（仅记录元信息与参数摘要，绝不写入日志正文）。
+ * @param {{ toolName: string, client: string, workspacePath?: string, recordId?: number, targetId?: number, returnedLines?: number, payloadHash: string, parameterSummary?: Record<string, unknown>, actor?: Record<string, unknown> }} entry 只读审计元信息
+ * @returns {Record<string, unknown>} 已写入的审计记录
+ */
+export function appendAgentToolReadAudit(entry) {
+  return appendAgentAudit({
+    action: 'tool_read',
+    toolName: String(entry?.toolName || ''),
+    client: String(entry?.client || 'generic'),
+    workspacePath: String(entry?.workspacePath || ''),
+    riskLevel: 'read',
+    executionScope: 'server',
+    ...(Number(entry?.recordId) > 0 ? { recordId: Number(entry.recordId) } : {}),
+    ...(Number(entry?.targetId) > 0 ? { targetId: Number(entry.targetId) } : {}),
+    returnedLines: Math.max(0, Number(entry?.returnedLines || 0)),
+    payloadHash: String(entry?.payloadHash || ''),
+    ...(entry?.parameterSummary && typeof entry.parameterSummary === 'object' ? { parameterSummary: entry.parameterSummary } : {}),
+    ...(entry?.actor ? { actor: entry.actor } : {}),
+  });
+}
+
 /** 读取可同时感知当前连接和其他连接写入的 SQLite 变更标记。 */
 function getAgentDbChangeMarkers(db) {
   const totalChangesRow = db.prepare('SELECT total_changes() AS value').get();

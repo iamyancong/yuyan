@@ -26,7 +26,16 @@ test('参数哈希稳定且敏感字段和自由文本会脱敏', () => {
   const redacted = security.redactAgentValue({ token: 'secret', nested: { password: 'pwd' }, message: 'Authorization: Bearer abc123' });
   assert.equal(redacted.token, '***');
   assert.equal(redacted.nested.password, '***');
-  assert.doesNotMatch(redacted.message, /abc123/);
+  assert.equal(redacted.message, 'Authorization: Bearer ***');
+  assert.equal(security.redactAgentText('命令退出码 2 (Private-Token: glpat-secret-xyz)'), '命令退出码 2 (Private-Token: ***)');
+  assert.equal(security.redactAgentText('X-GitLab-Token: glpat-12345678'), 'X-GitLab-Token: ***');
+  assert.equal(security.redactAgentText('raw pat glpat-abcdef123456 leaked'), 'raw pat *** leaked');
+  assert.equal(security.redactAgentText('Authorization: Basic dXNlcjpwYXNz'), 'Authorization: Basic ***');
+  assert.equal(security.redactAgentText('Authorization: token ghp_secret123'), 'Authorization: token ***');
+  assert.equal(security.redactAgentText('DEPLOY_API_TOKEN=tok123 DEPLOY_SECRET_KEY="sec456"'), 'DEPLOY_API_TOKEN=*** DEPLOY_SECRET_KEY="***"');
+  assert.equal(security.redactAgentText('{"X-Deploy-Token":"sec-999"}'), '{"X-Deploy-Token":"***"}');
+  assert.equal(security.redactAgentText('see (https://example.com/api?token=abc123)'), 'see (https://example.com/api?token=***)');
+  assert.equal(security.redactAgentText('https://example.com/cb?access_token=abc123#frag'), 'https://example.com/cb?access_token=***#frag');
 });
 
 test('项目授权精确绑定客户端、真实 Git 根目录和远程仓库', async () => {
