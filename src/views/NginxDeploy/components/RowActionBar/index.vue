@@ -3,7 +3,8 @@ import { computed, shallowReactive, toRaw } from 'vue';
 import { Modal } from 'ant-design-vue';
 import { LoadingOutlined, MoreOutlined } from '@ant-design/icons-vue';
 import DisabledTip from '@/components/DisabledTip/index.vue';
-import { resolveRowActionLayout, resolveRowActionToken, type RowActionButton } from './rowActionLayout';
+import { vFastTip } from '@/utils/fastTooltip';
+import { isRowActionBusy, resolveRowActionLayout, resolveRowActionToken, type RowActionButton } from './rowActionLayout';
 
 defineOptions({ name: 'RowActionBar' });
 
@@ -19,38 +20,43 @@ interface RowActionBarProps {
   labelOf?: (scope: { row: any }) => string;
 }
 
+/** 预计算后的单个操作按钮视图模型 */
+interface ResolvedActionItem {
+  btn: RowActionButton;
+  reason: string;
+  busy: boolean;
+  disabled: boolean;
+}
+
 const props = withDefaults(defineProps<RowActionBarProps>(), { maxIcons: 2, maxLinks: 2, labelOf: undefined });
 
 const layout = computed(() => resolveRowActionLayout(props.buttons, props.scope, { maxIcons: props.maxIcons, maxLinks: props.maxLinks }));
+
 /** 按「按钮 key -> 触发该操作的行标识」记录执行态，防止行节点复用时 loading 串行 */
 const busyRowByKey = shallowReactive<Record<string, unknown>>({});
 
-function currentRowToken(): unknown {
+const rowToken = computed(() => {
   const row = props.scope?.row;
   const rawRow = row && typeof row === 'object' ? toRaw(row) : row;
   return resolveRowActionToken({ row: rawRow });
-}
+});
 
-function isBusy(btn: RowActionButton): boolean {
-  return Object.prototype.hasOwnProperty.call(busyRowByKey, btn.key) && busyRowByKey[btn.key] === currentRowToken();
-}
+/** 将单个按钮一次性解析为视图项，避免模板内对同一按钮重复求值 disabledReasonFn / disabledFn */
+const toActionItem = (btn: RowActionButton): ResolvedActionItem => {
+  const reason = btn.disabledReasonFn?.(props.scope) || '';
+  const busy = isRowActionBusy(busyRowByKey, btn.key, rowToken.value);
+  const disabled = Boolean(reason) || Boolean(btn.disabledFn?.(props.scope)) || busy;
+  return { btn, reason, busy, disabled };
+};
 
-/** 禁用原因（给 tooltip 用）：来自 disabledReasonFn；仅 disabledFn 命中时没有文案。 */
-function reasonOf(btn: RowActionButton): string {
-  return btn.disabledReasonFn?.(props.scope) || '';
-}
-
-function isDisabled(btn: RowActionButton): boolean {
-  return Boolean(reasonOf(btn)) || Boolean(btn.disabledFn?.(props.scope)) || isBusy(btn);
-}
-
-/** tooltip 只展示业务禁用原因；执行中（busy）不提示。 */
-function tipOf(btn: RowActionButton): string {
-  return reasonOf(btn);
-}
+const primaryItem = computed<ResolvedActionItem | null>(() => (layout.value.primary ? toActionItem(layout.value.primary) : null));
+const linkItems = computed<ResolvedActionItem[]>(() => layout.value.links.map(toActionItem));
+const iconItems = computed<ResolvedActionItem[]>(() => layout.value.icons.map(toActionItem));
+const safeMenuItems = computed<ResolvedActionItem[]>(() => layout.value.menu.filter((btn) => !btn.danger).map(toActionItem));
+const dangerMenuItems = computed<ResolvedActionItem[]>(() => layout.value.menu.filter((btn) => btn.danger).map(toActionItem));
 
 async function run(btn: RowActionButton) {
-  const token = currentRowToken();
+  const token = rowToken.value;
   busyRowByKey[btn.key] = token;
   try {
     await btn.clickFn?.(props.scope, btn, { close: () => undefined, hideLoading: () => undefined });
@@ -62,8 +68,9 @@ async function run(btn: RowActionButton) {
 }
 
 /** 触发操作：需要确认的先弹确认框（危险操作为红色确认键），确认键自带 loading */
-function trigger(btn: RowActionButton) {
-  if (isDisabled(btn)) return;
+function trigger(item: ResolvedActionItem) {
+  if (item.disabled) return;
+  const { btn } = item;
   if (!btn.isConfirm) {
     void run(btn);
     return;
@@ -84,54 +91,58 @@ function trigger(btn: RowActionButton) {
 }
 
 function onMenuClick({ key }: { key: string | number }) {
-  const btn = layout.value.menu.find((item) => item.key === key);
-  if (btn) trigger(btn);
+  const item = safeMenuItems.value.find((entry) => entry.btn.key === key) || dangerMenuItems.value.find((entry) => entry.btn.key === key);
+  if (item) trigger(item);
 }
-
-const safeMenu = computed(() => layout.value.menu.filter((btn) => !btn.danger));
-const dangerMenu = computed(() => layout.value.menu.filter((btn) => btn.danger));
 </script>
 
 <template>
   <div class="row-action-bar" @click.stop>
-    <DisabledTip v-if="layout.primary" :reason="tipOf(layout.primary)">
+    <DisabledTip v-if="primaryItem" :reason="primaryItem.reason">
       <button
         type="button"
         class="row-action-bar__primary"
-        :disabled="isDisabled(layout.primary)"
-        @click="trigger(layout.primary)"
+        :class="{ 'is-busy': primaryItem.busy }"
+        :disabled="primaryItem.disabled"
+        @click="trigger(primaryItem)"
       >
-        <LoadingOutlined v-if="isBusy(layout.primary)" spin />
-        {{ layout.primary.text }}
+        <LoadingOutlined v-if="primaryItem.busy" spin />
+        {{ primaryItem.btn.text }}
       </button>
     </DisabledTip>
-    <template v-for="btn in layout.links" :key="btn.key">
-      <DisabledTip :reason="tipOf(btn)">
-        <button type="button" class="row-action-bar__link" :disabled="isDisabled(btn)" @click="trigger(btn)">
-          <LoadingOutlined v-if="isBusy(btn)" spin />
-          {{ btn.text }}
+    <template v-for="item in linkItems" :key="item.btn.key">
+      <DisabledTip :reason="item.reason">
+        <button
+          type="button"
+          class="row-action-bar__link"
+          :class="{ 'is-busy': item.busy }"
+          :disabled="item.disabled"
+          @click="trigger(item)"
+        >
+          <LoadingOutlined v-if="item.busy" spin />
+          {{ item.btn.text }}
         </button>
       </DisabledTip>
     </template>
-    <template v-for="btn in layout.icons" :key="btn.key">
-      <DisabledTip v-if="tipOf(btn)" :reason="tipOf(btn)">
-        <button type="button" class="row-action-bar__icon" :aria-label="btn.text" disabled>
-          <component :is="btn.icon" />
+    <template v-for="item in iconItems" :key="item.btn.key">
+      <DisabledTip v-if="item.reason" :reason="item.reason">
+        <button type="button" class="row-action-bar__icon" :aria-label="item.btn.text" disabled>
+          <component :is="item.btn.icon" />
         </button>
       </DisabledTip>
-      <a-tooltip v-else :title="btn.text" placement="top">
-        <button
-          type="button"
-          class="row-action-bar__icon"
-          :class="{ 'is-danger': btn.danger }"
-          :aria-label="btn.text"
-          :disabled="isDisabled(btn)"
-          @click="trigger(btn)"
-        >
-          <LoadingOutlined v-if="isBusy(btn)" spin />
-          <component :is="btn.icon" v-else />
-        </button>
-      </a-tooltip>
+      <button
+        v-else
+        v-fast-tip="item.btn.text"
+        type="button"
+        class="row-action-bar__icon"
+        :class="{ 'is-danger': item.btn.danger, 'is-busy': item.busy }"
+        :aria-label="item.btn.text"
+        :disabled="item.disabled"
+        @click="trigger(item)"
+      >
+        <LoadingOutlined v-if="item.busy" spin />
+        <component :is="item.btn.icon" v-else />
+      </button>
     </template>
     <a-dropdown v-if="layout.menu.length" :trigger="['click']" placement="bottomRight" overlay-class-name="row-action-bar__overlay">
       <button type="button" class="row-action-bar__icon" aria-label="更多操作">
@@ -140,26 +151,28 @@ const dangerMenu = computed(() => layout.value.menu.filter((btn) => btn.danger))
       <template #overlay>
         <a-menu class="row-action-bar__menu" @click="onMenuClick">
           <a-menu-item
-            v-for="btn in safeMenu"
-            :key="btn.key"
-            :disabled="isDisabled(btn)"
+            v-for="item in safeMenuItems"
+            :key="item.btn.key"
+            :disabled="item.disabled"
           >
-            <DisabledTip :reason="tipOf(btn)" placement="left" block>
-              <component :is="btn.icon" v-if="btn.icon" />
-              <span>{{ btn.text }}</span>
+            <DisabledTip :reason="item.reason" placement="left" block>
+              <LoadingOutlined v-if="item.busy" spin />
+              <component :is="item.btn.icon" v-else-if="item.btn.icon" />
+              <span>{{ item.btn.text }}</span>
             </DisabledTip>
           </a-menu-item>
-          <a-menu-divider v-if="safeMenu.length && dangerMenu.length" />
+          <a-menu-divider v-if="safeMenuItems.length && dangerMenuItems.length" />
           <a-menu-item
-            v-for="btn in dangerMenu"
-            :key="btn.key"
+            v-for="item in dangerMenuItems"
+            :key="item.btn.key"
             danger
-            :disabled="isDisabled(btn)"
+            :disabled="item.disabled"
             class="row-action-bar__menu-danger"
           >
-            <DisabledTip :reason="tipOf(btn)" placement="left" block>
-              <component :is="btn.icon" v-if="btn.icon" />
-              <span>{{ btn.text }}</span>
+            <DisabledTip :reason="item.reason" placement="left" block>
+              <LoadingOutlined v-if="item.busy" spin />
+              <component :is="item.btn.icon" v-else-if="item.btn.icon" />
+              <span>{{ item.btn.text }}</span>
             </DisabledTip>
           </a-menu-item>
         </a-menu>

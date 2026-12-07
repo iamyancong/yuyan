@@ -161,10 +161,8 @@
     border-bottom: 1px solid var(--primary-color-light) !important;
   }
 
-  // 表行悬浮背景高亮
+  // 表行悬浮背景高亮（去掉行级 transition，避免滚动时鼠标划过触发多行并发背景过渡重绘）
   .vxe-body--row {
-    transition: background-color 0.2s ease;
-    
     &.row--hover,
     &.row--hover .vxe-body--column {
       background-color: var(--primary-color-lighter) !important;

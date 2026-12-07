@@ -57,7 +57,7 @@ import {
   renderTwoLineSelectOption,
 } from './useDeployProjectOptions';
 import { useSiteConflictCheck } from './useSiteConflictCheck';
-import type { DeployProjectContext, DeployTargetProjectDraft, FormilyRef, RefreshActiveTabOptions, RuntimeAwareDeployTarget, TargetFilterForm } from '../types';
+import type { DeployProjectContext, DeployTargetProjectDraft, FormilyCoreInstance, FormilyRef, RefreshActiveTabOptions, RuntimeAwareDeployTarget, TargetFilterForm } from '../types';
 import {
   createBranchOptions,
   createProjectDraftFromContext,
@@ -74,6 +74,16 @@ import {
 import { isSharedDeployRoot } from '../components/PublishConfirmModal/cleanupPreviewPolicy';
 import { useNginxDeployContext } from './useNginxDeployContext';
 import { normalizeDeployRoot } from './deployRootRecommendationPolicy';
+import {
+  clearDeployRootRecommendationCache,
+  invalidateDeployRootServerOptionsCache,
+} from './useDeployRootRecommendation';
+import {
+  buildSeedBranchFromTarget,
+  buildSeedProjectFromTarget,
+  isServerListFresh,
+  shouldAcceptTargetFormEcho,
+} from './targetEditModalPolicy';
 import { useTargetRuntime } from './useTargetRuntime';
 import { BACKEND_SERVICE_STATUS_CONCURRENCY, mapWithConcurrency } from './targetRuntimePolicy';
 import { filterDeployTargets } from './targetFilterPolicy';
@@ -102,6 +112,8 @@ interface UseNginxDeployTargetsParams {
   ensureLoggedIn: () => boolean;
   refreshActiveTab: (options?: RefreshActiveTabOptions) => Promise<void>;
   servers: Ref<DeployServer[]>;
+  /** 服务器列表最近一次成功加载时间（毫秒），用于弹窗复用缓存免去阻断请求 */
+  serversLoadedAt?: Ref<number>;
   refreshServerList: () => Promise<void>;
   projectType: Ref<'all' | 'frontend' | 'backend'>;
   authState?: Readonly<Ref<{ token?: string | null }>>;
@@ -193,6 +205,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   const ensureLoggedIn = params?.ensureLoggedIn ?? context?.ensureLoggedIn!;
   const refreshActiveTab = params?.refreshActiveTab ?? context?.refreshActiveTab!;
   const servers = params?.servers ?? context?.servers!;
+  const serversLoadedAt = params?.serversLoadedAt;
   const refreshServerList = params?.refreshServerList ?? context?.refreshServerList!;
   const projectType = params?.projectType ?? context?.projectType!;
   const authState = params?.authState ?? context?.authState;
@@ -216,6 +229,8 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     resetSearch,
     findProject,
     ensureProjectLoaded,
+    seedEditSelection,
+    clearProjectOptionsCache,
     loadBranches,
     searchBranches,
     resolveDefaultBranch,
@@ -251,6 +266,8 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   const initialEditBuildMemoryMb = ref<number | null>(null);
   const targetFormRef = ref<FormilyRef | null>(null);
   const initializingTargetForm = ref(false);
+  /** 程序化写入 Formily（setValues / setFieldState 切换 display）时的回流抑制重入深度 */
+  let formEchoSuppressDepth = 0;
   const syncingProjectId = ref<number | null>(null);
   /** 防止 handleTargetProjectSourceChange 被 watcher 和 onChange 重复触发 */
   let changingProjectSource = false;
@@ -372,9 +389,9 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
 
   // ==========================================
 
-  /** 部署目标表单双向绑定模型 */
+  /** 部署目标表单双向绑定模型（直接透传响应式 targetForm，避免每次读写浅拷贝引发 Formily setValues 乒乓重绘） */
   const targetFormModel = computed<DeployTargetPayload>({
-    get: () => ({ ...targetForm }),
+    get: () => targetForm,
     set: (values) => {
       Object.assign(targetForm, values || {});
     },
@@ -667,41 +684,74 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     javaManagerOpen.value = false;
   };
 
-  /** 同步托管站点相关的字段显隐状态 */
-  const syncTargetNginxSiteManagedState = () => {
-    const isFrontend = targetForm.projectType !== 'backend';
-    const server = servers.value.find((item) => item.id === Number(targetForm.serverId));
-    const instance = getSelectedNginxInstance(server);
-    const isManagedInstance = Boolean(instance?.instanceType === 'managed');
-    const isManagedSite = Boolean(isFrontend && isManagedInstance);
-
-    // 非托管实例强制关闭平台托管开关并同步值
-    if (!isManagedInstance && targetForm.nginxSiteManaged) {
-      targetForm.nginxSiteManaged = false;
-      targetFormRef.value?.setValues?.({ nginxSiteManaged: false });
+  /** 在程序化同步 Formily 期间抑制 onFormValuesChange 回流，避免 display='none' 或分步写入反写覆盖 targetForm */
+  const withSuppressedFormEcho = <T>(fn: () => T): T => {
+    formEchoSuppressDepth += 1;
+    try {
+      return fn();
+    } finally {
+      formEchoSuppressDepth = Math.max(0, formEchoSuppressDepth - 1);
     }
+  };
 
-    // 只有托管实例才显示「平台管理站点」开关，已有实例一律隐藏
-    targetFormRef.value?.setFieldState?.('nginxSiteManaged', (state: any) => {
-      state.display = isManagedSite ? 'visible' : 'none';
-    });
-    // 访问地址对所有前端目标通用可见
-    targetFormRef.value?.setFieldState?.('visitUrl', (state: any) => {
-      state.display = isFrontend ? 'visible' : 'none';
-    });
-    // 监听端口按应用类型和托管状态决定显隐：微应用（非托管站点）隐藏，后端隐藏，其余显示
-    const showListenPortField = shouldShowListenPort({
-      projectType: targetForm.projectType,
-      applicationKind: targetForm.applicationKind,
-      nginxSiteManaged: targetForm.nginxSiteManaged,
-    });
-    targetFormRef.value?.setFieldState?.('listenPort', (state: any) => {
-      state.display = showListenPortField ? 'visible' : 'none';
-    });
-    // server_name 仅在托管实例且开启托管时显示作为配置参数
-    const showNginxConfigFields = Boolean(isManagedSite && targetForm.nginxSiteManaged);
-    targetFormRef.value?.setFieldState?.('serverName', (state: any) => {
-      state.display = showNginxConfigFields ? 'visible' : 'none';
+  /**
+   * 增量接收表单视图回流的值变更（仅在弹窗打开、初始化完成且非程序化同步期间生效）。
+   * @param values 表单回流值
+   */
+  const updateTargetForm = (values: Partial<DeployTargetPayload>) => {
+    if (!shouldAcceptTargetFormEcho({
+      modalOpen: targetModalOpen.value,
+      initializing: initializingTargetForm.value,
+      suppressDepth: formEchoSuppressDepth,
+    })) {
+      return;
+    }
+    const target = targetForm as Record<string, any>;
+    for (const [key, value] of Object.entries(values || {})) {
+      if (target[key] !== value) {
+        target[key] = value;
+      }
+    }
+  };
+
+  /** 同步托管站点相关的字段显隐状态（仅在目标值变化时写入，避免无效字段通知；全程抑制 Formily display='none' 引发的旧值回流） */
+  const syncTargetNginxSiteManagedState = () => {
+    withSuppressedFormEcho(() => {
+      const isFrontend = targetForm.projectType !== 'backend';
+      const server = servers.value.find((item) => item.id === Number(targetForm.serverId));
+      const instance = getSelectedNginxInstance(server);
+      const isManagedInstance = Boolean(instance?.instanceType === 'managed');
+      const isManagedSite = Boolean(isFrontend && isManagedInstance);
+
+      // 非托管实例强制关闭平台托管开关并同步值
+      if (!isManagedInstance && targetForm.nginxSiteManaged) {
+        targetForm.nginxSiteManaged = false;
+        targetFormRef.value?.setValues?.({ nginxSiteManaged: false });
+      }
+
+      const setDisplayIfChanged = (fieldPath: string, visible: boolean) => {
+        const nextDisplay = visible ? 'visible' : 'none';
+        targetFormRef.value?.setFieldState?.(fieldPath, (state: any) => {
+          if (state.display !== nextDisplay) {
+            state.display = nextDisplay;
+          }
+        });
+      };
+
+      // 只有托管实例才显示「平台管理站点」开关，已有实例一律隐藏
+      setDisplayIfChanged('nginxSiteManaged', isManagedSite);
+      // 访问地址对所有前端目标通用可见
+      setDisplayIfChanged('visitUrl', isFrontend);
+      // 监听端口按应用类型和托管状态决定显隐：微应用（非托管站点）隐藏，后端隐藏，其余显示
+      const showListenPortField = shouldShowListenPort({
+        projectType: targetForm.projectType,
+        applicationKind: targetForm.applicationKind,
+        nginxSiteManaged: targetForm.nginxSiteManaged,
+      });
+      setDisplayIfChanged('listenPort', showListenPortField);
+      // server_name 仅在托管实例且开启托管时显示作为配置参数
+      const showNginxConfigFields = Boolean(isManagedSite && targetForm.nginxSiteManaged);
+      setDisplayIfChanged('serverName', showNginxConfigFields);
     });
   };
 
@@ -715,17 +765,76 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       allServerTargets: allTargets.value.filter((t) => Number(t.serverId) === Number(targetForm.serverId)),
       nginxInstance: instance,
     });
+    const nextDescription = isShared
+      ? '检测到当前部署根可能是共享目录，默认推荐覆盖上传，避免误删子应用或同目录文件'
+      : undefined;
     targetFormRef.value?.setFieldState?.('uploadStrategy', (state: any) => {
-      state.description = isShared
-        ? '检测到当前部署根可能是共享目录，默认推荐覆盖上传，避免误删子应用或同目录文件'
-        : undefined;
+      if (state.description !== nextDescription) {
+        state.description = nextDescription;
+      }
+    });
+  };
+
+  /** 提取 Formily 底层核心表单实例（兼容 ref 包装与直传对象） */
+  const resolveCoreForm = (): FormilyCoreInstance | undefined => {
+    const raw = targetFormRef.value?.form;
+    if (!raw) return undefined;
+    if ('value' in raw) return raw.value;
+    return raw as FormilyCoreInstance;
+  };
+
+  /** 在 Formily 单次事务批处理中执行多项字段状态/值同步，并全程抑制回流避免旧值反向覆盖 targetForm */
+  const runInTargetFormBatch = (fn: () => void) => {
+    withSuppressedFormEcho(() => {
+      const coreForm = resolveCoreForm();
+      if (typeof coreForm?.batch === 'function') {
+        coreForm.batch(fn);
+        return;
+      }
+      fn();
     });
   };
 
   /** 同步部署目标表单值到 Formily 内部状态 */
-  const syncTargetFormValues = () => {
-    targetFormRef.value?.setValues?.({ ...targetForm });
-    syncUploadStrategySharedNotice();
+  const syncTargetFormValues = (options: { overwrite?: boolean; clearErrors?: boolean } = {}) => {
+    runInTargetFormBatch(() => {
+      const coreForm = resolveCoreForm();
+      if (options.clearErrors) {
+        coreForm?.clearErrors?.('*');
+      }
+      if (options.overwrite && typeof coreForm?.setValues === 'function') {
+        coreForm.setValues({ ...targetForm }, 'overwrite');
+      } else {
+        targetFormRef.value?.setValues?.({ ...targetForm });
+      }
+      syncUploadStrategySharedNotice();
+    });
+  };
+
+  /** 一次性批量同步弹窗全部下拉选项、字段显隐与表单值（将 8 次离散更新合并为 1 次渲染） */
+  const syncAllTargetFormFields = (options: { overwrite?: boolean; clearErrors?: boolean } = {}) => {
+    if (!targetFormRef.value) return;
+    runInTargetFormBatch(() => {
+      syncTargetProjectSourceFieldState();
+      syncTargetProjectFieldState();
+      syncTargetBranchFieldState();
+      syncTargetServerFieldState();
+      syncTargetNginxInstanceFieldState();
+      syncTargetNginxSiteManagedState();
+      if (targetForm.projectType === 'backend') {
+        syncTargetEnvironmentFieldState();
+      }
+      const coreForm = resolveCoreForm();
+      if (options.clearErrors) {
+        coreForm?.clearErrors?.('*');
+      }
+      if (options.overwrite && typeof coreForm?.setValues === 'function') {
+        coreForm.setValues({ ...targetForm }, 'overwrite');
+      } else {
+        targetFormRef.value?.setValues?.({ ...targetForm });
+      }
+      syncUploadStrategySharedNotice();
+    });
   };
 
   /**
@@ -936,8 +1045,11 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     });
   };
 
-  /** 重置部署目标表单 */
-  const resetTargetForm = () => {
+  /**
+   * 重置部署目标表单。
+   * @param options.keepInitializing 为 true 时由调用方（如 openCreateTarget）在 nextTick 后统一释放初始化保护锁，防止开窗前同步触发业务 watcher
+   */
+  const resetTargetForm = (options: { keepInitializing?: boolean } = {}) => {
     activeProjectSource.value = DEFAULT_PROJECT_SOURCE;
     targetForm.projectSource = DEFAULT_PROJECT_SOURCE;
     const selectedProject = getDefaultTargetProject();
@@ -982,10 +1094,12 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       backupTtlDays: null,
       hashedAssetDirs: '',
       visitUrl: '',
+      remark: '',
       projectType: initialProjectType,
       backendTemplate: initialProjectType === 'backend' ? recommendedTemplate : undefined,
       jdkId: undefined,
       buildJdkId: undefined,
+      requiredJdkAlias: '',
       serverJavaRuntimeId: undefined,
       serviceRole: 'application',
       environmentId: undefined,
@@ -1012,8 +1126,10 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       openapiCommand: initialProjectType === 'backend' ? templateValues.openapiCommand : '',
       openapiOutputPath: initialProjectType === 'backend' ? templateValues.openapiOutputPath : '',
     });
-    initializingTargetForm.value = false;
-    syncTargetFormValues();
+    if (!options.keepInitializing) {
+      initializingTargetForm.value = false;
+      syncTargetFormValues();
+    }
   };
 
   /**
@@ -1190,7 +1306,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     if (backendStatusAbortController === controller) backendStatusAbortController = null;
   };
 
-  /** 打开新增部署目标弹窗 */
+  /** 打开新增部署目标弹窗（已有服务器缓存时直接复用，项目/分支/后端选项并行加载） */
   const openCreateTarget = async () => {
     if (!ensureLoggedIn()) return;
     if (targetFormLoading.value && targetModalOpen.value) return;
@@ -1198,53 +1314,99 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     const currentSeq = targetModalOpenSequence;
 
     resetSearch();
-    // 立即打开弹窗，展现 Loading 状态以提高响应体验
+    seedEditSelection({ source: DEFAULT_PROJECT_SOURCE, project: null, branch: null });
+    const hasCachedServers = servers.value.length > 0;
+    const serversFresh = isServerListFresh(servers.value.length, serversLoadedAt?.value || 0);
+    const hasCachedProjects = deployProjects.value.length > 0 || hasProjectContext.value;
+
+    // 立即打开弹窗，预先重置骨架默认值；若表单实例已预热挂载，先在隐藏态覆写再切 open=true 避免首帧闪动
+    // keepInitializing=true 保证 initializingTargetForm 持续覆盖至 nextTick 之后，避免切换项目/策略时误触发业务 watcher
+    resetTargetForm({ keepInitializing: true });
+    const hasMountedForm = Boolean(targetFormRef.value);
+    if (hasCachedServers && hasCachedProjects && hasMountedForm) {
+      syncAllTargetFormFields({ overwrite: true, clearErrors: true });
+    }
     targetModalOpen.value = true;
-    targetFormLoading.value = true;
+    targetFormLoading.value = !(hasCachedServers && hasCachedProjects);
+
     try {
-      // 预先重置表单为默认值以作骨架数据占位
-      resetTargetForm();
-      // 开始加载依赖接口
-      await refreshServerList();
+      // 若服务器列表已存在缓存则不阻断，仅过期时静默刷新；无缓存时与其他依赖并行拉取
+      const serverPromise = hasCachedServers
+        ? (serversFresh ? Promise.resolve() : refreshServerList().catch(() => undefined))
+        : refreshServerList();
+      const projectPromise = loadProjects(DEFAULT_PROJECT_SOURCE);
+      const backendOptionsPromiseLocal = targetForm.projectType === 'backend'
+        ? ensureBackendFormOptions()
+        : Promise.resolve(true);
+
+      if (hasCachedServers && hasCachedProjects) {
+        // 热缓存秒开：弹窗与表单值已在当前帧同步落盘；仍需等待一次微任务让 Vue 冲刷本轮重置引发的 watcher，再释放初始化锁
+        await nextTick();
+        if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+        if (!hasMountedForm) {
+          syncAllTargetFormFields({ overwrite: true, clearErrors: true });
+        }
+        initializingTargetForm.value = false;
+        targetFormLoading.value = false;
+        void Promise.allSettled([serverPromise, projectPromise, backendOptionsPromiseLocal]).then(() => {
+          if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+          if (targetForm.projectType === 'backend') syncTargetEnvironmentFieldState();
+        });
+        if (targetForm.projectId) {
+          const projectIdToLoad = Number(targetForm.projectId);
+          void loadBranches(projectIdToLoad, { ensure: [targetForm.defaultBranch] })
+            .then(() => {
+              if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+              if (Number(targetForm.projectId) !== projectIdToLoad) return;
+              if (!deployBranches.value.some((branch) => branch.name === targetForm.defaultBranch)) {
+                targetForm.defaultBranch = resolveDefaultBranch(targetForm.defaultBranch || 'dev');
+                syncTargetFormValues();
+              }
+              syncTargetBranchFieldState();
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      // 冷启动路径：并行拉取服务器、项目与后端选项，不再串行等待
+      await Promise.all([
+        hasCachedServers ? Promise.resolve() : serverPromise,
+        projectPromise,
+        backendOptionsPromiseLocal,
+      ]);
       if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
       if (!servers.value.length) {
         message.warning('请先新增独立服务器');
         targetModalOpen.value = false;
         return;
       }
-      await loadProjects(DEFAULT_PROJECT_SOURCE);
-      if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
       if (!deployProjects.value.length && !hasProjectContext.value) {
         message.warning('暂无可选择的平台应用，请先在平台应用列表确认应用');
         targetModalOpen.value = false;
         return;
       }
-      // 数据准备就绪后，再次重置并填充完整的默认表单数据
-      resetTargetForm();
-      if (targetForm.projectType === 'backend') {
-        await ensureBackendFormOptions({ force: true });
-        if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-      }
-
-      if (targetForm.projectId) {
-        await loadBranches(Number(targetForm.projectId), { ensure: [targetForm.defaultBranch] });
-        if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-        if (!deployBranches.value.some((branch) => branch.name === targetForm.defaultBranch)) {
-          targetForm.defaultBranch = resolveDefaultBranch(targetForm.defaultBranch || 'dev');
-        }
-      }
+      // 数据准备就绪后，填充完整的默认表单数据（保留初始化锁直至 nextTick 冲刷完毕）
+      resetTargetForm({ keepInitializing: true });
       await nextTick();
       if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-      syncTargetProjectSourceFieldState();
-      syncTargetProjectFieldState();
-      syncTargetBranchFieldState();
-      syncTargetNginxInstanceFieldState();
-      syncTargetServerFieldState();
-      syncTargetNginxSiteManagedState();
-      if (targetForm.projectType === 'backend') {
-        syncTargetEnvironmentFieldState();
+      syncAllTargetFormFields({ overwrite: true, clearErrors: true });
+
+      // 分支加载不再阻断主弹窗释放，改为分支下拉框自身 loading 指示
+      if (targetForm.projectId) {
+        const projectIdToLoad = Number(targetForm.projectId);
+        void loadBranches(projectIdToLoad, { ensure: [targetForm.defaultBranch] })
+          .then(() => {
+            if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+            if (Number(targetForm.projectId) !== projectIdToLoad) return;
+            if (!deployBranches.value.some((branch) => branch.name === targetForm.defaultBranch)) {
+              targetForm.defaultBranch = resolveDefaultBranch(targetForm.defaultBranch || 'dev');
+              syncTargetFormValues();
+            }
+            syncTargetBranchFieldState();
+          })
+          .catch(() => undefined);
       }
-      syncTargetFormValues();
     } catch (error: any) {
       if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
       message.error(getErrorMessage(error));
@@ -1257,13 +1419,79 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     }
   };
 
+  /** 将指定部署目标的标准编辑字段归一化写入 targetForm（先回退基础默认值，防止弹窗保活切换目标时残留旧字段）。 */
+  const populateEditTargetForm = (target: DeployTarget, targetSource: DeployProjectSource) => {
+    const cleanBase: Partial<DeployTargetPayload> = {
+      ...createDefaultTargetForm(activeProject),
+      backendTemplate: undefined,
+      jdkId: undefined,
+      buildJdkId: undefined,
+      requiredJdkAlias: '',
+      serverJavaRuntimeId: undefined,
+      serviceRole: 'application',
+      environmentId: undefined,
+      serviceName: '',
+      runtimeJavaHome: '',
+      runtimeJavaVersion: '',
+      serverPort: 8080,
+      processMode: 'pid',
+      springProfiles: '',
+      externalConfigPath: '',
+      jvmOptions: '',
+      appArgs: '',
+      stopTimeoutSeconds: 30,
+      startupTimeoutSeconds: 120,
+      healthCheckPath: '/actuator/health',
+      nacosServerAddr: '',
+      nacosConsoleUrl: '',
+      nacosNamespace: '',
+      nacosGroup: 'DEFAULT_GROUP',
+      requireNacosRegistration: false,
+      gatewayUrl: '',
+      gatewayProbePath: '',
+      artifactPattern: '',
+      openapiCommand: '',
+      openapiOutputPath: '',
+    };
+    Object.assign(targetForm, cleanBase, target, {
+      projectSource: targetSource,
+      serverName: target.nginxServerName || '_',
+      applicationKind: normalizeApplicationKind(target.applicationKind),
+    });
+    if (targetForm.projectType === 'backend') {
+      targetForm.requiredJdkAlias = parseMajorVersionFromAlias(targetForm.requiredJdkAlias);
+      targetForm.backendTemplate = target.backendTemplate || detectBackendTemplateKey({
+        buildCommand: target.buildCommand,
+        artifactDir: target.artifactDir,
+        artifactPattern: target.artifactPattern,
+      });
+    }
+    const selectedServer = servers.value.find((server) => server.id === Number(targetForm.serverId));
+    if (!targetForm.nginxInstanceId && selectedServer) {
+      targetForm.nginxInstanceId = getDefaultNginxInstance(selectedServer)?.id || 0;
+    }
+    if (selectedServer) {
+      const currentInstance = getSelectedNginxInstance(selectedServer);
+      if (currentInstance?.instanceType !== 'managed') {
+        targetForm.nginxSiteManaged = false;
+      }
+    }
+  };
+
   /**
-   * 打开编辑部署目标弹窗。
+   * 打开编辑部署目标弹窗（0ms 秒开：直接用目标行数据与内存服务器缓存即时回填并解锁交互，
+   * 运行态校验、GitLab 项目列表、分支列表及过期服务器同步均改为并行非阻断水合）。
    * @param target 部署目标
    */
   const openEditTarget = async (target: DeployTarget) => {
     if (!ensureLoggedIn()) return;
     if (targetFormLoading.value && targetModalOpen.value) return;
+    const cachedRuntime = getTargetRuntimeSnapshot(target);
+    if (cachedRuntime?.running) {
+      message.warning(`${target.projectName || '当前部署目标'}正在发布或回滚，暂不可编辑`);
+      return;
+    }
+
     targetModalOpenSequence += 1;
     const currentSeq = targetModalOpenSequence;
 
@@ -1275,96 +1503,109 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     );
     initializingTargetForm.value = true;
     const targetSource = normalizeProjectSource(target.projectSource);
-    Object.assign(targetForm, {
-      ...target,
-      projectSource: targetSource,
-      serverName: target.nginxServerName || '_',
-      applicationKind: normalizeApplicationKind(target.applicationKind),
-    });
     activeProjectSource.value = targetSource;
+
+    // 1. 立即用行内数据向项目与分支下拉框注入秒开种子，0ms 即可正确回显名称而非数字 ID
+    seedEditSelection({
+      source: targetSource,
+      project: buildSeedProjectFromTarget(target),
+      branch: buildSeedBranchFromTarget(target.defaultBranch),
+    });
+    populateEditTargetForm(target, targetSource);
+
+    const hasCachedServers = servers.value.length > 0;
+    const serversFresh = isServerListFresh(servers.value.length, serversLoadedAt?.value || 0);
+    // 若表单实例已完成静默预热或已保活挂载，先在 display:none 隐藏态一次性覆写表单值，
+    // 再切换 open=true，确保首帧呈现即完整数据且零动画期布局抖动
+    const hasMountedForm = Boolean(targetFormRef.value);
+    if (hasCachedServers && hasMountedForm) {
+      syncAllTargetFormFields({ overwrite: true, clearErrors: true });
+    }
     targetModalOpen.value = true;
-    targetFormLoading.value = true;
+    // 已有服务器列表缓存时不展示全屏阻塞遮罩，弹窗立即完全可交互
+    targetFormLoading.value = !hasCachedServers;
+
+    // 2. 并行发起远端运行态复检（不阻塞开窗；若确实并发运行中则自动提示并关闭；保存前也会再次复检）
+    const idlePromise = ensureTargetIdle(target, '编辑');
+    void idlePromise.then((idle) => {
+      if (!idle && currentSeq === targetModalOpenSequence && targetModalOpen.value) {
+        targetModalOpen.value = false;
+      }
+    });
+
+    // 3. 后台并行水合项目列表、分支列表、后端环境选项与过期服务器列表（彻底消除 5 步串行瀑布）
+    const hydrateAuxiliaryOptions = () => {
+      // GitLab 默认项目列表：命中 10 分钟缓存直接 0ms 返回；未命中时使用 simple=true 后台静默拉取
+      void loadProjects(targetSource)
+        .then(() => {
+          if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+          syncTargetProjectFieldState();
+        })
+        .catch(() => undefined);
+
+      // 当前项目分支列表：命中 60 秒缓存 0ms 返回；未命中时仅分支下拉框自身展示 loading
+      if (target.projectId) {
+        void loadBranches(Number(target.projectId), { ensure: [target.defaultBranch] })
+          .then(() => {
+            if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+            syncTargetBranchFieldState();
+          })
+          .catch(() => undefined);
+      }
+
+      // 后端部署目标：按需并行拉取本机 JDK 与共享环境列表
+      if (target.projectType === 'backend') {
+        void ensureBackendFormOptions()
+          .then(() => {
+            if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+            syncTargetEnvironmentFieldState();
+          })
+          .catch(() => undefined);
+      }
+
+      // 服务器缓存超过 60 秒时后台静默更新，不打断用户编辑
+      if (hasCachedServers && !serversFresh) {
+        void refreshServerList()
+          .then(() => {
+            if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+            syncTargetServerFieldState();
+            syncTargetNginxInstanceFieldState();
+            syncTargetNginxSiteManagedState();
+          })
+          .catch(() => undefined);
+      }
+    };
 
     try {
-      const idlePromise = ensureTargetIdle(target, '编辑');
-      void idlePromise.then((idle) => {
-        if (!idle && currentSeq === targetModalOpenSequence && targetModalOpen.value) {
-          targetModalOpen.value = false;
-        }
-      });
-
-      // 并行加载服务器列表以及（后端目标的）环境配置
-      await Promise.all([
-        refreshServerList(),
-        target.projectType === 'backend' ? ensureBackendFormOptions({ force: true }) : Promise.resolve(),
-      ]);
-      if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-
-      if (target.projectType === 'backend') {
-        targetForm.requiredJdkAlias = parseMajorVersionFromAlias(targetForm.requiredJdkAlias);
-      }
-
-      await loadProjects(targetSource);
-      if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-
-      if (target.projectId) {
-        await ensureProjectLoaded(Number(target.projectId), targetSource);
+      if (!hasCachedServers) {
+        await refreshServerList();
         if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+        populateEditTargetForm(target, targetSource);
       }
 
-      /** 编辑回显：确保已保存的分支即使不在首页 100 个分支中也可选 */
-      await loadBranches(Number(target.projectId), { ensure: [target.defaultBranch] });
+      // 无论是否已预热，都必须等待一次 nextTick 让本轮 populateEditTargetForm 变更触发的所有 Vue watcher
+      // （如 uploadStrategy 共享根切换二次确认、serverId/projectType 联动等）在 initializingTargetForm=true 下冲刷完毕，
+      // 严禁在同步帧直接释放锁导致切换编辑另一条数据时误弹“切换上传策略提示”
+      await nextTick();
       if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-
-      const isIdle = await idlePromise;
-      if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-      if (!isIdle) {
-        targetModalOpen.value = false;
-        return;
+      if (!hasCachedServers || !hasMountedForm) {
+        syncAllTargetFormFields({ overwrite: true, clearErrors: true });
       }
-
-      Object.assign(targetForm, {
-        ...target,
-        projectSource: targetSource,
-        serverName: target.nginxServerName || '_',
-        applicationKind: normalizeApplicationKind(target.applicationKind),
-      });
-      if (targetForm.projectType === 'backend') {
-        targetForm.requiredJdkAlias = parseMajorVersionFromAlias(targetForm.requiredJdkAlias);
-        targetForm.backendTemplate = target.backendTemplate || detectBackendTemplateKey({
-          buildCommand: target.buildCommand,
-          artifactDir: target.artifactDir,
-          artifactPattern: target.artifactPattern,
+      initializingTargetForm.value = false;
+      targetFormLoading.value = false;
+      // 将后台辅助网络请求延后一帧，避免与弹窗首帧绘制争抢主线程与 WebView 连接
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => {
+          if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
+          hydrateAuxiliaryOptions();
         });
+      } else {
+        hydrateAuxiliaryOptions();
       }
-      if (!targetForm.nginxInstanceId) {
-        const selectedServer = servers.value.find((server) => server.id === Number(targetForm.serverId));
-        targetForm.nginxInstanceId = getDefaultNginxInstance(selectedServer)?.id || 0;
-      }
-      const selectedServer = servers.value.find((server) => server.id === Number(targetForm.serverId));
-      const currentInstance = getSelectedNginxInstance(selectedServer);
-      const isManagedInstance = currentInstance?.instanceType === 'managed';
-      if (!isManagedInstance) {
-        targetForm.nginxSiteManaged = false;
-      }
-
-      await nextTick();
-      if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
-      syncTargetProjectSourceFieldState();
-      syncTargetProjectFieldState();
-      syncTargetBranchFieldState();
-      syncTargetServerFieldState();
-      syncTargetNginxInstanceFieldState();
-      syncTargetNginxSiteManagedState();
-      if (targetForm.projectType === 'backend') {
-        syncTargetEnvironmentFieldState();
-      }
-      syncTargetFormValues();
-      await nextTick();
     } catch (error: any) {
       if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
       message.error(getErrorMessage(error));
-      targetModalOpen.value = false; // 加载异常时自动关闭弹窗
+      targetModalOpen.value = false;
     } finally {
       if (currentSeq === targetModalOpenSequence) {
         initializingTargetForm.value = false;
@@ -1433,6 +1674,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     const finishSaveSuccess = async (savedTarget: DeployTarget, payloadToUse: DeployTargetPayload, isEditing: boolean) => {
       activeTargetId.value = savedTarget.id;
       targetModalOpen.value = false;
+      invalidateDeployRootServerOptionsCache(Number(payloadToUse.serverId || savedTarget.serverId || 0) || undefined);
       let refreshError: unknown;
       try {
         await refreshActiveTab({ force: true });
@@ -1570,6 +1812,9 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
         }
       }
       if (isBackend) {
+        if (!jdks.value.length) {
+          await ensureBackendFormOptions();
+        }
         if (payload.processMode === 'legacy') {
           message.warning('历史自定义启停命令已停用，请选择 PID 脚本或 systemd');
           return;
@@ -1696,6 +1941,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     if (!ensureLoggedIn()) return;
     if (!(await ensureTargetIdle(target, '删除'))) return;
     await deleteDeployTarget(target.id, target.projectName);
+    invalidateDeployRootServerOptionsCache(Number(target.serverId || 0) || undefined);
     message.success('部署目标已删除');
     await refreshActiveTab({ force: true });
   };
@@ -1813,14 +2059,34 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     await refreshTargetServiceLogs();
   };
 
-  /** 按当前筛选条件查询部署目标 */
-  const handleTargetFilterSearch = async () => {
+  /** 本地即时应用当前筛选条件（0ms 过滤内存全量列表，避免下拉切换触发整页网络重拉闪烁） */
+  const applyLocalTargetFilter = () => {
+    ensureTargetServerFilter();
+    targetFilterForm.nginxInstanceId = resolveInstanceFilterAfterServerChange(
+      targetFilterForm.nginxInstanceId,
+      targetInstanceFilterOptions.value
+    );
+    const filteredList = filterDeployTargets(allTargets.value, getTargetQueryParams());
+    targets.value = filteredList;
+  };
+
+  /** 按当前筛选条件查询部署目标（下拉切换走 0ms 本地筛选；主动点击「查询」可传 forceRefresh 刷新远端） */
+  const handleTargetFilterSearch = async (options?: { forceRefresh?: boolean }) => {
+    if (allTargets.value.length > 0 && !options?.forceRefresh) {
+      applyLocalTargetFilter();
+      return;
+    }
     await refreshActiveTab({ force: true });
   };
 
   /** 重置部署目标筛选条件 */
   const handleTargetFilterReset = async () => {
     Object.assign(targetFilterForm, { projectKeyword: '', branch: undefined, serverId: getDefaultTargetServerFilter(), nginxInstanceId: undefined });
+    if (allTargets.value.length > 0) {
+      applyLocalTargetFilter();
+      void refreshActiveTab({ silent: true }).catch(() => undefined);
+      return;
+    }
     await refreshActiveTab({ force: true });
   };
 
@@ -1830,6 +2096,8 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     targetModalOpenSequence += 1;
     backendOptionsLoaded = false;
     backendOptionsPromise = null;
+    clearDeployRootRecommendationCache();
+    clearProjectOptionsCache();
     stopTargetRuntimePolling();
     cancelPendingRequests();
     backendStatusAbortController?.abort();
@@ -1902,35 +2170,37 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   );
 
   watch([projectOptions, projectLoading], () => {
-    if (targetModalOpen.value) syncTargetProjectFieldState();
+    if (targetModalOpen.value && !initializingTargetForm.value) syncTargetProjectFieldState();
   });
 
-  watch(branchOptions, () => {
-    if (targetModalOpen.value) syncTargetBranchFieldState();
+  watch([branchOptions, branchLoading], () => {
+    if (targetModalOpen.value && !initializingTargetForm.value) syncTargetBranchFieldState();
   });
 
   watch(targetServerFilterOptions, () => {
-    if (targetModalOpen.value) syncTargetServerFieldState();
+    if (targetModalOpen.value && !initializingTargetForm.value) syncTargetServerFieldState();
   });
 
   watch(targetNginxInstanceOptions, () => {
-    if (targetModalOpen.value) {
-      syncTargetNginxInstanceFieldState();
-      syncTargetNginxSiteManagedState();
+    if (targetModalOpen.value && !initializingTargetForm.value) {
+      runInTargetFormBatch(() => {
+        syncTargetNginxInstanceFieldState();
+        syncTargetNginxSiteManagedState();
+      });
     }
   });
 
   watch(
     () => targetForm.nginxSiteManaged,
     () => {
-      if (targetModalOpen.value) syncTargetNginxSiteManagedState();
+      if (targetModalOpen.value && !initializingTargetForm.value) syncTargetNginxSiteManagedState();
     }
   );
 
   watch(
     () => targetForm.applicationKind,
     () => {
-      if (targetModalOpen.value) syncTargetNginxSiteManagedState();
+      if (targetModalOpen.value && !initializingTargetForm.value) syncTargetNginxSiteManagedState();
     }
   );
 
@@ -1958,22 +2228,15 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       const nextVisitUrl = syncVisitUrlWithListenPort(currentVisitUrl, previousPort, normalizedNext);
       if (nextVisitUrl === currentVisitUrl) return;
       targetForm.visitUrl = nextVisitUrl;
-      targetFormRef.value?.setValues?.({ visitUrl: nextVisitUrl });
+      withSuppressedFormEcho(() => {
+        targetFormRef.value?.setValues?.({ visitUrl: nextVisitUrl });
+      });
     }
   );
 
   watch(targetFormRef, (newRef) => {
     if (newRef && targetModalOpen.value) {
-      syncTargetProjectSourceFieldState();
-      syncTargetProjectFieldState();
-      syncTargetBranchFieldState();
-      syncTargetServerFieldState();
-      syncTargetNginxInstanceFieldState();
-      syncTargetNginxSiteManagedState();
-      if (targetForm.projectType === 'backend') {
-        syncTargetEnvironmentFieldState();
-      }
-      syncTargetFormValues();
+      syncAllTargetFormFields({ overwrite: true, clearErrors: true });
     }
   });
 
@@ -2156,6 +2419,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     targetFormRef,
     targetForm,
     targetFormModel,
+    updateTargetForm,
     targetSchema,
     serviceLogOpen,
     serviceLogLoading,

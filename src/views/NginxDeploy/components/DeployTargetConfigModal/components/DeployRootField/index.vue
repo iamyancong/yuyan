@@ -28,13 +28,13 @@ const {
   applyRecommendation, filterOption, handleFocus, handleSelect, handleValueChange,
 } = useDeployRootRecommendation(props, emit);
 
-// 提取并向外同步被占用的目录字典
+// 提取并向外同步被占用的目录字典（options 整体替换，无需 deep 遍历最多 200 项）
 watch(
   options,
   (opts) => {
     emit('update:occupiedMap', extractOccupiedMap(opts || []));
   },
-  { immediate: true, deep: true }
+  { immediate: true }
 );
 
 /** 当前提示是否属于警告状态。 */

@@ -151,3 +151,49 @@ test('远程应用目录达到上限时返回截断标识', async () => {
   assert.equal(result.directories.length, 1);
   assert.equal(result.truncated, true);
 });
+
+test('远程应用目录支持单次 SSH exec 快速扫描，且 exec 失败时自动回退 SFTP', async () => {
+  let sftpCalled = false;
+  const execConn = {
+    exec(_command, callback) {
+      const stream = new PassThrough();
+      stream.stderr = new PassThrough();
+      callback(null, stream);
+      queueMicrotask(() => {
+        stream.write('ROOT_INDEX\nDIR\toutsourced\nDIR\tassets\nDIR\t.hidden\nDIR\tdmJurisdictionBuilder\n');
+        stream.end();
+        stream.stderr.end();
+        stream.emit('close', 0);
+      });
+    },
+    sftp() {
+      sftpCalled = true;
+    },
+  };
+
+  const fastResult = await listRemoteApplicationDirectories(execConn, '/opt/yuyan/html');
+  assert.equal(sftpCalled, false, '单条 exec 成功时不应再开启 SFTP 通道');
+  assert.equal(fastResult.rootHasIndex, true);
+  assert.deepEqual(fastResult.directories, [
+    { name: 'dmJurisdictionBuilder', path: '/opt/yuyan/html/dmJurisdictionBuilder' },
+    { name: 'outsourced', path: '/opt/yuyan/html/outsourced' },
+  ]);
+  assert.equal(fastResult.truncated, false);
+
+  const fallbackConn = {
+    ...createDirectoryScanConn(),
+    exec(_command, callback) {
+      const stream = new PassThrough();
+      stream.stderr = new PassThrough();
+      callback(null, stream);
+      queueMicrotask(() => {
+        stream.end();
+        stream.stderr.end();
+        stream.emit('close', 2);
+      });
+    },
+  };
+  const fallbackResult = await listRemoteApplicationDirectories(fallbackConn, '/opt/yuyan/html');
+  assert.equal(fallbackResult.rootHasIndex, true);
+  assert.equal(fallbackResult.directories.length, 2);
+});

@@ -1,0 +1,52 @@
+/* 全局单例轻量悬浮提示（替代高频表格单元格内的数百个常驻 <a-tooltip>） */
+.yuyan-fast-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2100;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translate3d(-9999px, -9999px, 0);
+  transition: opacity 0.12s ease;
+  contain: layout style paint;
+
+  &.is-visible {
+    opacity: 1;
+    visibility: visible;
+  }
+
+  &__inner {
+    padding: 6px 10px;
+    color: rgba(255, 255, 255, 0.96);
+    font-size: 12px;
+    line-height: 1.5;
+    word-break: break-word;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.24);
+  }
+
+  &.is-pre-line &__title {
+    white-space: pre-line;
+  }
+
+  &__subtitle {
+    margin-top: 2px;
+    opacity: 0.78;
+    font-size: 12px;
+    word-break: break-all;
+  }
+}
+
+html[data-theme='dark'] .yuyan-fast-tooltip__inner {
+  background: rgba(30, 41, 59, 0.96);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .yuyan-fast-tooltip {
+    transition: none;
+  }
+}

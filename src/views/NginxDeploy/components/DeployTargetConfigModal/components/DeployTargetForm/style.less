@@ -24,20 +24,19 @@
   }
 
   :deep(.full-width-fs-explorer-item) {
-    margin-bottom: 0 !important;
+    display: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: 0 !important;
+    overflow: hidden !important;
+  }
 
-    &:not(:has(.inline-fs-card)) {
-      display: none !important;
-      margin: 0 !important;
-      padding: 0 !important;
-      height: 0 !important;
-      overflow: hidden !important;
-    }
-
-    &:has(.inline-fs-card) {
-      margin-top: 4px;
-      margin-bottom: 16px !important;
-    }
+  &.is-fs-explorer-open :deep(.full-width-fs-explorer-item) {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    margin-top: 4px !important;
+    margin-bottom: 16px !important;
   }
 }
 

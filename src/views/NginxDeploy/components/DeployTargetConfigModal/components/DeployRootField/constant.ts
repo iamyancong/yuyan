@@ -7,6 +7,8 @@ import type { DeployRootSelectOption } from '../../../../hooks/useDeployRootReco
 import { normalizePosix, isSubPathOrEqual } from '../../../RemoteFsSelectModal/constant.ts';
 
 export interface DeployRootFieldProps {
+  /** 所属弹窗是否处于打开状态（关闭时暂停目录识别与远端扫描） */
+  active?: boolean;
   modelValue?: string;
   projectType?: 'frontend' | 'backend';
   projectId?: number;

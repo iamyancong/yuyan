@@ -146,6 +146,12 @@ html[data-theme='dark'] {
   }
 }
 
+/* 关闭 vxe-table 固定列滚动阴影的 0.3s box-shadow 过渡，避免 macOS WKWebView 横向滚动时合成层反复重绘 */
+.vxe-table--fixed-left-wrapper,
+.vxe-table--fixed-right-wrapper {
+  transition: none !important;
+}
+
 /* 全局覆盖：dropdown / YTable 操作列「更多」Popover 内的链接按钮走主题色（弹出层 teleport 到 body） */
 .ant-dropdown {
   .ant-dropdown-menu {

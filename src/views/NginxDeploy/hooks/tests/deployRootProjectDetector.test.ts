@@ -165,15 +165,29 @@ test('构建命令包含命令替换或管道时拒绝继续猜测', async () =>
   assert.equal(pipeline.status, 'unresolved');
 });
 
-test('项目名称或描述明确标注主应用时直接选择根目录', async () => {
+test('项目名称或描述明确标注主应用时直接选择根目录且零仓库读取请求', async () => {
+  let readCount = 0;
   const result = await detectDeployApplication({
-    buildCommand: 'vite build',
+    buildCommand: 'pnpm build',
     projectDescription: 'Vue3 门户主应用',
-    readFile: createReader({}),
+    readFile: async () => {
+      readCount += 1;
+      return null;
+    },
   });
 
   assert.equal(result.status, 'resolved');
   assert.equal(result.kind, 'main');
+  assert.equal(readCount, 0, '明确主应用且构建命令安全时不应发起多余的仓库文件请求');
+});
+
+test('构建命令包含不安全语法时即便标注主应用也拒绝猜测', async () => {
+  const result = await detectDeployApplication({
+    buildCommand: 'vite build | tee build.log',
+    projectDescription: 'Vue3 门户主应用',
+    readFile: createReader({}),
+  });
+  assert.equal(result.status, 'unresolved');
 });
 
 test('构建命令带有前导 NODE_OPTIONS 环境变量时仍可正确解析 package scripts', async () => {

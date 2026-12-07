@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  createDeployRootScanCache,
   decorateDeployRootOptions,
   listDeployRootOptions,
   resolveDeployRootTemplate,
@@ -140,4 +141,61 @@ test('接口候选总数最多 200 项且优先保留根目录和已配置路径
   assert.equal(result.truncated, true);
   assert.equal(result.items[0].kind, 'root');
   assert.equal(result.items.some((item) => item.path.endsWith('/removed-app')), true);
+});
+
+test('目录扫描缓存：同服务器连续编辑不同目标复用 SSH 扫描，同时实时按 excludeTargetId 计算占用并支持强刷与失效', async () => {
+  let now = 1_000_000;
+  let sshCalls = 0;
+  const scanCache = createDeployRootScanCache({ ttlMs: 60_000, now: () => now });
+  const deps = {
+    teamId: 'team-a',
+    scanCache,
+    getServer: async () => ({
+      id: 7,
+      defaultDeployRoot: '/opt/yuyan/html',
+      nginxInstances: [{ id: 3, instanceType: 'managed', htmlRoot: '/opt/yuyan/html' }],
+    }),
+    getTargets: async () => [
+      { id: 11, deployRoot: '/opt/yuyan/html/app-a', projectName: '应用 A', defaultBranch: 'dev', envName: '测试' },
+      { id: 12, deployRoot: '/opt/yuyan/html/app-b', projectName: '应用 B', defaultBranch: 'dev', envName: '测试' },
+    ],
+    withConnection: async (_server, task) => {
+      sshCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return task({ fake: true });
+    },
+    scanDirectories: async () => ({
+      rootHasIndex: true,
+      truncated: false,
+      directories: [
+        { name: 'app-a', path: '/opt/yuyan/html/app-a' },
+        { name: 'app-b', path: '/opt/yuyan/html/app-b' },
+      ],
+    }),
+  };
+
+  // 1. 并发请求合并为 1 次 SSH，且各自按 excludeTargetId 独立计算占用状态
+  const [resFor11, resFor12] = await Promise.all([
+    listDeployRootOptions(7, { nginxInstanceId: 3, excludeTargetId: 11 }, deps),
+    listDeployRootOptions(7, { nginxInstanceId: 3, excludeTargetId: 12 }, deps),
+  ]);
+  assert.equal(sshCalls, 1, '并发请求应合并为 1 次 SSH 扫描');
+  assert.equal(resFor11.items.find((item) => item.path.endsWith('/app-a')).occupied, false);
+  assert.equal(resFor11.items.find((item) => item.path.endsWith('/app-b')).occupied, true);
+  assert.equal(resFor12.items.find((item) => item.path.endsWith('/app-a')).occupied, true);
+  assert.equal(resFor12.items.find((item) => item.path.endsWith('/app-b')).occupied, false);
+
+  // 2. TTL 内再次读取命中缓存，零新增 SSH
+  now += 30_000;
+  await listDeployRootOptions(7, { nginxInstanceId: 3, excludeTargetId: 11 }, deps);
+  assert.equal(sshCalls, 1);
+
+  // 3. refresh=true 显式强刷
+  await listDeployRootOptions(7, { nginxInstanceId: 3, excludeTargetId: 11, refresh: true }, deps);
+  assert.equal(sshCalls, 2);
+
+  // 4. 失效指定服务器后重新扫描
+  scanCache.invalidate(7);
+  await listDeployRootOptions(7, { nginxInstanceId: 3, excludeTargetId: 11 }, deps);
+  assert.equal(sshCalls, 3);
 });

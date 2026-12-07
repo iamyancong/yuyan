@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveRowActionLayout, resolveRowActionToken, type RowActionButton } from '../rowActionLayout.ts';
+import { computed, shallowReactive } from 'vue';
+import { isRowActionBusy, resolveRowActionLayout, resolveRowActionToken, type RowActionButton } from '../rowActionLayout.ts';
 
 const btn = (key: string, extra: Partial<RowActionButton> = {}): RowActionButton => ({ key, text: key, ...extra });
 
@@ -99,4 +100,25 @@ test('resolveRowActionToken：按行 id / key / 对象引用区分不同行，�
   const rowB = { name: 'b' };
   assert.equal(resolveRowActionToken({ row: rowA }), rowA);
   assert.notEqual(resolveRowActionToken({ row: rowA }), resolveRowActionToken({ row: rowB }));
+});
+
+test('isRowActionBusy：在 shallowReactive 初始空对象上能正确建立 computed 依赖，切换检测连接 loading', () => {
+  const busyRowByKey = shallowReactive<Record<string, unknown>>({});
+  const row1Busy = computed(() => isRowActionBusy(busyRowByKey, 'test', 101));
+  const row2Busy = computed(() => isRowActionBusy(busyRowByKey, 'test', 102));
+
+  assert.equal(row1Busy.value, false);
+  assert.equal(row2Busy.value, false);
+
+  busyRowByKey.test = 101;
+  assert.equal(row1Busy.value, true);
+  assert.equal(row2Busy.value, false);
+
+  delete busyRowByKey.test;
+  assert.equal(row1Busy.value, false);
+  assert.equal(row2Busy.value, false);
+
+  busyRowByKey.test = 0;
+  assert.equal(isRowActionBusy(busyRowByKey, 'test', 0), true);
+  assert.equal(isRowActionBusy(busyRowByKey, 'test', undefined), false);
 });

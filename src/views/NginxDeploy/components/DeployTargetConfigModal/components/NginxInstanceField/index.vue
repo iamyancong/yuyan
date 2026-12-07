@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import message from 'ant-design-vue/es/message';
 import { copyToClipboard } from '@yss-ui/utils';
+import { vFastTip } from '@/utils/fastTooltip';
 import {
   ArrowDownOutlined,
   CopyOutlined,
@@ -84,6 +85,9 @@ const copyPath = async (value: string) => {
   message.error('路径复制失败，请检查剪贴板权限');
 };
 
+/** 气泡卡片是否处于展开态：未悬停时延迟挂载复杂拓扑卡片 DOM */
+const popoverOpen = ref(false);
+
 /** 选择变化处理 */
 const handleChange = (val: unknown) => {
   emit('update:modelValue', val !== undefined && val !== null ? Number(val) : undefined);
@@ -125,9 +129,10 @@ const handleChange = (val: unknown) => {
       </a-select-option>
     </a-select>
 
-    <!-- 右侧悬浮查看绑定详情气泡卡片 -->
+    <!-- 右侧悬浮查看绑定详情气泡卡片（仅悬停展开时挂载内部拓扑 DOM） -->
     <a-popover
       v-if="server && instance && preview.isComplete"
+      v-model:open="popoverOpen"
       placement="bottomRight"
       trigger="hover"
       :arrow-point-at-center="true"
@@ -135,7 +140,7 @@ const handleChange = (val: unknown) => {
       :overlay-style="{ width: 'min(420px, calc(100vw - 32px))' }"
     >
       <template #content>
-        <div class="binding-popover-card">
+        <div v-if="popoverOpen" class="binding-popover-card">
           <div class="popover-card__header">
             <div class="header-title">
               <LinkOutlined class="icon" />
@@ -177,51 +182,43 @@ const handleChange = (val: unknown) => {
             <div class="meta-row">
               <span class="row-label">默认根目录</span>
               <div class="row-value-wrap">
-                <a-tooltip
-                  :title="preview.defaultRoot"
-                  placement="topLeft"
-                  overlay-class-name="nginx-binding-path-tooltip"
+                <span
+                  v-fast-tip="{ title: preview.defaultRoot, placement: 'topLeft', maxWidth: 460 }"
+                  class="row-value-preview"
                 >
-                  <span class="row-value-preview">
-                    <code class="row-val">{{ displayPaths.defaultRoot }}</code>
-                  </span>
-                </a-tooltip>
-                <a-tooltip title="复制完整路径">
-                  <button
-                    type="button"
-                    class="row-copy"
-                    aria-label="复制默认根目录"
-                    :disabled="preview.defaultRoot === '—'"
-                    @click="copyPath(preview.defaultRoot)"
-                  >
-                    <CopyOutlined />
-                  </button>
-                </a-tooltip>
+                  <code class="row-val">{{ displayPaths.defaultRoot }}</code>
+                </span>
+                <button
+                  v-fast-tip="'复制完整路径'"
+                  type="button"
+                  class="row-copy"
+                  aria-label="复制默认根目录"
+                  :disabled="preview.defaultRoot === '—'"
+                  @click="copyPath(preview.defaultRoot)"
+                >
+                  <CopyOutlined />
+                </button>
               </div>
             </div>
             <div class="meta-row">
               <span class="row-label">配置文件</span>
               <div class="row-value-wrap">
-                <a-tooltip
-                  :title="preview.confPath"
-                  placement="topLeft"
-                  overlay-class-name="nginx-binding-path-tooltip"
+                <span
+                  v-fast-tip="{ title: preview.confPath, placement: 'topLeft', maxWidth: 460 }"
+                  class="row-value-preview"
                 >
-                  <span class="row-value-preview">
-                    <code class="row-val">{{ displayPaths.confPath }}</code>
-                  </span>
-                </a-tooltip>
-                <a-tooltip title="复制完整路径">
-                  <button
-                    type="button"
-                    class="row-copy"
-                    aria-label="复制配置文件路径"
-                    :disabled="preview.confPath === '—'"
-                    @click="copyPath(preview.confPath)"
-                  >
-                    <CopyOutlined />
-                  </button>
-                </a-tooltip>
+                  <code class="row-val">{{ displayPaths.confPath }}</code>
+                </span>
+                <button
+                  v-fast-tip="'复制完整路径'"
+                  type="button"
+                  class="row-copy"
+                  aria-label="复制配置文件路径"
+                  :disabled="preview.confPath === '—'"
+                  @click="copyPath(preview.confPath)"
+                >
+                  <CopyOutlined />
+                </button>
               </div>
             </div>
           </div>

@@ -97,13 +97,16 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
    * 行内 loading 仅体现在当前被点击的那一行。
    * @param reasonKey deployActionReasons 里的操作 key（服务器表的编辑/删除用 serverEdit/serverDelete）
    */
+  /** 仅依赖目标运行态的操作 key；发布历史与服务器操作不应读取 targetRuntimeSnapshots，避免订阅无关轮询刷新 */
+  const TARGET_RUNTIME_DEPENDENT_KEYS = new Set(['edit', 'syncSite', 'delete', 'nginx']);
+
   const reasonFn =
     (reasonKey: string) =>
     ({ row }: { row?: any } = {}) =>
       resolveDeployActionReason(reasonKey, {
         role: userRole?.value,
         centralUnavailable: Boolean(params?.centralUnavailable?.value),
-        targetRunning: row ? isTargetRunning(row) : false,
+        targetRunning: row && TARGET_RUNTIME_DEPENDENT_KEYS.has(reasonKey) ? isTargetRunning(row) : false,
       });
 
   const serverActionConfig = computed<YTableActionConfig>(() => ({

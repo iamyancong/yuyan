@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import { RocketOutlined, EyeOutlined, CloudUploadOutlined } from '@ant-design/icons-vue';
+import { vFastTip } from '@/utils/fastTooltip';
 import type { GitLabProject, GroupTreeNode } from '@/api/gitlab';
 
 defineOptions({ name: 'ProjectActions' });
@@ -14,30 +16,21 @@ const emit = defineEmits<{
   (e: 'openNginxDeploy', record: GitLabProject): void;
 }>();
 
-/**
- * 判断当前行是否为 GitLab 分组。
- * @returns 是否为分组
- */
-const isGroupRow = () => 'isGroup' in props.record && props.record.isGroup;
+/** 判断当前行是否为 GitLab 分组 */
+const isGroupRow = computed(() => 'isGroup' in props.record && props.record.isGroup);
 </script>
 
 <template>
-  <div v-if="!isGroupRow()" class="actions-cell">
-    <a-tooltip title="配置 GitOps" placement="top">
-      <a-button type="text" class="action-btn action-btn-primary" @click="emit('openGitOps', record as GitLabProject)">
-        <RocketOutlined />
-      </a-button>
-    </a-tooltip>
-    <a-tooltip title="查看代码" placement="top">
-      <a-button type="text" class="action-btn action-btn-default" @click="emit('viewCode', record as GitLabProject)">
-        <EyeOutlined />
-      </a-button>
-    </a-tooltip>
-    <a-tooltip title="部署中心" placement="top">
-      <a-button type="text" class="action-btn action-btn-primary" @click="emit('openNginxDeploy', record as GitLabProject)">
-        <CloudUploadOutlined />
-      </a-button>
-    </a-tooltip>
+  <div v-if="!isGroupRow" class="actions-cell">
+    <a-button v-fast-tip="'配置 GitOps'" type="text" class="action-btn action-btn-primary" @click="emit('openGitOps', record as GitLabProject)">
+      <RocketOutlined />
+    </a-button>
+    <a-button v-fast-tip="'查看代码'" type="text" class="action-btn action-btn-default" @click="emit('viewCode', record as GitLabProject)">
+      <EyeOutlined />
+    </a-button>
+    <a-button v-fast-tip="'部署中心'" type="text" class="action-btn action-btn-primary" @click="emit('openNginxDeploy', record as GitLabProject)">
+      <CloudUploadOutlined />
+    </a-button>
   </div>
 </template>
 

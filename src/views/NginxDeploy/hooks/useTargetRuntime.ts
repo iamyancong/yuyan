@@ -21,6 +21,7 @@ import {
   shouldScheduleRuntimePoll,
   TARGET_RUNTIME_FALLBACK_CONCURRENCY,
 } from './targetRuntimePolicy';
+import { areRuntimeSnapshotsEqual } from './targetEditModalPolicy';
 
 /** 判断当前页面是否处于后台隐藏状态。 */
 const isPageHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
@@ -73,15 +74,18 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
     sseReconnectTimer = null;
   };
 
-  /** 将快照数组过滤为当前可见目标的运行态字典。 */
+  /** 将快照数组过滤为当前可见目标的运行态字典（内容未变时跳过赋值，避免整表无效重算）。 */
   const applySnapshotList = (items: DeployProgressSnapshot[], targetList: DeployTarget[] = targets.value) => {
     const visibleTargetIds = new Set(targetList.map((target) => target.id));
-    targetRuntimeSnapshots.value = items.reduce<Record<number, DeployProgressSnapshot>>((snapshotMap, snapshot) => {
+    const nextMap = items.reduce<Record<number, DeployProgressSnapshot>>((snapshotMap, snapshot) => {
       if (snapshot.running && visibleTargetIds.has(snapshot.targetId)) {
         snapshotMap[snapshot.targetId] = snapshot;
       }
       return snapshotMap;
     }, {});
+    if (!areRuntimeSnapshotsEqual(targetRuntimeSnapshots.value, nextMap)) {
+      targetRuntimeSnapshots.value = nextMap;
+    }
   };
 
   /** 根据当前任务与失败状态安排下一次刷新（当 SSE 已连接时自动跳过定时轮询）。 */
@@ -296,7 +300,9 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
       return;
     }
     if (!targetList.length) {
-      targetRuntimeSnapshots.value = {};
+      if (Object.keys(targetRuntimeSnapshots.value).length > 0) {
+        targetRuntimeSnapshots.value = {};
+      }
       targetRuntimeLoading.value = false;
       clearScheduledRefresh();
       return;
@@ -310,10 +316,13 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
       try {
         const snapshots = await fetchTargetSnapshots(targetList, controller.signal);
         if (controller.signal.aborted || sequence !== runtimeRefreshSequence || !runtimePollingEnabled) return;
-        targetRuntimeSnapshots.value = snapshots.reduce<Record<number, DeployProgressSnapshot>>((snapshotMap, snapshot) => {
+        const nextMap = snapshots.reduce<Record<number, DeployProgressSnapshot>>((snapshotMap, snapshot) => {
           snapshotMap[snapshot.targetId] = snapshot;
           return snapshotMap;
         }, {});
+        if (!areRuntimeSnapshotsEqual(targetRuntimeSnapshots.value, nextMap)) {
+          targetRuntimeSnapshots.value = nextMap;
+        }
         consecutiveFailures = 0;
       } catch {
         if (!controller.signal.aborted && sequence === runtimeRefreshSequence) consecutiveFailures += 1;

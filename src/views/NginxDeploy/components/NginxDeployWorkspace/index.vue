@@ -92,7 +92,7 @@ const handleOpenNginxRuntime = async () => {
             :instance-options="targetState.targetInstanceFilterOptions.value"
             :action-config="targetActionConfig"
             @update:filter-form="updateTargetFilterForm"
-            @search="targetState.handleTargetFilterSearch"
+            @search="(forceRefresh?: boolean) => targetState.handleTargetFilterSearch({ forceRefresh })"
             @reset="targetState.handleTargetFilterReset"
             @open-progress="progressState.openTargetProgress"
             @bind-instance="targetState.openEditTarget"

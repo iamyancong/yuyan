@@ -568,7 +568,41 @@ async function isRemoteFile(sftp, filePath, timeoutMs) {
 }
 
 /**
+ * 解析单次 POSIX Shell 目录扫描输出，生成与应用目录结构一致的结果。
+ * @param {string} stdout - Shell 标准输出
+ * @param {string} rootPath - 服务器部署根目录
+ * @param {number} limit - 最多返回的目录数量
+ * @returns {{rootHasIndex: boolean, directories: Array<{name: string, path: string}>, truncated: boolean}} 扫描结果
+ */
+function parseRemoteAppDirectoriesExecOutput(stdout, rootPath, limit) {
+  let rootHasIndex = false;
+  const names = [];
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    if (!rawLine) continue;
+    if (rawLine === 'ROOT_INDEX') {
+      rootHasIndex = true;
+      continue;
+    }
+    if (!rawLine.startsWith('DIR\t')) continue;
+    const name = rawLine.slice(4).trim();
+    if (!name || name.startsWith('.') || name === '.yuyan-backups') continue;
+    if (REMOTE_STATIC_ASSET_DIRS.has(name.toLowerCase())) continue;
+    names.push(name);
+  }
+  names.sort((left, right) => left.localeCompare(right, 'zh-CN'));
+  const truncated = names.length > limit;
+  const directories = names.slice(0, limit).map((name) => ({
+    name,
+    path: remoteJoin(rootPath, name),
+  }));
+  return { rootHasIndex, directories, truncated };
+}
+
+/**
  * 扫描部署根目录中的直属前端应用目录。
+ * @description 优先使用单条只读 POSIX Shell 命令一次往返完成检测（避免 SFTP 逐目录 stat N 次往返），
+ * 仅在连接不支持 exec 或命令受限时回退 SFTP 并发探测。
  * @param {Client} conn - SSH 客户端
  * @param {string} rootPath - 服务器部署根目录
  * @param {{limit?: number, timeoutMs?: number, concurrency?: number}} options - 扫描选项
@@ -578,6 +612,31 @@ export async function listRemoteApplicationDirectories(conn, rootPath, options =
   const limit = Math.min(Math.max(Number(options.limit || 200), 1), 200);
   const timeoutMs = Math.min(Math.max(Number(options.timeoutMs || 8_000), 1_000), 30_000);
   const concurrency = Math.min(Math.max(Number(options.concurrency || 8), 1), 16);
+
+  if (typeof conn?.exec === 'function') {
+    const script = [
+      'root="$1";',
+      '[ -d "$root" ] && [ -r "$root" ] || exit 2;',
+      '[ -f "$root/index.html" ] && printf \'ROOT_INDEX\\n\';',
+      'for entry in "$root"/*; do',
+      '  [ -d "$entry" ] || continue;',
+      '  [ -f "$entry/index.html" ] && printf \'DIR\\t%s\\n\' "${entry##*/}";',
+      'done',
+    ].join(' ');
+    try {
+      const result = await execSsh(conn, `sh -c ${shellQuote(script)} sh ${shellQuote(rootPath)}`, {
+        label: `扫描远程应用目录 ${rootPath}`,
+        timeoutMs,
+        allowFailure: true,
+      });
+      if (result.code === 0) {
+        return parseRemoteAppDirectoriesExecOutput(result.stdout, rootPath, limit);
+      }
+    } catch {
+      // exec 不可用或超时时静默回退 SFTP 探测，保持兼容
+    }
+  }
+
   const sftp = await withSftpTimeout(getSftp(conn), timeoutMs, '创建 SFTP 会话');
   const [rootHasIndex, entries] = await Promise.all([
     isRemoteFile(sftp, remoteJoin(rootPath, 'index.html'), timeoutMs),

@@ -46,8 +46,8 @@ const emit = defineEmits<{
   (e: 'update:filterForm', value: TargetFilterForm): void;
   /** 切换显示编排托管目标 */
   (e: 'update:showManagedTargets', value: boolean): void;
-  /** 触发搜索查询 */
-  (e: 'search'): void;
+  /** 触发搜索查询（forceRefresh=true 表示主动点查询刷新服务端，false 表示 0ms 本地即时筛选） */
+  (e: 'search', forceRefresh?: boolean): void;
   /** 触发重置筛选 */
   (e: 'reset'): void;
 }>();
@@ -83,7 +83,7 @@ const nginxInstanceId = computed({
       layout="horizontal"
       :label-col="{ style: { width: '60px' } }"
       :wrapper-col="{ style: { flex: 1 } }"
-      @submit.prevent="emit('search')"
+      @submit.prevent="emit('search', false)"
     >
       <a-row :gutter="[16, 12]" class="filter-row">
         <a-col :xs="24" :sm="12" :md="12" :xl="6">
@@ -93,7 +93,8 @@ const nginxInstanceId = computed({
               class="target-filter-bar__project"
               placeholder="搜索项目名称、路径或备注"
               allow-clear
-              @pressEnter="emit('search')"
+              @pressEnter="emit('search', false)"
+              @change="(e: any) => { if (!e?.target?.value) emit('search', false); }"
             />
           </a-form-item>
         </a-col>
@@ -112,7 +113,7 @@ const nginxInstanceId = computed({
               option-filter-prop="searchKey"
               option-label-prop="title"
               popup-class-name="project-select-dropdown"
-              @change="emit('search')"
+              @change="emit('search', false)"
             />
           </a-form-item>
         </a-col>
@@ -130,7 +131,7 @@ const nginxInstanceId = computed({
               :list-height="280"
               :list-item-height="56"
               popup-class-name="project-select-dropdown"
-              @change="emit('search')"
+              @change="emit('search', false)"
             />
           </a-form-item>
         </a-col>
@@ -150,13 +151,13 @@ const nginxInstanceId = computed({
               :list-item-height="56"
               popup-class-name="project-select-dropdown"
               :not-found-content="'该服务器暂无 Nginx 实例'"
-              @change="emit('search')"
+              @change="emit('search', false)"
             />
           </a-form-item>
         </a-col>
         <a-col :xs="24" :sm="12" :md="12" :xl="showInstanceFilter ? 4 : 8" class="target-filter-bar__actions">
           <a-space class="action-space">
-            <YButton type="primary" html-type="submit" :loading="loading" @click="emit('search')">
+            <YButton type="primary" :loading="loading" @click="emit('search', true)">
               <template #icon><SearchOutlined /></template>
               查询
             </YButton>

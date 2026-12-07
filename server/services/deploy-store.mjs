@@ -858,15 +858,50 @@ function listNginxInstancesByServerId(db, serverId) {
 }
 
 /**
+ * 批量读取多台服务器下的 Nginx 实例并按 server_id 分组（消除 listServers N+1 查询）。
+ * @param {DatabaseSync} db - 数据库实例
+ * @param {number[]} serverIds - 服务器 ID 列表
+ * @returns {Map<number, Object[]>} serverId -> Nginx 实例列表
+ */
+function listNginxInstancesByServerIds(db, serverIds) {
+  const grouped = new Map();
+  const normalizedIds = Array.from(new Set((serverIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0)));
+  if (!normalizedIds.length) return grouped;
+  const placeholders = normalizedIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT i.*, COUNT(t.id) AS target_count
+       FROM nginx_instances i
+       LEFT JOIN deploy_targets t ON t.nginx_instance_id = i.id
+       WHERE i.server_id IN (${placeholders})
+       GROUP BY i.id
+       ORDER BY i.instance_type = 'managed' DESC, i.updated_at DESC, i.id DESC`
+    )
+    .all(...normalizedIds);
+  for (const row of rows) {
+    const instance = mapNginxInstance(row);
+    const sid = Number(instance.serverId);
+    let bucket = grouped.get(sid);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(sid, bucket);
+    }
+    bucket.push(instance);
+  }
+  return grouped;
+}
+
+/**
  * 为服务器附加 Nginx 实例集合与过渡兼容运行时字段。
  * @param {DatabaseSync} db - 数据库实例
  * @param {Object} row - 服务器行
+ * @param {Object[]} [preloadedInstances] - 可选已批量加载的实例列表
  * @returns {Object|null} 服务器对象
  */
-function hydrateServer(db, row) {
+function hydrateServer(db, row, preloadedInstances) {
   const server = mapServer(row);
   if (!server) return null;
-  const instances = listNginxInstancesByServerId(db, server.id);
+  const instances = Array.isArray(preloadedInstances) ? preloadedInstances : listNginxInstancesByServerId(db, server.id);
   server.nginxInstances = instances;
   const managedRuntime = instances.find((item) => item.instanceType === 'managed' && item.initializedAt) || instances.find((item) => item.instanceType === 'managed');
   server.nginxRuntime = mapRuntimeFromInstance(managedRuntime);
@@ -2703,10 +2738,15 @@ function isRuntimeDefaultListenPort(db, payload) {
  */
 export async function listServers() {
   const db = await getDeployDb();
-  return db
+  const rows = db
     .prepare('SELECT * FROM deploy_servers WHERE team_id = ? ORDER BY sort_order ASC, updated_at DESC, id DESC')
-    .all(getRequestTeamId())
-    .map((row) => hydrateServer(db, row));
+    .all(getRequestTeamId());
+  if (!rows.length) return [];
+  const instancesByServerId = listNginxInstancesByServerIds(
+    db,
+    rows.map((row) => Number(row.id))
+  );
+  return rows.map((row) => hydrateServer(db, row, instancesByServerId.get(Number(row.id)) || []));
 }
 
 /**

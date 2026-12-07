@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ClearOutlined, DatabaseOutlined, ReloadOutlined } from '@ant-design/icons-vue';
 import { YButton, YTable } from '@yss-ui/components/lite';
+import { vFastTip } from '@/utils/fastTooltip';
 import {
   YUYAN_SELECT_CLASS,
   YUYAN_SELECT_DROPDOWN_CLASS,
@@ -114,12 +115,8 @@ const inlineCleanSelectOptions = INLINE_BACKUP_CLEAN_OPTIONS.map((item) =>
           </template>
           <template #managed="{ row }">
             <a-tag v-if="row.managed" color="processing">已纳管</a-tag>
-            <a-tooltip v-else-if="row.otherTeamManaged" title="归属其他团队部署目标，已自动隔离禁止清理">
-              <a-tag color="default">其他团队</a-tag>
-            </a-tooltip>
-            <a-tooltip v-else title="未纳管目录不参与一键全量瘦身，仅可逐个确认清理">
-              <a-tag color="warning">未纳管目录</a-tag>
-            </a-tooltip>
+            <a-tag v-else-if="row.otherTeamManaged" v-fast-tip="'归属其他团队部署目标，已自动隔离禁止清理'" color="default">其他团队</a-tag>
+            <a-tag v-else v-fast-tip="'未纳管目录不参与一键全量瘦身，仅可逐个确认清理'" color="warning">未纳管目录</a-tag>
           </template>
           <template #inlineBackupBytes="{ row }">
             <span :class="{ 'sg-text-warn': row.inlineBackupBytes > 0 }">{{ formatStorageBytes(row.inlineBackupBytes) }}</span>

@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { DeployRecord } from '@/api/deploy';
 import { openExternal } from '@/utils/open';
+import { vFastTip } from '@/utils/fastTooltip';
 import { getCommitMessageText, getShortCommitSha } from './constant';
 
 defineOptions({ name: 'DeployCommitMessageCell' });
@@ -14,24 +16,29 @@ interface DeployCommitMessageCellProps {
 }
 
 const props = defineProps<DeployCommitMessageCellProps>();
+
+/** 提交信息展示文本 */
+const commitMessage = computed(() => getCommitMessageText(props.record));
+
+/** 短 Commit SHA */
+const shortCommitSha = computed(() => getShortCommitSha(props.record));
 </script>
 
 <template>
   <div class="deploy-commit-message-cell">
     <!-- 第一行：提交信息 -->
-    <a-tooltip :title="getCommitMessageText(props.record)">
-      <a
-        v-if="props.commitUrl"
-        class="deploy-commit-message-cell__message"
-        :href="props.commitUrl"
-        @click.prevent.stop="openExternal(props.commitUrl)"
-      >
-        {{ getCommitMessageText(props.record) }}
-      </a>
-      <span v-else class="deploy-commit-message-cell__message deploy-commit-message-cell__message--text">
-        {{ getCommitMessageText(props.record) }}
-      </span>
-    </a-tooltip>
+    <a
+      v-if="props.commitUrl"
+      v-fast-tip="commitMessage"
+      class="deploy-commit-message-cell__message"
+      :href="props.commitUrl"
+      @click.prevent.stop="openExternal(props.commitUrl)"
+    >
+      {{ commitMessage }}
+    </a>
+    <span v-else v-fast-tip="commitMessage" class="deploy-commit-message-cell__message deploy-commit-message-cell__message--text">
+      {{ commitMessage }}
+    </span>
 
     <!-- 第二行：短 Commit 与当前版本标签 -->
     <div class="deploy-commit-message-cell__meta">
@@ -41,10 +48,10 @@ const props = defineProps<DeployCommitMessageCellProps>();
         :href="props.commitUrl"
         @click.prevent.stop="openExternal(props.commitUrl)"
       >
-        {{ getShortCommitSha(props.record) }}
+        {{ shortCommitSha }}
       </a>
       <span v-else class="deploy-commit-message-cell__sha">
-        {{ getShortCommitSha(props.record) }}
+        {{ shortCommitSha }}
       </span>
       <a-tag v-if="props.record.isCurrentVersion" color="processing" class="deploy-commit-message-cell__tag">
         当前

@@ -3,7 +3,7 @@
  * @description 管理表单模型、服务器实例联动及全宽文件浏览器状态
  */
 
-import { computed, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import { readNginxConf, type DeployServer, type NginxInstance, type DeployTargetPayload } from '@/api/deploy';
 import type { FormilyRef } from '../../../../../types';
@@ -50,11 +50,24 @@ export function useDeployTargetForm(
   /** 全局服务器列表上下文 */
   const { servers } = useNginxDeployContext();
 
-  /** 部署目标表单双向绑定模型 */
-  const formModel = computed({
-    get: () => props.form,
-    set: (value: Partial<DeployTargetPayload>) => emit('update:form', value || {}),
-  });
+  /** 首次挂载时的表单初始快照（非响应式引用，避免 Formily 内部 modelValue 监听回环） */
+  const initialFormValues = { ...props.form };
+
+  /** 部署目标表单只读视图（直接读取响应式 props.form，零对象浅拷贝开销） */
+  const formModel = computed(() => props.form);
+
+  /** 将 Formily 用户输入回流给外层 reactive targetForm（弹窗关闭/预热隐藏态严禁回流） */
+  const handleFormilyValuesChange = (values: Partial<DeployTargetPayload>) => {
+    if (!props.open) return;
+    emit('update:form', values || {});
+  };
+
+  /** 同步写入部分字段到外层 targetForm 与 Formily 内部状态 */
+  const patchFormValues = (patch: Partial<DeployTargetPayload>) => {
+    if (!props.open) return;
+    emit('update:form', patch);
+    formRef.value?.setValues?.(patch);
+  };
 
   /** 当前选中的部署服务器 */
   const selectedServer = computed<DeployServer | null>(() => {
@@ -91,10 +104,7 @@ export function useDeployTargetForm(
 
   /** 选定目录路径回填到表单 */
   const handleSelectPath = (path: string) => {
-    formModel.value = {
-      ...formModel.value,
-      deployRoot: path,
-    };
+    patchFormValues({ deployRoot: path });
   };
 
   /** 更新推荐占位映射字典 */
@@ -109,48 +119,51 @@ export function useDeployTargetForm(
       saved: baselineKind.value,
     });
     if ((formModel.value.applicationKind || '') !== resolved) {
-      formModel.value = {
-        ...formModel.value,
-        applicationKind: resolved,
-      };
+      patchFormValues({ applicationKind: resolved });
     }
   };
 
   /** 响应子组件回流的探测应用类型 */
   const handleDetectedKind = (kind: 'main' | 'micro' | '') => {
+    if (!props.open) return;
     detectedKind.value = normalizeApplicationKind(kind);
     updateResolvedKind();
   };
 
-  let lastTargetId = props.targetId;
   let syncAbortController: AbortController | null = null;
   let syncGeneration = 0;
   let disposed = false;
 
   watch(
-    () => props.targetId,
-    () => {
-      syncAbortController?.abort();
-      syncAbortController = null;
-      syncGeneration += 1;
-      syncingListenPortFromConf.value = false;
-      baselineKind.value = normalizeApplicationKind(props.form.applicationKind);
-      updateResolvedKind();
-      queueMicrotask(() => {
-        lastTargetId = props.targetId;
-      });
-    }
-  );
-
-  watch(
-    () => props.form.projectId,
-    () => {
-      if (props.targetId !== lastTargetId) {
+    [() => props.open, () => props.targetId, () => props.form.projectId],
+    ([isOpen, targetId, projectId], [prevOpen, prevTargetId, prevProjectId]) => {
+      if (!isOpen) {
+        if (prevOpen) {
+          isExplorerOpen.value = false;
+          syncAbortController?.abort();
+          syncAbortController = null;
+          syncGeneration += 1;
+          syncingListenPortFromConf.value = false;
+        }
         return;
       }
-      baselineKind.value = '';
-      detectedKind.value = '';
-      updateResolvedKind();
+      // 弹窗首次打开、重新打开或切换部署目标：同步新的已保存 applicationKind 基线，严禁把开窗回填误判为用户切换项目
+      if (!prevOpen || targetId !== prevTargetId) {
+        syncAbortController?.abort();
+        syncAbortController = null;
+        syncGeneration += 1;
+        syncingListenPortFromConf.value = false;
+        isExplorerOpen.value = false;
+        baselineKind.value = normalizeApplicationKind(props.form.applicationKind);
+        detectedKind.value = '';
+        return;
+      }
+      // 仅在弹窗已打开、加载完成且同一目标内用户手动切换项目时，重置应用类型基线
+      if (!props.loading && projectId !== prevProjectId) {
+        baselineKind.value = '';
+        detectedKind.value = '';
+        updateResolvedKind();
+      }
     }
   );
 
@@ -186,7 +199,7 @@ export function useDeployTargetForm(
   const applyListenPortSync = (): number | null => {
     const nextPort = listenPortSyncValue.value;
     if (!nextPort) return null;
-    formModel.value = { ...formModel.value, listenPort: nextPort };
+    patchFormValues({ listenPort: nextPort });
     return nextPort;
   };
 
@@ -261,24 +274,35 @@ export function useDeployTargetForm(
     if (!(await confirmListenPortSync(suggestion, plan, '同步到表单'))) return;
     if (!isSyncActive(generation, targetId, controller.signal)) return;
     // 访问地址与监听端口一次写入：托管站点的端口联动 watch 看到访问地址已是新端口就不会重复改写
-    formModel.value = { ...formModel.value, visitUrl: plan.visitUrl, listenPort: plan.listenPort };
-    formRef.value?.setValues?.({ visitUrl: plan.visitUrl, listenPort: plan.listenPort });
+    patchFormValues({ visitUrl: plan.visitUrl, listenPort: plan.listenPort });
     message.success(`监听端口已改为 ${plan.listenPort}，点「保存」后生效`);
   };
 
-  watch(formRef, (instance) => emit('formRefChange', instance), { flush: 'post' });
+  let lastEmittedFormRef: FormilyRef | null = null;
+  const emitFormRefIfChanged = (instance: FormilyRef | null) => {
+    if (instance === lastEmittedFormRef) return;
+    lastEmittedFormRef = instance;
+    emit('formRefChange', instance);
+  };
+
+  watch(formRef, (instance) => emitFormRefIfChanged(instance), { flush: 'post' });
+  onMounted(() => {
+    if (formRef.value) emitFormRefIfChanged(formRef.value);
+  });
   onUnmounted(() => {
     disposed = true;
     syncAbortController?.abort();
     syncAbortController = null;
     syncGeneration += 1;
     syncingListenPortFromConf.value = false;
-    emit('formRefChange', null);
+    emitFormRefIfChanged(null);
   });
 
   return {
     formRef,
     formModel,
+    initialFormValues,
+    handleFormilyValuesChange,
     selectedServer,
     selectedInstance,
     lockedScope,

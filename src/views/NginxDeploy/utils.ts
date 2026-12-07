@@ -319,7 +319,7 @@ export function createServerOptionsFromTargets(targetList: DeployTarget[]) {
 }
 
 /**
- * 刷新 Formily Select 字段数据源。
+ * 刷新 Formily Select 字段数据源（浅比较跳过无变化写入，减少无效响应式重绘）。
  * @param formRef 表单实例
  * @param fieldPath 字段路径
  * @param options 下拉选项
@@ -327,11 +327,23 @@ export function createServerOptionsFromTargets(targetList: DeployTarget[]) {
  */
 export function syncSelectFieldState(formRef: FormilyRef | null, fieldPath: string, options: unknown[], componentProps: Record<string, unknown> = {}) {
   formRef?.setFieldState?.(fieldPath, (state: any) => {
-    state.dataSource = options;
-    state.componentProps = {
-      ...(state.componentProps || {}),
-      ...componentProps,
-    };
+    if (state.dataSource !== options) {
+      state.dataSource = options;
+    }
+    const prevProps = (state.componentProps || {}) as Record<string, unknown>;
+    let propsChanged = false;
+    for (const [key, value] of Object.entries(componentProps)) {
+      if (prevProps[key] !== value) {
+        propsChanged = true;
+        break;
+      }
+    }
+    if (propsChanged) {
+      state.componentProps = {
+        ...prevProps,
+        ...componentProps,
+      };
+    }
   });
 }
 

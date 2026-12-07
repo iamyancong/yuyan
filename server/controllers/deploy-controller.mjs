@@ -163,7 +163,7 @@ import {
 } from '../services/backend-toolchain-service.mjs';
 import { listActiveCentralDeployOperations } from '../services/artifact-job-service.mjs';
 import { mergeDeployRuntimeSnapshots } from '../services/deploy-runtime-snapshot-service.mjs';
-import { listDeployRootOptions } from '../services/deploy-root-options-service.mjs';
+import { invalidateDeployRootScanCache, listDeployRootOptions } from '../services/deploy-root-options-service.mjs';
 import { discoverServerNginx } from '../services/nginx-discovery-service.mjs';
 import {
   createServerWithVerification,
@@ -1019,6 +1019,7 @@ export async function handleUpdateServer(req, res) {
     validateServerPayload({ ...req.body, id: req.params.id });
     const server = await updateServerWithVerification(Number(req.params.id), req.body);
     if (!server) return sendError(res, new Error('服务器不存在'), 404);
+    invalidateDeployRootScanCache(Number(req.params.id));
     res.json({ success: true, data: server });
   } catch (error) {
     sendError(res, error, 400);
@@ -1031,6 +1032,7 @@ export async function handleUpdateServer(req, res) {
 export async function handleDeleteServer(req, res) {
   try {
     const result = await deleteServer(Number(req.params.id), { requireEmpty: String(req.query?.requireEmpty || '') === '1' });
+    invalidateDeployRootScanCache(Number(req.params.id));
     res.json({ success: true, data: result });
   } catch (error) {
     sendError(res, error);
@@ -1072,6 +1074,7 @@ export async function handleListDeployRootOptions(req, res) {
       data: await listDeployRootOptions(Number(req.params.id), {
         nginxInstanceId: Number(req.query?.nginxInstanceId || 0),
         excludeTargetId: Number(req.query?.excludeTargetId || 0),
+        refresh: String(req.query?.refresh || '') === '1',
       }),
     });
   } catch (error) {
@@ -1116,7 +1119,9 @@ export async function handleDiscoverServerNginx(req, res) {
 export async function handleCreateNginxInstance(req, res) {
   try {
     validateNginxInstancePayload(req.body || {});
-    res.json({ success: true, data: await createNginxInstance(Number(req.params.id), req.body || {}) });
+    const created = await createNginxInstance(Number(req.params.id), req.body || {});
+    invalidateDeployRootScanCache(Number(req.params.id));
+    res.json({ success: true, data: created });
   } catch (error) {
     sendError(res, error, 400);
   }
@@ -1130,6 +1135,7 @@ export async function handleUpdateNginxInstance(req, res) {
     validateNginxInstancePayload(req.body || {});
     const instance = await updateNginxInstance(Number(req.params.id), req.body || {});
     if (!instance) return sendError(res, new Error('Nginx 实例不存在'), 404);
+    invalidateDeployRootScanCache(Number(instance.serverId || 0) || undefined);
     res.json({ success: true, data: instance });
   } catch (error) {
     sendError(res, error, 400);
@@ -1141,7 +1147,9 @@ export async function handleUpdateNginxInstance(req, res) {
  */
 export async function handleDeleteNginxInstance(req, res) {
   try {
-    res.json({ success: true, data: await deleteNginxInstance(Number(req.params.id)) });
+    const result = await deleteNginxInstance(Number(req.params.id));
+    invalidateDeployRootScanCache();
+    res.json({ success: true, data: result });
   } catch (error) {
     sendError(res, error, 400);
   }

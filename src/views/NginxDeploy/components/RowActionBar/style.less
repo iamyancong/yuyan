@@ -43,6 +43,14 @@
       border-color: var(--border-color-split);
       cursor: not-allowed;
     }
+
+    &.is-busy:disabled {
+      color: var(--primary-color-text, var(--primary-color));
+      background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+      border-color: color-mix(in srgb, var(--primary-color) 28%, transparent);
+      opacity: 0.78;
+      cursor: progress;
+    }
   }
 
   /* 文字链接：发布编排矩阵等密集表格行操作 */
@@ -72,6 +80,12 @@
     &:disabled {
       color: var(--disabled-text);
       cursor: not-allowed;
+    }
+
+    &.is-busy:disabled {
+      color: var(--primary-color-text, var(--primary-color));
+      opacity: 0.72;
+      cursor: progress;
     }
   }
 
@@ -106,6 +120,12 @@
     &:disabled {
       color: var(--disabled-text);
       cursor: not-allowed;
+    }
+
+    &.is-busy:disabled {
+      color: var(--primary-color-text, var(--primary-color));
+      opacity: 0.78;
+      cursor: progress;
     }
   }
 }

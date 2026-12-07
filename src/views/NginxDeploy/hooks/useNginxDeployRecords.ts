@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, reactive, ref, watch, type Ref } from 'vue';
+import { computed, onScopeDispose, reactive, ref, shallowRef, watch, type Ref } from 'vue';
 import message from 'ant-design-vue/es/message';
 import {
   getDeployRecord,
@@ -52,8 +52,8 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
   const projectType = params?.projectType ?? context?.projectType ?? ref<'all' | 'frontend' | 'backend'>('all');
 
   const recordLogLoading = ref(false);
-  const records = ref<DeployRecord[]>([]);
-  const recordTargets = ref<DeployTarget[]>([]);
+  const records = shallowRef<DeployRecord[]>([]);
+  const recordTargets = shallowRef<DeployTarget[]>([]);
   const recordServerFilter = ref<number | undefined>();
   const recordTargetFilter = ref<string | undefined>();
   const recordProjectFilter = recordTargetFilter;

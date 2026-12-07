@@ -51,8 +51,8 @@ importers:
         specifier: ^2.0.3
         version: 2.0.3(@vue/reactivity@3.5.46)(vue@3.5.46(typescript@5.8.3))
       '@yss-ui/components':
-        specifier: ^1.11.0
-        version: 1.11.0(ant-design-vue@4.2.6(vue@3.5.46(typescript@5.8.3)))(dayjs@1.11.21)(typescript@5.8.3)(vite@7.3.5(@types/node@26.0.0)(less@4.6.7))(vue@3.5.46(typescript@5.8.3))
+        specifier: ^1.13.0
+        version: 1.13.0(ant-design-vue@4.2.6(vue@3.5.46(typescript@5.8.3)))(dayjs@1.11.21)(typescript@5.8.3)(vite@7.3.5(@types/node@26.0.0)(less@4.6.7))(vue-router@4.6.4(vue@3.5.46(typescript@5.8.3)))(vue@3.5.46(typescript@5.8.3))
       '@yss-ui/hooks':
         specifier: ^1.2.1
         version: 1.2.1(typescript@5.8.3)
@@ -547,7 +547,7 @@ packages:
     resolution: {integrity: sha512-7AdCK9PQyiljKoBDbN8OuctCbd/esdwZPQ8RtOE3SsyQtUpiPb+ND75q0jEhC1m1ecBI0MFNeLJvwIh9iKHRcQ==, tarball: https://registry.npmmirror.com/@radix-ui/primitive/-/primitive-1.1.4.tgz}
 
   '@radix-ui/react-arrow@1.1.10':
-    resolution: {integrity: sha512-j2VTDz1vgCsmuG0k5lBfOcM8n5JPFqZBcMryasFjHYMhwxYL5SRUV5lMSUpRdNtw3D/Sv8pzJtrlAgkssYSsQQ==, tarball: https://registry.npmmirror.com/@radix-ui/react-arrow/-/react-arrow-1.1.10.tgz}
+    resolution: {integrity: sha512-j2VTDz1vgCsmuG0k5lBfOcM8n5JPFqZBcMryasFjHYMhwxYL5SRUV5lMSUpRdNtw3D/Sv8pzJtrlAgkssYSsQQ==, tarball: https://registry.npmjs.org/@radix-ui/react-arrow/-/react-arrow-1.1.10.tgz}
     peerDependencies:
       '@types/react': '*'
       '@types/react-dom': '*'
@@ -560,7 +560,7 @@ packages:
         optional: true
 
   '@radix-ui/react-collection@1.1.10':
-    resolution: {integrity: sha512-IVVz4EvBcKjrzKgof714qDnz/SzQAkLA2Emh5edlHbgcE6fNd3Un6CJLlaYcnm8N4JmAtzQgse4dOKxcD2yc9g==, tarball: https://registry.npmmirror.com/@radix-ui/react-collection/-/react-collection-1.1.10.tgz}
+    resolution: {integrity: sha512-IVVz4EvBcKjrzKgof714qDnz/SzQAkLA2Emh5edlHbgcE6fNd3Un6CJLlaYcnm8N4JmAtzQgse4dOKxcD2yc9g==, tarball: https://registry.npmjs.org/@radix-ui/react-collection/-/react-collection-1.1.10.tgz}
     peerDependencies:
       '@types/react': '*'
       '@types/react-dom': '*'
@@ -761,7 +761,7 @@ packages:
         optional: true
 
   '@radix-ui/react-roving-focus@1.1.13':
-    resolution: {integrity: sha512-9gkwneI0guf8JDmrFxPjJF6Ozzgioyw+/lonYNCwefS9ZHA05er0BVHiXr+LbWGHxUfczvMY6G1oiZZi1VzjRw==, tarball: https://registry.npmmirror.com/@radix-ui/react-roving-focus/-/react-roving-focus-1.1.13.tgz}
+    resolution: {integrity: sha512-9gkwneI0guf8JDmrFxPjJF6Ozzgioyw+/lonYNCwefS9ZHA05er0BVHiXr+LbWGHxUfczvMY6G1oiZZi1VzjRw==, tarball: https://registry.npmjs.org/@radix-ui/react-roving-focus/-/react-roving-focus-1.1.13.tgz}
     peerDependencies:
       '@types/react': '*'
       '@types/react-dom': '*'
@@ -796,7 +796,7 @@ packages:
         optional: true
 
   '@radix-ui/react-use-callback-ref@1.1.2':
-    resolution: {integrity: sha512-xCso9j1/u8sEgP1RNHjFrXJLApL8LiqOkI1R4ywuN00rxWdYg4oQXuwKLS3i0j5NWLromUD27/4nlxj2UFVvIw==, tarball: https://registry.npmmirror.com/@radix-ui/react-use-callback-ref/-/react-use-callback-ref-1.1.2.tgz}
+    resolution: {integrity: sha512-xCso9j1/u8sEgP1RNHjFrXJLApL8LiqOkI1R4ywuN00rxWdYg4oQXuwKLS3i0j5NWLromUD27/4nlxj2UFVvIw==, tarball: https://registry.npmjs.org/@radix-ui/react-use-callback-ref/-/react-use-callback-ref-1.1.2.tgz}
     peerDependencies:
       '@types/react': '*'
       react: ^16.8 || ^17.0 || ^18.0 || ^19.0 || ^19.0.0-rc
@@ -814,7 +814,7 @@ packages:
         optional: true
 
   '@radix-ui/react-use-effect-event@0.0.3':
-    resolution: {integrity: sha512-6c8ZqvPTWILEKnyVkP53EGRCcpnJiKTC21sS/6R1GF5xKyHJJWQEPfkqlcgUkdRQivd6tb23abUwe4ngWmY0JA==, tarball: https://registry.npmmirror.com/@radix-ui/react-use-effect-event/-/react-use-effect-event-0.0.3.tgz}
+    resolution: {integrity: sha512-6c8ZqvPTWILEKnyVkP53EGRCcpnJiKTC21sS/6R1GF5xKyHJJWQEPfkqlcgUkdRQivd6tb23abUwe4ngWmY0JA==, tarball: https://registry.npmjs.org/@radix-ui/react-use-effect-event/-/react-use-effect-event-0.0.3.tgz}
     peerDependencies:
       '@types/react': '*'
       react: ^16.8 || ^17.0 || ^18.0 || ^19.0 || ^19.0.0-rc
@@ -841,7 +841,7 @@ packages:
         optional: true
 
   '@radix-ui/react-use-rect@1.1.2':
-    resolution: {integrity: sha512-d8a+bBY/FxikNPlgJJoaBHZX+zKVbWHYJGTLnLvveQgFSTntkGdEKv3JDtHrMS0DNYpllz2nRsTLGLKYttbpmw==, tarball: https://registry.npmmirror.com/@radix-ui/react-use-rect/-/react-use-rect-1.1.2.tgz}
+    resolution: {integrity: sha512-d8a+bBY/FxikNPlgJJoaBHZX+zKVbWHYJGTLnLvveQgFSTntkGdEKv3JDtHrMS0DNYpllz2nRsTLGLKYttbpmw==, tarball: https://registry.npmjs.org/@radix-ui/react-use-rect/-/react-use-rect-1.1.2.tgz}
     peerDependencies:
       '@types/react': '*'
       react: ^16.8 || ^17.0 || ^18.0 || ^19.0 || ^19.0.0-rc
@@ -850,7 +850,7 @@ packages:
         optional: true
 
   '@radix-ui/react-use-size@1.1.2':
-    resolution: {integrity: sha512-giWQp+4mxjBPt4KZ0MmyuykFNWfbDxKt4x+fPkRYmgRFJSbCZFzUglvMb/Kjn38tm10YP4ufiQZDx3zna4LU6w==, tarball: https://registry.npmmirror.com/@radix-ui/react-use-size/-/react-use-size-1.1.2.tgz}
+    resolution: {integrity: sha512-giWQp+4mxjBPt4KZ0MmyuykFNWfbDxKt4x+fPkRYmgRFJSbCZFzUglvMb/Kjn38tm10YP4ufiQZDx3zna4LU6w==, tarball: https://registry.npmjs.org/@radix-ui/react-use-size/-/react-use-size-1.1.2.tgz}
     peerDependencies:
       '@types/react': '*'
       react: ^16.8 || ^17.0 || ^18.0 || ^19.0 || ^19.0.0-rc
@@ -859,7 +859,7 @@ packages:
         optional: true
 
   '@radix-ui/rect@1.1.2':
-    resolution: {integrity: sha512-xnXE7wG13PI+cxieVssYXlQJuYVRhH9NBoxt3KNwzghDIA69GMm7d4wXRouHIYjE+KvS6U/MsMO73NdS2MH9ZA==, tarball: https://registry.npmmirror.com/@radix-ui/rect/-/rect-1.1.2.tgz}
+    resolution: {integrity: sha512-xnXE7wG13PI+cxieVssYXlQJuYVRhH9NBoxt3KNwzghDIA69GMm7d4wXRouHIYjE+KvS6U/MsMO73NdS2MH9ZA==, tarball: https://registry.npmjs.org/@radix-ui/rect/-/rect-1.1.2.tgz}
 
   '@rolldown/pluginutils@1.0.1':
     resolution: {integrity: sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==, tarball: https://registry.npmmirror.com/@rolldown/pluginutils/-/pluginutils-1.0.1.tgz}
@@ -1792,8 +1792,8 @@ packages:
       '@vue/reactivity': ^3.5.27
       vue: ^3.5.27
 
-  '@yss-ui/components@1.11.0':
-    resolution: {integrity: sha512-Pd71GU75vAiCne01NyRsKVn5DRW8orkc6lTfa3UrBXfplP25KWoTAhhu9tkbdEtSk05glK4zMwEEyG3AgXXX9w==, tarball: https://registry.npmmirror.com/@yss-ui/components/-/components-1.11.0.tgz}
+  '@yss-ui/components@1.13.0':
+    resolution: {integrity: sha512-RgI+qMsIjUEMuCWg6c6qlYGDJhMFlNhly8oTda+0oMhRhdrrYEjnTGLNu3E+ugT6wxMHQZLCZsidTGbhS9/WGA==, tarball: https://registry.npmjs.org/@yss-ui/components/-/components-1.13.0.tgz}
     peerDependencies:
       '@aiden0z/pptx-renderer': ~1.4.0
       ant-design-vue: ^4.0.7
@@ -1809,11 +1809,20 @@ packages:
   '@yss-ui/hooks@1.2.1':
     resolution: {integrity: sha512-+Vp9xhdsai/gKFUhu/TPhGITougJgQlqNhUBR7PsuoWRId/V3rHpMI5F2Lzo/5AGBkUr487vWK5ZGDLcGC0BIQ==, tarball: https://registry.npmmirror.com/@yss-ui/hooks/-/hooks-1.2.1.tgz}
 
-  '@yss-ui/theme@1.0.3':
-    resolution: {integrity: sha512-pF3LbnesmnygUj3fqnIHVMdi8WHcWOqphtuacrnXGPQ/h9cw7k1/zgXdP/egGUS9W2/gEvzJ0LIVQdf0dPYvQw==, tarball: https://registry.npmmirror.com/@yss-ui/theme/-/theme-1.0.3.tgz}
+  '@yss-ui/hooks@1.3.0':
+    resolution: {integrity: sha512-XH1ho1r6wbDPHzXnBRys7KFIsxLqXtDl0H2Ft9zrPL7FBxfSJ48WP7/XhHJ7wwhB2dhktvjMfAUax0yaYn7/FQ==, tarball: https://registry.npmjs.org/@yss-ui/hooks/-/hooks-1.3.0.tgz}
+    peerDependencies:
+      vue: '>=3.3.0'
+      vue-router: ^4.0.0
+
+  '@yss-ui/theme@1.0.4':
+    resolution: {integrity: sha512-A3E6UhqnZexq2c+zkxKSVFubCDKyp1v0FLl0YlS6D1mGKAlemxs8au3CWASQhk9ivAaS6/rUp/dCVhIGDLvdBg==, tarball: https://registry.npmjs.org/@yss-ui/theme/-/theme-1.0.4.tgz}
 
   '@yss-ui/utils@1.0.6':
     resolution: {integrity: sha512-f/owRosLC1muucWcwYnU95MKtOF4+WyXxutcZyLxlQkNKeqhceLMtlq/R47KCT8GUFv2SfUJffv7l2ibAsnt8Q==, tarball: https://registry.npmmirror.com/@yss-ui/utils/-/utils-1.0.6.tgz}
+
+  '@yss-ui/utils@1.0.7':
+    resolution: {integrity: sha512-Q0yU0vSvLv8NJpa+/eJ0+852FczF68MdG+O3QNLcQaFRWG9nTBAE/tl9eZAxEerAB8Uw5ZzeGkVnWOXVe/VQIQ==, tarball: https://registry.npmjs.org/@yss-ui/utils/-/utils-1.0.7.tgz}
 
   accepts@2.0.0:
     resolution: {integrity: sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng==, tarball: https://registry.npmmirror.com/accepts/-/accepts-2.0.0.tgz}
@@ -2578,6 +2587,10 @@ packages:
 
   once@1.4.0:
     resolution: {integrity: sha512-lNaJgI+2Q5URQBkccEKHTQOPaXdUxnZZElQTZY0MFUAuaEqe1E+Nyvgdz/aIyNi6Z9MzO5dv1H8n58/GELp3+w==, tarball: https://registry.npmmirror.com/once/-/once-1.4.0.tgz}
+
+  ooxml-encryption@1.0.0:
+    resolution: {integrity: sha512-lissRAzUJaLmze7zg6X3Bzbyo1BQsldREEmqUXS2bLcqim3Vtr7FheagcWsXqJPNM78K2KrPmN69CADkg8SNcA==, tarball: https://registry.npmmirror.com/ooxml-encryption/-/ooxml-encryption-1.0.0.tgz}
+    engines: {node: '>=20'}
 
   opentype.js@2.0.0:
     resolution: {integrity: sha512-kCyjv6xdDY1W/jLWZ/L3QhhTlKUqDZMQ5+Jdlw12b3dXkKNpYBqqlMMj0YDQPShWFTMwgZI1hG14kN3XUDSg/A==, tarball: https://registry.npmmirror.com/opentype.js/-/opentype.js-2.0.0.tgz}
@@ -5667,7 +5680,7 @@ snapshots:
       '@xyflow/system': 1.0.1
       vue: 3.5.46(typescript@5.8.3)
 
-  '@yss-ui/components@1.11.0(ant-design-vue@4.2.6(vue@3.5.46(typescript@5.8.3)))(dayjs@1.11.21)(typescript@5.8.3)(vite@7.3.5(@types/node@26.0.0)(less@4.6.7))(vue@3.5.46(typescript@5.8.3))':
+  '@yss-ui/components@1.13.0(ant-design-vue@4.2.6(vue@3.5.46(typescript@5.8.3)))(dayjs@1.11.21)(typescript@5.8.3)(vite@7.3.5(@types/node@26.0.0)(less@4.6.7))(vue-router@4.6.4(vue@3.5.46(typescript@5.8.3)))(vue@3.5.46(typescript@5.8.3))':
     dependencies:
       '@ant-design/icons-vue': 7.0.1(vue@3.5.46(typescript@5.8.3))
       '@formily/antdv': 2.0.1-beta.3(typescript@5.8.3)(vue@3.5.46(typescript@5.8.3))
@@ -5675,9 +5688,9 @@ snapshots:
       '@formily/json-schema': 2.3.7(typescript@5.8.3)
       '@formily/validator': 2.3.7
       '@formily/vue': 2.3.7(typescript@5.8.3)(vue@3.5.46(typescript@5.8.3))
-      '@yss-ui/hooks': 1.2.1(typescript@5.8.3)
-      '@yss-ui/theme': 1.0.3
-      '@yss-ui/utils': 1.0.6
+      '@yss-ui/hooks': 1.3.0(vue-router@4.6.4(vue@3.5.46(typescript@5.8.3)))(vue@3.5.46(typescript@5.8.3))
+      '@yss-ui/theme': 1.0.4
+      '@yss-ui/utils': 1.0.7
       ant-design-vue: 4.2.6(vue@3.5.46(typescript@5.8.3))
       dayjs: 1.11.21
       vue: 3.5.46(typescript@5.8.3)
@@ -5697,6 +5710,7 @@ snapshots:
       monaco-editor: 0.54.0
       monaco-editor-nls: 3.1.0
       numfmt: 3.2.4
+      ooxml-encryption: 1.0.0
       prettier: 3.8.4
       prettier-plugin-nginx: 1.0.3
       react: 18.3.1
@@ -5710,6 +5724,7 @@ snapshots:
       - '@types/react-dom'
       - '@vue/composition-api'
       - typescript
+      - vue-router
 
   '@yss-ui/hooks@1.2.1(typescript@5.8.3)':
     dependencies:
@@ -5721,9 +5736,20 @@ snapshots:
       - '@vue/composition-api'
       - typescript
 
-  '@yss-ui/theme@1.0.3': {}
+  '@yss-ui/hooks@1.3.0(vue-router@4.6.4(vue@3.5.46(typescript@5.8.3)))(vue@3.5.46(typescript@5.8.3))':
+    dependencies:
+      '@vueuse/core': 10.11.1(vue@3.5.46(typescript@5.8.3))
+      screenfull: 6.0.2
+      vue: 3.5.46(typescript@5.8.3)
+      vue-router: 4.6.4(vue@3.5.46(typescript@5.8.3))
+    transitivePeerDependencies:
+      - '@vue/composition-api'
+
+  '@yss-ui/theme@1.0.4': {}
 
   '@yss-ui/utils@1.0.6': {}
+
+  '@yss-ui/utils@1.0.7': {}
 
   accepts@2.0.0:
     dependencies:
@@ -6054,7 +6080,7 @@ snapshots:
   dom-helpers@5.2.1:
     dependencies:
       '@babel/runtime': 7.29.7
-      csstype: 3.2.3
+      csstype: 3.2.4
     optional: true
 
   dom-scroll-into-view@2.0.1: {}
@@ -6534,6 +6560,9 @@ snapshots:
   once@1.4.0:
     dependencies:
       wrappy: 1.0.2
+
+  ooxml-encryption@1.0.0:
+    optional: true
 
   opentype.js@2.0.0:
     optional: true

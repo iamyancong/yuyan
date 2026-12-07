@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { LoadingOutlined } from '@ant-design/icons-vue';
 import type { DeployTarget } from '@/api/deploy';
+import { vFastTip } from '@/utils/fastTooltip';
 import {
   formatDeployDateTime,
   getDeployProgressActionLabel,
@@ -78,10 +79,10 @@ const progressPercent = computed(() => {
   return running.value ? 4 : 0;
 });
 
-/** 运行态进度条样式变量 */
-const progressStyle = computed(() => ({
-  '--runtime-progress': `${progressPercent.value}%`,
-}));
+/** 运行态进度条样式变量（空闲行返回 undefined，避免给所有空闲行写入内联样式对象） */
+const progressStyle = computed(() =>
+  running.value ? { '--runtime-progress': `${progressPercent.value}%` } : undefined
+);
 
 /** 运行态悬浮提示 */
 const tooltipTitle = computed(() => {
@@ -101,26 +102,25 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <a-tooltip :title="tooltipTitle" placement="top">
-    <span
-      class="target-runtime-cell"
-      :class="[serviceState.className, { 'is-running': running, 'is-clickable': running }]"
-      :style="progressStyle"
-      @click="running && emit('click')"
-    >
-      <span class="target-runtime-cell__indicator">
-        <span v-if="running" class="target-runtime-cell__spinner">
-          <LoadingOutlined />
-        </span>
-        <span v-else class="target-runtime-cell__dot" />
+  <span
+    v-fast-tip="tooltipTitle"
+    class="target-runtime-cell"
+    :class="[serviceState.className, { 'is-running': running, 'is-clickable': running }]"
+    :style="progressStyle"
+    @click="running && emit('click')"
+  >
+    <span class="target-runtime-cell__indicator">
+      <span v-if="running" class="target-runtime-cell__spinner">
+        <LoadingOutlined />
       </span>
-      <span class="target-runtime-cell__content">
-        <strong>{{ running ? runningHeadline : serviceState.title }}</strong>
-        <small>{{ running ? runningDetailText : serviceState.detail }}</small>
-      </span>
-      <span v-if="running" class="target-runtime-cell__progress" />
+      <span v-else class="target-runtime-cell__dot" />
     </span>
-  </a-tooltip>
+    <span class="target-runtime-cell__content">
+      <strong>{{ running ? runningHeadline : serviceState.title }}</strong>
+      <small>{{ running ? runningDetailText : serviceState.detail }}</small>
+    </span>
+    <span v-if="running" class="target-runtime-cell__progress" />
+  </span>
 </template>
 
 <style scoped lang="less">

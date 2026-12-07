@@ -2,6 +2,7 @@
 import { defineAsyncComponent } from 'vue';
 import { ExclamationCircleOutlined } from '@ant-design/icons-vue';
 import { YssFormily } from '@yss-ui/components/lite';
+import { vFastTip } from '@/utils/fastTooltip';
 import DeployRootField from '../DeployRootField/index.vue';
 import NginxInstanceField from '../NginxInstanceField/index.vue';
 import type { DeployTargetFormEmits, DeployTargetFormProps } from './constant';
@@ -17,6 +18,8 @@ const emit = defineEmits<DeployTargetFormEmits>();
 const {
   formRef,
   formModel,
+  initialFormValues,
+  handleFormilyValuesChange,
   selectedServer,
   selectedInstance,
   lockedScope,
@@ -38,9 +41,15 @@ const {
 </script>
 
 <template>
-  <section class="target-config-form">
-    <a-spin :spinning="loading" tip="正在加载项目分支信息...">
-      <YssFormily ref="formRef" v-model:modelValue="formModel" :schema="schema">
+  <section class="target-config-form" :class="{ 'is-fs-explorer-open': isExplorerOpen && Boolean(selectedServer) }">
+    <a-spin :spinning="loading" tip="正在加载配置...">
+      <!-- 使用单向 initial-values + @update:model-value，程序化写入统一经 setValues 下发，彻底杜绝每次击键触发 Formily setValues('overwrite') 全量重绘回环 -->
+      <YssFormily
+        ref="formRef"
+        :initial-values="initialFormValues"
+        :schema="schema"
+        @update:model-value="handleFormilyValuesChange"
+      >
         <template #targetBasicSection>
           <div class="target-form-section">
             <strong>项目与环境</strong>
@@ -57,8 +66,9 @@ const {
             :deploy-root="formModel.deployRoot"
             :disabled="disabled || formModel.projectType === 'backend'"
             @update:model-value="(val) => {
-              onChange(val);
-              formModel.nginxInstanceId = val || 0;
+              const nextId = val || 0;
+              onChange(nextId);
+              emit('update:form', { nginxInstanceId: nextId });
             }"
           />
         </template>
@@ -91,24 +101,23 @@ const {
               </a-button>
             </div>
             <div v-if="formModel.projectType !== 'backend'" class="listen-port-field__actions">
-              <a-tooltip
-                :title="canSyncListenPortFromConf
+              <span
+                v-fast-tip="canSyncListenPortFromConf
                   ? '读取服务器上该目标的 Nginx 配置文件，解析 listen 端口后询问是否同步'
                   : '保存部署目标后才能从服务器读取 Nginx 配置'"
+                class="listen-port-field__action-wrap"
               >
-                <span class="listen-port-field__action-wrap">
-                  <a-button
-                    type="link"
-                    size="small"
-                    class="listen-port-field__sync-btn"
-                    :disabled="disabled || !canSyncListenPortFromConf"
-                    :loading="syncingListenPortFromConf"
-                    @click="syncListenPortFromNginxConf"
-                  >
-                    从 Nginx 配置同步
-                  </a-button>
-                </span>
-              </a-tooltip>
+                <a-button
+                  type="link"
+                  size="small"
+                  class="listen-port-field__sync-btn"
+                  :disabled="disabled || !canSyncListenPortFromConf"
+                  :loading="syncingListenPortFromConf"
+                  @click="syncListenPortFromNginxConf"
+                >
+                  从 Nginx 配置同步
+                </a-button>
+              </span>
               <span v-if="!canSyncListenPortFromConf" class="listen-port-field__action-tip">保存目标后可用</span>
             </div>
           </div>
@@ -121,6 +130,7 @@ const {
         </template>
         <template #deployRoot="{ value, onChange }">
           <DeployRootField
+            :active="open"
             :model-value="value"
             :project-type="formModel.projectType"
             :project-id="formModel.projectId"

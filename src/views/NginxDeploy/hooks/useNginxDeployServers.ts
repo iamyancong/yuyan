@@ -153,15 +153,30 @@ export function useNginxDeployServers(params?: UseNginxDeployServersParams) {
     serverFormRef.value?.setValues?.({ ...serverForm });
   };
 
-  /** 刷新服务器管理列表 */
+  /** 刷新服务器管理列表（支持在途无信号请求合并与加载时间戳记录） */
   let serverRefreshSequence = 0;
+  let serverRefreshInflight: Promise<void> | null = null;
+  const serversLoadedAt = ref(0);
   const refreshServerList = async (signal?: AbortSignal) => {
+    if (!signal && serverRefreshInflight) {
+      return serverRefreshInflight;
+    }
     const sequence = ++serverRefreshSequence;
-    const list = await listDeployServers(signal);
-    if (signal?.aborted || sequence !== serverRefreshSequence) return;
-    servers.value = list;
-    const scopeKey = `${(authState?.value as any)?.accountId || ''}:${(authState?.value as any)?.teamId || ''}`;
-    setCachedDeployServers(list, scopeKey);
+    const task = (async () => {
+      const list = await listDeployServers(signal);
+      if (signal?.aborted || sequence !== serverRefreshSequence) return;
+      servers.value = list;
+      serversLoadedAt.value = Date.now();
+      const scopeKey = `${(authState?.value as any)?.accountId || ''}:${(authState?.value as any)?.teamId || ''}`;
+      setCachedDeployServers(list, scopeKey);
+    })();
+    if (!signal) {
+      serverRefreshInflight = task.finally(() => {
+        if (serverRefreshInflight === task) serverRefreshInflight = null;
+      });
+      return serverRefreshInflight;
+    }
+    return task;
   };
 
   /**
@@ -339,6 +354,8 @@ export function useNginxDeployServers(params?: UseNginxDeployServersParams) {
   /** 清空服务器管理数据和临时态 */
   const clearServerData = () => {
     serverRefreshSequence += 1;
+    serverRefreshInflight = null;
+    serversLoadedAt.value = 0;
     servers.value = [];
     activeServerId.value = null;
     serverModalOpen.value = false;
@@ -355,6 +372,7 @@ export function useNginxDeployServers(params?: UseNginxDeployServersParams) {
     serverSaving,
     serverOrderSaving,
     servers,
+    serversLoadedAt,
     serverModalOpen,
     serverFormKey,
     activeServerId,

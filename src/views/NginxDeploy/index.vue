@@ -87,6 +87,7 @@ const targetState = useNginxDeployTargets({
   ensureLoggedIn,
   refreshActiveTab,
   servers: serverState.servers,
+  serversLoadedAt: serverState.serversLoadedAt,
   refreshServerList: serverState.refreshServerList,
   projectType,
   authState,

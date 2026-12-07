@@ -33,8 +33,16 @@ export interface TargetFilterForm {
 /** 部署中心 Tab Key */
 export type NginxDeployTabKey = 'targets' | 'servers' | 'records';
 
+/** Formily 底层核心表单实例最小接口 */
+export interface FormilyCoreInstance {
+  batch?: (callback: () => void) => void;
+  clearErrors?: (pattern?: string) => void;
+  setValues?: (values: Record<string, any>, strategy?: 'overwrite' | 'merge' | 'deepMerge' | 'shallowMerge') => void;
+}
+
 /** Formily 实例最小接口 */
 export interface FormilyRef {
+  form?: FormilyCoreInstance | { value?: FormilyCoreInstance };
   getValues: () => Record<string, any>;
   submit?: () => Promise<Record<string, any>>;
   setValues?: (values: Record<string, any>) => void;

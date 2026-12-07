@@ -13,6 +13,8 @@ defineOptions({ name: 'NginxDeployOverlays' });
 
 /** 部署中心弹窗容器属性 */
 interface NginxDeployOverlaysProps {
+  /** 是否在隐藏态静默预热部署目标编辑弹窗（消除 App WKWebView 刷新后首次点击卡顿） */
+  prewarmTargetModal?: boolean;
   lifecycleState?: Record<string, any>;
   serverState: Record<string, any>;
   targetState: Record<string, any>;
@@ -242,11 +244,20 @@ const setTargetFormRef = (instance: FormilyRef | null) => {
 };
 
 /**
- * 更新部署目标表单值。
+ * 增量更新部署目标表单值（统一委托给 targetState.updateTargetForm，确保受弹窗打开态、初始化锁与回流抑制门禁保护）。
  * @param values 表单值
  */
 const updateTargetForm = (values: Partial<DeployTargetPayload>) => {
-  Object.assign(props.targetState.targetForm, values || {});
+  if (typeof props.targetState.updateTargetForm === 'function') {
+    props.targetState.updateTargetForm(values);
+    return;
+  }
+  const target = props.targetState.targetForm as Record<string, any>;
+  for (const [key, value] of Object.entries(values || {})) {
+    if (target[key] !== value) {
+      target[key] = value;
+    }
+  }
 };
 </script>
 
@@ -257,11 +268,12 @@ const updateTargetForm = (values: Partial<DeployTargetPayload>) => {
   />
 
   <DeployTargetConfigModal
-    v-if="targetModalEverOpened"
+    v-if="targetModalEverOpened || prewarmTargetModal"
     v-model:open="targetState.targetModalOpen.value"
+    :force-render="Boolean(prewarmTargetModal)"
     :saving="targetState.targetSaving.value"
     :loading="targetState.targetFormLoading.value"
-    :form="targetState.targetFormModel.value"
+    :form="targetState.targetForm"
     :schema="targetState.targetSchema"
     :target-id="targetState.activeTargetId.value"
     @update:form="updateTargetForm"

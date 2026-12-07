@@ -3,7 +3,8 @@ import { computed, toRef } from 'vue';
 import { YTable } from '@yss-ui/components/lite';
 import type { YTableActionConfig, YTableColumn } from '@yss-ui/components/lite';
 import type { DeployRecord } from '@/api/deploy';
-import { describeRecordFailureReason, getDeployRecordStatusColor, getDeployRecordStatusLabel, recordColumns } from '../../constant';
+import { vFastTip } from '@/utils/fastTooltip';
+import { recordColumns } from '../../constant';
 import type { RecordProjectOption, RecordServerOption } from '../../types';
 import { TABLE_CELL_CONFIG, TABLE_HEADER_HEIGHT, TABLE_MIN_HEIGHT, TABLE_VIRTUAL_X_CONFIG, TABLE_VIRTUAL_Y_CONFIG } from './constant';
 import { useDeployRecordTab } from './hooks/useDeployRecordTab';
@@ -56,10 +57,14 @@ const props = defineProps<DeployRecordTabProps>();
 
 /** 行操作列：RowActionBar 链接形态；无权限（回滚/同步下游）置灰并提示，不再隐藏 */
 const ACTION_COLUMN_WIDTH = 160;
+const RECORD_ROW_CONFIG = { keyField: 'id', useKey: true, isCurrent: false } as const;
+
 const rowActionButtons = computed<RowActionButton[]>(() =>
   (props.actionConfig.buttons || []).map((btn: any) => ({ ...btn, variant: 'link' as const }))
 );
-const tableColumns = computed<YTableColumn[]>(() => {
+
+/** 发布历史列配置静态稳定，模块级构建一次即可，无需依赖响应式重复克隆 */
+const tableColumns: YTableColumn[] = (() => {
   const dataColumns = recordColumns.map((col) => ({ ...col }));
   const last = dataColumns[dataColumns.length - 1];
   if (last) {
@@ -79,7 +84,7 @@ const tableColumns = computed<YTableColumn[]>(() => {
       slots: { default: 'rowActions' },
     },
   ];
-});
+})();
 
 const emit = defineEmits<{
   (e: 'serverChange', value?: number): void;
@@ -90,7 +95,7 @@ const emit = defineEmits<{
   (e: 'refresh'): void;
 }>();
 
-const { tableAreaRef, tableHeight, getCommitUrl } = useDeployRecordTab({
+const { tableAreaRef, tableHeight, getRowMeta } = useDeployRecordTab({
   active: toRef(props, 'active'),
   loading: toRef(props, 'loading'),
   records: toRef(props, 'records'),
@@ -126,7 +131,7 @@ const { tableAreaRef, tableHeight, getCommitUrl } = useDeployRecordTab({
         :header-height="TABLE_HEADER_HEIGHT"
         :virtual-x-config="TABLE_VIRTUAL_X_CONFIG"
         :virtual-y-config="TABLE_VIRTUAL_Y_CONFIG"
-        :row-config="{ keyField: 'id', useKey: true }"
+        :row-config="RECORD_ROW_CONFIG"
         :pageable="true"
         :auto-flex-column="false"
         :pagination="pagination"
@@ -141,27 +146,23 @@ const { tableAreaRef, tableHeight, getCommitUrl } = useDeployRecordTab({
           <DeployServerCell :server-name="row.serverName" :server-host="row.serverHost" />
         </template>
         <template #commitMessage="{ row }">
-          <DeployCommitMessageCell :record="row" :commit-url="getCommitUrl(row)" />
+          <DeployCommitMessageCell :record="row" :commit-url="getRowMeta(row).commitUrl" />
         </template>
         <template #status="{ row }">
-          <a-tooltip
+          <a-tag
             v-if="row.status === 'failed'"
-            placement="topLeft"
-            :overlay-style="{ maxWidth: '520px', whiteSpace: 'pre-line' }"
+            v-fast-tip="getRowMeta(row).failureTipPayload"
+            :color="getRowMeta(row).statusColor"
+            class="record-status-tag-failed"
           >
-            <template #title>
-              {{ describeRecordFailureReason(row)?.tooltip || row.message || '执行失败，详情请查看操作日志' }}
-            </template>
-            <a-tag :color="getDeployRecordStatusColor(row.status)" class="record-status-tag-failed">
-              {{ getDeployRecordStatusLabel(row.status) }}
-            </a-tag>
-          </a-tooltip>
-          <a-tag v-else :color="getDeployRecordStatusColor(row.status)">
-            {{ getDeployRecordStatusLabel(row.status) }}
+            {{ getRowMeta(row).statusLabel }}
+          </a-tag>
+          <a-tag v-else :color="getRowMeta(row).statusColor">
+            {{ getRowMeta(row).statusLabel }}
           </a-tag>
         </template>
         <template #rowActions="{ row }">
-          <RowActionBar :buttons="rowActionButtons" :scope="{ row }" :max-links="3" />
+          <RowActionBar :key="row.id" :buttons="rowActionButtons" :scope="getRowMeta(row).actionScope" :max-links="3" />
         </template>
         <template #releasePath="{ row }">
           <MiddleEllipsisText :text="row.releasePath" />

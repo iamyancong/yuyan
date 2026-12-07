@@ -95,3 +95,21 @@ export function resolveRowActionToken(scope: { row?: any } | null | undefined): 
   }
   return row ?? '__row__';
 }
+
+/**
+ * 判断指定操作在当前行是否处于执行中（busy）。
+ * 必须先读取 `busyRowByKey[key]` 再用 `in` 判存在，避免 `Object.prototype.hasOwnProperty`
+ * 绕过 Vue `shallowReactive` 的 `get`/`has` 代理追踪并在初始空对象时短路，导致 loading 不更新。
+ * @param busyRowByKey 按按钮 key 记录执行中行标识的映射
+ * @param key 按钮 key
+ * @param rowToken 当前行标识
+ * @returns 是否处于执行中
+ */
+export function isRowActionBusy(
+  busyRowByKey: Record<string, unknown>,
+  key: string,
+  rowToken: unknown
+): boolean {
+  const busyToken = busyRowByKey[key];
+  return key in busyRowByKey && busyToken === rowToken;
+}

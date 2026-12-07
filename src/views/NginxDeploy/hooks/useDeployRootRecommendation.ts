@@ -16,6 +16,8 @@ export type { DeployRootSelectOption } from './deployRootRecommendationPolicy';
 
 /** 部署根目录推荐器输入。 */
 export interface DeployRootRecommendationProps {
+  /** 所属弹窗是否处于打开状态（弹窗保活关闭期间暂停一切识别与远端扫描请求） */
+  active?: boolean;
   modelValue?: string;
   projectType?: 'frontend' | 'backend';
   projectId?: number;
@@ -27,6 +29,36 @@ export interface DeployRootRecommendationProps {
   buildCommand?: string;
   artifactDir?: string;
   targetId?: number | null;
+}
+
+/** 模块级仓库识别缓存时长（5 分钟）与服务器目录候选缓存时长（60 秒），跨弹窗开关复用，消除重复 GitLab/SSH 瀑布 */
+const DETECTION_CACHE_TTL_MS = 5 * 60_000;
+const SERVER_OPTIONS_CACHE_TTL_MS = 60_000;
+
+interface TimedCacheEntry<T> {
+  promise: Promise<T>;
+  expiresAt: number;
+}
+
+const sharedDetectionCache = new Map<string, TimedCacheEntry<DeployApplicationDetection>>();
+const sharedServerOptionsCache = new Map<string, TimedCacheEntry<DeployRootOptionsResult>>();
+
+/** 失效服务器目录候选前端缓存（保存/删除部署目标或变更服务器配置后调用） */
+export function invalidateDeployRootServerOptionsCache(serverId?: number): void {
+  if (!serverId) {
+    sharedServerOptionsCache.clear();
+    return;
+  }
+  const prefix = `${Number(serverId)}|`;
+  for (const key of sharedServerOptionsCache.keys()) {
+    if (key.startsWith(prefix)) sharedServerOptionsCache.delete(key);
+  }
+}
+
+/** 清空部署根目录推荐模块级缓存（登出或切换账号/团队时调用） */
+export function clearDeployRootRecommendationCache(): void {
+  sharedDetectionCache.clear();
+  sharedServerOptionsCache.clear();
 }
 
 /** 部署根目录推荐器事件。 */
@@ -65,15 +97,39 @@ export function useDeployRootRecommendation(
     const occupiedOption = options.value.find((item) => item.disabled && normalizeDeployRoot(item.value) === currentPath);
     return occupiedOption ? `${currentPath} ${occupiedOption.description}，请选择其他目录` : hint.value;
   });
-  const detectionCache = new Map<string, Promise<DeployApplicationDetection>>();
-  const serverCache = new Map<string, Promise<DeployRootOptionsResult>>();
   let refreshSequence = 0;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let completedInitialRefresh = false;
+  let lastRefreshSignature = '';
   let focusBaseline = '';
   let filterActive = false;
 
-  /** 获取带弹窗周期缓存的项目识别结果。 */
+  /** 构建仓库识别缓存键 */
+  const buildDetectionCacheKey = () => [
+    Number(props.projectId || 0),
+    String(props.defaultBranch || ''),
+    String(props.buildCommand || ''),
+    props.artifactDir || '',
+    props.projectName || '',
+    props.projectDescription || '',
+  ].join('|');
+
+  /** 构建服务器目录候选缓存键 */
+  const buildServerCacheKey = () => [
+    Number(props.serverId || 0),
+    Number(props.nginxInstanceId || 0) || 0,
+    Number(props.targetId || 0) || 0,
+  ].join('|');
+
+  /** 判断当前参数是否全部命中模块级有效缓存 */
+  const hasFreshCaches = () => {
+    const now = Date.now();
+    const det = sharedDetectionCache.get(buildDetectionCacheKey());
+    const srv = sharedServerOptionsCache.get(buildServerCacheKey());
+    return Boolean(det && det.expiresAt > now && srv && srv.expiresAt > now);
+  };
+
+  /** 获取带模块级 TTL 缓存的项目识别结果。 */
   const loadDetection = () => {
     const projectId = Number(props.projectId || 0);
     const defaultBranch = String(props.defaultBranch || '');
@@ -81,16 +137,9 @@ export function useDeployRootRecommendation(
     const artifactDir = props.artifactDir;
     const projectName = props.projectName;
     const projectDescription = props.projectDescription;
-    const cacheKey = [
-      projectId,
-      defaultBranch,
-      buildCommand,
-      artifactDir,
-      projectName,
-      projectDescription,
-    ].join('|');
-    const cached = detectionCache.get(cacheKey);
-    if (cached) return cached;
+    const cacheKey = buildDetectionCacheKey();
+    const cached = sharedDetectionCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.promise;
     const reader = createTreeAwareRepositoryReader({
       listDirectory: (dir) => listRepositoryDirectory(projectId, dir, defaultBranch),
       readFile: async (filePath) => {
@@ -105,29 +154,44 @@ export function useDeployRootRecommendation(
       projectDescription,
       readFile: reader,
     }).catch((error) => {
-      detectionCache.delete(cacheKey);
+      sharedDetectionCache.delete(cacheKey);
       throw error;
     });
-    detectionCache.set(cacheKey, request);
+    sharedDetectionCache.set(cacheKey, {
+      promise: request,
+      expiresAt: Date.now() + DETECTION_CACHE_TTL_MS,
+    });
     return request;
   };
 
-  /** 获取带弹窗周期缓存的服务器目录结果。 */
+  /** 获取带模块级 TTL 缓存的服务器目录结果。 */
   const loadServerOptions = () => {
     const serverId = Number(props.serverId || 0);
     const nginxInstanceId = Number(props.nginxInstanceId || 0) || undefined;
     const excludeTargetId = Number(props.targetId || 0) || undefined;
-    const cacheKey = [serverId, nginxInstanceId || 0, excludeTargetId || 0].join('|');
-    const cached = serverCache.get(cacheKey);
-    if (cached) return cached;
+    const cacheKey = buildServerCacheKey();
+    const cached = sharedServerOptionsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.promise;
     const request = getDeployRootOptions(serverId, {
       nginxInstanceId,
       excludeTargetId,
+    }).then((result) => {
+      // 存在扫描警告时缩短缓存时间至 5 秒，避免失败态长期粘滞
+      if (result?.scanWarning) {
+        sharedServerOptionsCache.set(cacheKey, {
+          promise: Promise.resolve(result),
+          expiresAt: Date.now() + 5_000,
+        });
+      }
+      return result;
     }).catch((error) => {
-      serverCache.delete(cacheKey);
+      sharedServerOptionsCache.delete(cacheKey);
       throw error;
     });
-    serverCache.set(cacheKey, request);
+    sharedServerOptionsCache.set(cacheKey, {
+      promise: request,
+      expiresAt: Date.now() + SERVER_OPTIONS_CACHE_TTL_MS,
+    });
     return request;
   };
 
@@ -213,6 +277,31 @@ export function useDeployRootRecommendation(
 
   /** 延迟刷新，避免编辑构建命令时逐键发起请求，同时避免在弹窗初次挂载时争抢关键渲染帧。 */
   const scheduleRefresh = () => {
+    if (props.active === false) {
+      refreshSequence += 1;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      loading.value = false;
+      return;
+    }
+
+    const nextSignature = [
+      props.projectType || '',
+      Number(props.projectId || 0),
+      String(props.defaultBranch || ''),
+      Number(props.serverId || 0),
+      Number(props.nginxInstanceId || 0),
+      String(props.buildCommand || ''),
+      String(props.artifactDir || ''),
+      String(props.projectName || ''),
+      String(props.projectDescription || ''),
+      Number(props.targetId || 0),
+    ].join('|');
+    if (nextSignature === lastRefreshSignature) return;
+    lastRefreshSignature = nextSignature;
+
     /** 依赖一变化就让在途响应失效，不能等待防抖结束后再递增代次。 */
     refreshSequence += 1;
     emit('detectedKind', '');
@@ -231,6 +320,13 @@ export function useDeployRootRecommendation(
       options.value = [];
       recommendation.value = '';
       hint.value = '请选择项目、分支和服务器以智能识别部署目录';
+      return;
+    }
+
+    // 命中双缓存在下一微任务直接填充，免去 300ms 人工延迟
+    if (hasFreshCaches()) {
+      refreshTimer = null;
+      void refresh();
       return;
     }
 
@@ -272,8 +368,32 @@ export function useDeployRootRecommendation(
     filterActive = false;
   };
 
+  // 弹窗重新打开或切换编辑目标时重置初次保护态（适配弹窗实例保活）
+  watch(
+    () => [props.active, props.targetId] as const,
+    ([isActive], prev) => {
+      const wasActive = prev?.[0];
+      if (isActive === false) {
+        refreshSequence += 1;
+        lastRefreshSignature = '';
+        if (refreshTimer) {
+          clearTimeout(refreshTimer);
+          refreshTimer = null;
+        }
+        loading.value = false;
+        return;
+      }
+      if (wasActive === false || (prev && prev[1] !== props.targetId)) {
+        completedInitialRefresh = false;
+        autoManaged.value = true;
+        lastRefreshSignature = '';
+      }
+    }
+  );
+
   watch(
     () => [
+      props.active,
       props.projectType,
       props.projectId,
       props.defaultBranch,

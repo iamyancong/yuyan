@@ -5,6 +5,7 @@ import { useTableHeight } from '@yss-ui/hooks';
 import type { YTableActionConfig, YTableColumn } from '@yss-ui/components/lite';
 import { DeleteOutlined } from '@ant-design/icons-vue';
 import type { DeployServer } from '@/api/deploy';
+import { vFastTip } from '@/utils/fastTooltip';
 import { formatDeployDateTime, serverColumns } from '../../constant';
 import DeployServerNginxCell from '../DeployServerNginxCell/index.vue';
 import { getServerConnectionStatusTag as getStatusTag } from '../../sshFailureGuide';
@@ -44,7 +45,7 @@ const emit = defineEmits<{
  * 行操作列：与部署目标表一致使用 RowActionBar，viewer/operator 无权限的写操作置灰而不是隐藏，
  * 悬停显示「当前角色无权限」；可见性与禁用原因仍来自 actionConfig.buttons 的 hideFn / disabledReasonFn。
  */
-const ACTION_COLUMN_WIDTH = 300;
+const ACTION_COLUMN_WIDTH = 324;
 const rowActionButtons = computed<RowActionButton[]>(() =>
   (props.actionConfig.buttons || []).map((btn: any) => ({
     ...btn,
@@ -301,12 +302,13 @@ const handleRowDragEnd = (params: any) => {
         <DeployServerNginxCell :server="row" @click="(server) => emit('manageNginx', server)" />
       </template>
         <template #connectionStatus="{ row }">
-          <a-tooltip>
-            <template #title><span style="white-space: pre-line">{{ getServerConnectionStatusTag(row).tooltip }}</span></template>
-            <a-tag class="server-connection-status" :color="getServerConnectionStatusTag(row).color">
-              {{ getServerConnectionStatusTag(row).text }}
-            </a-tag>
-          </a-tooltip>
+          <a-tag
+            v-fast-tip="{ title: getServerConnectionStatusTag(row).tooltip, preLine: true }"
+            class="server-connection-status"
+            :color="getServerConnectionStatusTag(row).color"
+          >
+            {{ getServerConnectionStatusTag(row).text }}
+          </a-tag>
         </template>
        
       </YTable>

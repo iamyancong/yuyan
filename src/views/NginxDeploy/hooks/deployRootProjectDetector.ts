@@ -295,7 +295,19 @@ function getCandidateDirectories(context: BuildContext, artifactDir?: string): s
 }
 
 /**
- * 读取指定 Vite mode 合并后的微应用名称。
+ * 判断构建命令是否包含无法安全静态解析的 Shell 语法（命令替换、管道、重定向、后台运行等）。
+ * @param buildCommand 表单构建命令
+ * @returns 是否包含不安全语法
+ */
+function hasUnsafeShellSyntax(buildCommand?: string): boolean {
+  const command = String(buildCommand || '').trim();
+  if (!command) return false;
+  const containsSingleAmpersand = command.replace(/&&/g, '').includes('&');
+  return /[;|<>`\n\r$()]/.test(command) || containsSingleAmpersand;
+}
+
+/**
+ * 读取指定 Vite mode 合并后的微应用名称（并行读取全部候选 .env 文件，严格按优先级合并）。
  * @param directory Vite 工作目录
  * @param mode Vite mode
  * @param readFile 仓库读取函数
@@ -303,14 +315,15 @@ function getCandidateDirectories(context: BuildContext, artifactDir?: string): s
  */
 async function readViteAppName(directory: string, mode: string, readFile: RepositoryFileReader): Promise<{ appName: string; sourcePath: string } | null> {
   const fileNames = ['.env', '.env.local', `.env.${mode}`, `.env.${mode}.local`];
+  const filePaths = fileNames.map((fileName) => joinRepositoryPath(directory, fileName) || fileName);
+  const contents = await Promise.all(filePaths.map((filePath) => readFile(filePath)));
   let result: { appName: string; sourcePath: string } | null = null;
-  for (const fileName of fileNames) {
-    const filePath = joinRepositoryPath(directory, fileName) || fileName;
-    const content = await readFile(filePath);
+  for (let index = 0; index < filePaths.length; index += 1) {
+    const content = contents[index];
     if (!content) continue;
     const assignment = readViteSubAppNameAssignment(content);
     if (!assignment.found) continue;
-    result = assignment.value ? { appName: assignment.value, sourcePath: filePath } : null;
+    result = assignment.value ? { appName: assignment.value, sourcePath: filePaths[index] } : null;
   }
   return result;
 }
@@ -321,12 +334,16 @@ async function readViteAppName(directory: string, mode: string, readFile: Reposi
  * @returns 应用识别结果
  */
 export async function detectDeployApplication(options: DetectDeployApplicationOptions): Promise<DeployApplicationDetection> {
+  if (hasUnsafeShellSyntax(options.buildCommand)) {
+    return { status: 'unresolved', mode: parseViteMode(options.buildCommand), reason: '构建命令包含无法安全解析的 Shell 语法' };
+  }
+  // 名称/描述已明确为主应用且命令语法安全时直接返回，免去多轮 GitLab 仓库树与 package.json 读取
+  if (isExplicitMainApplication(options.projectName, options.projectDescription)) {
+    return { status: 'resolved', kind: 'main', mode: parseViteMode(options.buildCommand), reason: '项目名称或描述已标注为主应用' };
+  }
   const context = await resolveBuildContext(options.buildCommand, options.readFile);
   if (!context.safe) {
     return { status: 'unresolved', mode: context.mode, reason: '构建命令包含无法安全解析的 Shell 语法' };
-  }
-  if (isExplicitMainApplication(options.projectName, options.projectDescription)) {
-    return { status: 'resolved', kind: 'main', mode: context.mode, reason: '项目名称或描述已标注为主应用' };
   }
   if (/standalone/i.test(context.mode)) {
     return { status: 'resolved', kind: 'main', mode: context.mode, reason: `构建 mode ${context.mode} 为 standalone 主应用` };

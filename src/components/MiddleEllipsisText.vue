@@ -1,13 +1,100 @@
+<script lang="ts">
+/** 默认字符宽度，用于首次测量前及无 Canvas 环境兜底 */
+const DEFAULT_CHAR_WIDTH = 7.2;
+
+/** 测量样本字符串 */
+const CHAR_MEASURE_SAMPLE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+
+/** 全局共享：字体平均字符宽度缓存（真正跨所有单元格实例共享，避免 0 命中） */
+const charWidthCache = new Map<string, number>();
+
+/** 离屏 Canvas 2D 上下文，零 DOM 插入/删除与零强制回流 */
+let measureCanvasCtx: CanvasRenderingContext2D | null | undefined;
+
+/** 全局共享单例 ResizeObserver 回调表与 rAF 合帧队列 */
+const observerCallbacks = new WeakMap<Element, (width: number) => void>();
+const pendingWidths = new Map<Element, number>();
+let sharedResizeObserver: ResizeObserver | null = null;
+let flushFrame = 0;
+
+/** 合并同一帧内所有单元格宽度更新，避免多次分散写入响应式状态 */
+const flushPendingWidths = () => {
+  flushFrame = 0;
+  const entries = Array.from(pendingWidths.entries());
+  pendingWidths.clear();
+  for (const [el, width] of entries) {
+    observerCallbacks.get(el)?.(width);
+  }
+};
+
+/** 获取全局共享单例 ResizeObserver */
+const getSharedResizeObserver = (): ResizeObserver | null => {
+  if (typeof ResizeObserver === 'undefined') return null;
+  if (!sharedResizeObserver) {
+    sharedResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const width = entry.contentRect.width;
+        if (width > 0) {
+          pendingWidths.set(entry.target, width);
+        }
+      }
+      if (!flushFrame && pendingWidths.size > 0) {
+        flushFrame = requestAnimationFrame(flushPendingWidths);
+      }
+    });
+  }
+  return sharedResizeObserver;
+};
+
+/** 注册元素宽度监听 */
+const observeElementWidth = (el: Element, cb: (width: number) => void) => {
+  observerCallbacks.set(el, cb);
+  getSharedResizeObserver()?.observe(el);
+};
+
+/** 取消元素宽度监听 */
+const unobserveElementWidth = (el: Element) => {
+  observerCallbacks.delete(el);
+  pendingWidths.delete(el);
+  sharedResizeObserver?.unobserve(el);
+};
+
+/**
+ * 零回流测量平均字符宽度（使用离屏 Canvas measureText + 模块级缓存）。
+ * @param element 文本元素
+ * @returns 平均字符宽度（px）
+ */
+const measureCharWidth = (element: HTMLElement): number => {
+  if (typeof window === 'undefined') return DEFAULT_CHAR_WIDTH;
+  const style = window.getComputedStyle(element);
+  const fontSpec = `${style.fontWeight || '400'} ${style.fontSize || '12px'} ${style.fontFamily || 'monospace'}`;
+  const cached = charWidthCache.get(fontSpec);
+  if (cached !== undefined) return cached;
+
+  if (measureCanvasCtx === undefined && typeof document !== 'undefined') {
+    measureCanvasCtx = document.createElement('canvas').getContext('2d');
+  }
+  let width = DEFAULT_CHAR_WIDTH;
+  if (measureCanvasCtx) {
+    measureCanvasCtx.font = fontSpec;
+    const measured = measureCanvasCtx.measureText(CHAR_MEASURE_SAMPLE).width;
+    if (measured > 0) {
+      width = measured / CHAR_MEASURE_SAMPLE.length;
+    }
+  }
+  charWidthCache.set(fontSpec, width);
+  return width;
+};
+</script>
+
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { vFastTip } from '@/utils/fastTooltip';
 
 defineOptions({ name: 'MiddleEllipsisText' });
 
 /** 省略标记 */
 const ELLIPSIS = '...';
-
-/** 默认字符宽度，用于首次测量前兜底 */
-const DEFAULT_CHAR_WIDTH = 7.2;
 
 /** 需要给单元格右侧预留的像素余量 */
 const CELL_SAFE_GAP = 8;
@@ -37,39 +124,12 @@ const props = withDefaults(
 const textRef = ref<HTMLElement | null>(null);
 const containerWidth = ref(0);
 const charWidth = ref(DEFAULT_CHAR_WIDTH);
-let resizeObserver: ResizeObserver | null = null;
+let fontMeasured = false;
 
-/** 当前单元格的字体只测量一次，避免观察回调里反复插入节点并强制布局。 */
-const charWidthCache = new Map<string, number>();
-const pendingMeasures = new Set<() => void>();
-let measureFrame = 0;
-
-/**
- * 把测量安排到下一帧，并合并同一帧里的全部单元格。
- * @param run 实际测量
- */
-const scheduleMeasure = (run: () => void) => {
-  pendingMeasures.add(run);
-  if (measureFrame) return;
-  measureFrame = requestAnimationFrame(() => {
-    measureFrame = 0;
-    const batch = Array.from(pendingMeasures);
-    pendingMeasures.clear();
-    batch.forEach((fn) => fn());
-  });
-};
-
-/**
- * 获取可展示的原始文本。
- * @returns 原始文本或占位符
- */
+/** 获取可展示的原始文本 */
 const rawText = computed(() => props.text?.trim() || props.placeholder);
 
-/**
- * 获取尾段文本。
- * @param value - 完整文本
- * @returns 最后一个路径片段
- */
+/** 获取尾段文本 */
 const getTailSegment = (value: string) => {
   if (!props.separator || value === props.placeholder || !value.includes(props.separator)) return '';
   const segments = value.split(props.separator).filter(Boolean);
@@ -78,21 +138,13 @@ const getTailSegment = (value: string) => {
   return segments.slice(-tailCount).join(props.separator);
 };
 
-/**
- * 获取可展示字符数。
- * @returns 当前容器宽度下可容纳的近似字符数
- */
+/** 获取可展示字符数 */
 const visibleCharCount = computed(() => {
   const width = containerWidth.value || (props.startLength + props.endLength + ELLIPSIS.length) * charWidth.value;
   return Math.max(0, Math.floor((width - CELL_SAFE_GAP) / charWidth.value));
 });
 
-/**
- * 构建中间省略文本。
- * @param value - 完整文本
- * @param visibleCount - 可展示字符数
- * @returns 中间省略后的文本
- */
+/** 构建中间省略文本 */
 const buildMiddleText = (value: string, visibleCount: number) => {
   if (value.length <= visibleCount || visibleCount <= ELLIPSIS.length + 2) return value;
 
@@ -108,97 +160,44 @@ const buildMiddleText = (value: string, visibleCount: number) => {
   return `${value.slice(0, startCount)}${ELLIPSIS}${value.slice(-endCount)}`;
 };
 
-/**
- * 获取最终展示文本。
- * @returns 当前宽度下的省略文本
- */
+/** 最终展示文本 */
 const displayText = computed(() => buildMiddleText(rawText.value, visibleCharCount.value));
 
-/**
- * 判断当前文本是否已被截断省略。
- * @returns 是否处于省略状态
- */
+/** 是否处于省略状态 */
 const isEllipsized = computed(() => displayText.value !== rawText.value);
 
-/**
- * 测量当前字体的平均字符宽度。
- * @param element - 文本容器
- * @returns 平均字符宽度
- */
-const measureCharWidth = (element: HTMLElement) => {
-  const style = window.getComputedStyle(element);
-  const cacheKey = `${style.fontFamily}|${style.fontSize}|${style.fontWeight}`;
-  const cached = charWidthCache.get(cacheKey);
-  if (cached) return cached;
-  const sample = document.createElement('span');
-  sample.textContent = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  sample.style.position = 'absolute';
-  sample.style.visibility = 'hidden';
-  sample.style.whiteSpace = 'nowrap';
-  sample.style.fontFamily = style.fontFamily;
-  sample.style.fontSize = style.fontSize;
-  sample.style.fontWeight = style.fontWeight;
-  document.body.appendChild(sample);
-  const width = sample.getBoundingClientRect().width / (sample.textContent?.length || 1) || DEFAULT_CHAR_WIDTH;
-  document.body.removeChild(sample);
-  charWidthCache.set(cacheKey, width);
-  return width;
-};
-
-/**
- * 按已知宽度更新省略结果。宽度没变时不写响应式数据，避免观察器来回触发。
- * @param width 容器宽度
- */
+/** 按共享 ResizeObserver 回调宽度更新省略结果 */
 const applyWidth = (width: number) => {
   const element = textRef.value;
   if (!element || width <= 0) return;
-  const nextCharWidth = measureCharWidth(element);
-  if (Math.abs(width - containerWidth.value) < 1 && Math.abs(nextCharWidth - charWidth.value) < 0.01) return;
+  if (!fontMeasured) {
+    fontMeasured = true;
+    const nextCharWidth = measureCharWidth(element);
+    if (Math.abs(nextCharWidth - charWidth.value) >= 0.01) {
+      charWidth.value = nextCharWidth;
+    }
+  }
+  if (Math.abs(width - containerWidth.value) < 1) return;
   containerWidth.value = width;
-  charWidth.value = nextCharWidth;
 };
 
-/**
- * 更新容器宽度和字符宽度。
- */
-const updateMeasurements = () => {
+onMounted(() => {
   if (!textRef.value) return;
-  applyWidth(textRef.value.getBoundingClientRect().width);
-};
-
-/** 当前实例排队中的测量，卸载时从队列移除。 */
-let queuedMeasure: (() => void) | null = null;
-
-onMounted(async () => {
-  await nextTick();
-  updateMeasurements();
-  if (!textRef.value) return;
-  resizeObserver = new ResizeObserver((entries) => {
-    const width = entries[0]?.contentRect.width ?? 0;
-    if (width <= 0) return;
-    if (queuedMeasure) pendingMeasures.delete(queuedMeasure);
-    queuedMeasure = () => applyWidth(width);
-    scheduleMeasure(queuedMeasure);
-  });
-  resizeObserver.observe(textRef.value);
+  observeElementWidth(textRef.value, applyWidth);
 });
 
 onBeforeUnmount(() => {
-  if (queuedMeasure) pendingMeasures.delete(queuedMeasure);
-  resizeObserver?.disconnect();
-  resizeObserver = null;
-});
-
-watch(rawText, async () => {
-  await nextTick();
-  updateMeasurements();
+  if (!textRef.value) return;
+  unobserveElementWidth(textRef.value);
 });
 </script>
 
 <template>
-  <a-tooltip :title="isEllipsized ? rawText : undefined">
-    <span ref="textRef" class="middle-ellipsis-text">{{ displayText }}</span>
-  </a-tooltip>
+  <span
+    ref="textRef"
+    v-fast-tip="isEllipsized ? rawText : undefined"
+    class="middle-ellipsis-text"
+  >{{ displayText }}</span>
 </template>
 
 <style scoped lang="less">

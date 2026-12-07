@@ -139,6 +139,12 @@ export function useDeployProjectOptions() {
 
   /** 精准拉取或已选择的项目对象池，用于回显保护 */
   const pinnedProjectsMap = reactive<Map<number, GitLabProject>>(new Map());
+  /** 当前编辑态需要确保展示在下拉列表中的项目 ID（即使未命中前 100 条活跃项目或列表尚未返回） */
+  const activePinnedProjectId = ref<number | null>(null);
+  /** 各来源默认项目列表在途请求合并 */
+  const defaultProjectsInflight: Partial<Record<DeployProjectSource, Promise<GitLabProject[]>>> = {};
+  /** 分支列表在途请求合并 */
+  const branchInflight = new Map<number, Promise<{ items: GitLabBranch[]; truncated: boolean }>>();
 
   const branches = ref<GitLabBranch[]>([]);
   /** 当前项目分支是否超过单页上限（超过时启用远程搜索与精确补齐） */
@@ -159,9 +165,15 @@ export function useDeployProjectOptions() {
     const source = normalizeProjectSource(projectSource.value);
     const searchContext = normalizeSearchKeyword(searchKeyword.value);
 
-    // 未输入关键字时展示默认最近活跃项目
+    // 未输入关键字时展示默认最近活跃项目，同时兜底置顶当前正在编辑的精准项目以保证 0ms 秒开回显
     if (!searchContext.rawKeyword) {
-      return defaultProjectsBySource[source] || [];
+      const defaults = defaultProjectsBySource[source] || [];
+      const pinnedId = activePinnedProjectId.value;
+      if (pinnedId && !defaults.some((item) => item.id === pinnedId)) {
+        const pinned = pinnedProjectsMap.get(pinnedId);
+        if (pinned) return [pinned, ...defaults];
+      }
+      return defaults;
     }
 
     // 1. 本地候选池（默认列表 + 精准缓存池）模糊匹配，保证本地已加载项（如短词 py 命中 pyjob）即时可见且不丢失
@@ -239,24 +251,66 @@ export function useDeployProjectOptions() {
   };
 
   /**
-   * 拉取并缓存指定来源的默认项目列表。
+   * 写入当前编辑态的秒开项目与分支种子：
+   * 下拉框 0ms 立即可见当前项目名与分支名，无需等待 GitLab 远程列表返回。
+   */
+  const seedEditSelection = (seed: {
+    source?: DeployProjectSource;
+    project?: GitLabProject | null;
+    branch?: GitLabBranch | null;
+  }) => {
+    const normalizedSource = normalizeProjectSource(seed.source || projectSource.value);
+    projectSource.value = normalizedSource;
+    if (seed.project?.id) {
+      activePinnedProjectId.value = seed.project.id;
+      if (!pinnedProjectsMap.has(seed.project.id)) {
+        pinnedProjectsMap.set(seed.project.id, seed.project);
+      }
+      branchProjectId.value = seed.project.id;
+      const cachedBranches = branchCache.get(seed.project.id);
+      if (cachedBranches?.items.length) {
+        const merged = seed.branch ? mergeBranches(cachedBranches.items, [seed.branch]) : cachedBranches.items;
+        branches.value = merged;
+        branchTruncated.value = cachedBranches.truncated;
+      } else if (seed.branch) {
+        branches.value = [seed.branch];
+        branchTruncated.value = false;
+      }
+    } else {
+      activePinnedProjectId.value = null;
+    }
+  };
+
+  /**
+   * 拉取并缓存指定来源的默认项目列表（使用 simple=true 减少 70%+ JSON 体积，并合并并发在途请求）。
    * @param normalizedSource 项目来源
    * @returns 部署项目列表
    */
   const fetchDefaultProjects = async (normalizedSource: DeployProjectSource): Promise<GitLabProject[]> => {
-    const result = await getProjects({
-      page: 1,
-      per_page: 100,
-      order_by: 'last_activity_at',
-      sort: 'desc',
-      membership: true,
-      ...(normalizedSource === 'ops' ? { topic: OPS_PROJECT_TOPIC } : {}),
+    const existingInflight = defaultProjectsInflight[normalizedSource];
+    if (existingInflight) return existingInflight;
+    const promise = (async () => {
+      const result = await getProjects({
+        page: 1,
+        per_page: 100,
+        order_by: 'last_activity_at',
+        sort: 'desc',
+        membership: true,
+        simple: true,
+        ...(normalizedSource === 'ops' ? { topic: OPS_PROJECT_TOPIC } : {}),
+      });
+      const filtered = normalizedSource === 'ops' ? result.filter(isOpsProject) : result;
+      defaultProjectsBySource[normalizedSource] = filtered;
+      defaultProjectsLoadedAt[normalizedSource] = Date.now();
+      filtered.forEach((p) => pinnedProjectsMap.set(p.id, p));
+      return filtered;
+    })().finally(() => {
+      if (defaultProjectsInflight[normalizedSource] === promise) {
+        delete defaultProjectsInflight[normalizedSource];
+      }
     });
-    const filtered = normalizedSource === 'ops' ? result.filter(isOpsProject) : result;
-    defaultProjectsBySource[normalizedSource] = filtered;
-    defaultProjectsLoadedAt[normalizedSource] = Date.now();
-    filtered.forEach((p) => pinnedProjectsMap.set(p.id, p));
-    return filtered;
+    defaultProjectsInflight[normalizedSource] = promise;
+    return promise;
   };
 
   /**
@@ -327,6 +381,7 @@ export function useDeployProjectOptions() {
           order_by: 'last_activity_at',
           sort: 'desc',
           membership: true,
+          simple: true,
           ...(normalizedSource === 'ops' ? { topic: OPS_PROJECT_TOPIC } : {}),
         });
         if (currentSeq === searchRequestSeq && searchKeyword.value === searchContext.rawKeyword) {
@@ -384,12 +439,43 @@ export function useDeployProjectOptions() {
     branchProjectId.value = normalizedProjectId;
     const cached = branchCache.get(normalizedProjectId);
     const cacheFresh = Boolean(cached && cached.expiresAt > Date.now());
-    branches.value = cached?.items || [];
-    branchTruncated.value = cached?.truncated || false;
+    const ensuredSeeds: GitLabBranch[] = (options.ensure || [])
+      .map((name) => String(name || '').trim())
+      .filter(Boolean)
+      .map((name) => ({ name, default: false } as GitLabBranch));
+    if (cached) {
+      branches.value = ensuredSeeds.length ? mergeBranches(cached.items, ensuredSeeds) : cached.items;
+      branchTruncated.value = cached.truncated;
+    } else if (ensuredSeeds.length) {
+      branches.value = mergeBranches(ensuredSeeds);
+      branchTruncated.value = false;
+    } else {
+      branches.value = [];
+      branchTruncated.value = false;
+    }
     branchLoading.value = !cached;
     try {
-      const firstPage = cacheFresh && cached ? cached.items : await getBranches(normalizedProjectId);
-      const truncated = cacheFresh && cached ? cached.truncated : isBranchListTruncated(firstPage);
+      let firstPage: GitLabBranch[];
+      let truncated: boolean;
+      if (cacheFresh && cached) {
+        firstPage = cached.items;
+        truncated = cached.truncated;
+      } else {
+        let inflight = branchInflight.get(normalizedProjectId);
+        if (!inflight) {
+          inflight = getBranches(normalizedProjectId)
+            .then((items) => ({ items, truncated: isBranchListTruncated(items) }))
+            .finally(() => {
+              if (branchInflight.get(normalizedProjectId) === inflight) {
+                branchInflight.delete(normalizedProjectId);
+              }
+            });
+          branchInflight.set(normalizedProjectId, inflight);
+        }
+        const fetched = await inflight;
+        firstPage = fetched.items;
+        truncated = fetched.truncated;
+      }
       let result = mergeBranches(firstPage);
       if (truncated) {
         const project = findProject(projectSource.value, normalizedProjectId) || pinnedProjectsMap.get(normalizedProjectId);
@@ -458,6 +544,25 @@ export function useDeployProjectOptions() {
     );
   };
 
+  /** 清空项目与分支内存缓存（退出登录或切换账号时调用） */
+  const clearProjectOptionsCache = () => {
+    resetSearch();
+    cancelBranchSearch();
+    activePinnedProjectId.value = null;
+    defaultProjectsBySource.ops = [];
+    defaultProjectsBySource.gitlab = [];
+    defaultProjectsLoadedAt.ops = 0;
+    defaultProjectsLoadedAt.gitlab = 0;
+    searchProjectsBySource.ops = [];
+    searchProjectsBySource.gitlab = [];
+    pinnedProjectsMap.clear();
+    branchCache.clear();
+    branchInflight.clear();
+    branches.value = [];
+    branchProjectId.value = null;
+    branchTruncated.value = false;
+  };
+
   return {
     projectLoading,
     searchLoading,
@@ -474,6 +579,8 @@ export function useDeployProjectOptions() {
     resetSearch,
     findProject,
     ensureProjectLoaded,
+    seedEditSelection,
+    clearProjectOptionsCache,
     loadBranches,
     searchBranches,
     branchTruncated,

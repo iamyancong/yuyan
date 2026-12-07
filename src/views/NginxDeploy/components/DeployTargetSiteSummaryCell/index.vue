@@ -3,7 +3,8 @@ import { computed } from 'vue';
 import { ExclamationCircleOutlined, ExportOutlined } from '@ant-design/icons-vue';
 import type { DeployTarget } from '@/api/deploy';
 import { openExternal } from '@/utils/open';
-import { getSiteReadinessStatus } from './constant';
+import { vFastTip } from '@/utils/fastTooltip';
+import { getSiteReadinessStatus, type TargetSiteMeta } from './constant';
 
 defineOptions({ name: 'DeployTargetSiteSummaryCell' });
 
@@ -13,6 +14,12 @@ defineOptions({ name: 'DeployTargetSiteSummaryCell' });
 interface DeployTargetSiteSummaryCellProps {
   /** 目标对象 */
   target?: DeployTarget | null;
+  /** 可选由父表格批量预计算的站点摘要，避免重复 URL/正则计算 */
+  siteMeta?: TargetSiteMeta | null;
+  /** 预计算路由提示文本 */
+  routeTip?: string;
+  /** 预计算实例胶囊提示文本 */
+  instancePillTip?: string;
 }
 
 const props = defineProps<DeployTargetSiteSummaryCellProps>();
@@ -23,7 +30,22 @@ const emit = defineEmits<{
 }>();
 
 /** 计算站点摘要元信息 */
-const meta = computed(() => getSiteReadinessStatus(props.target));
+const meta = computed(() => props.siteMeta ?? getSiteReadinessStatus(props.target));
+
+/** 路由提示文案 */
+const resolvedRouteTip = computed(() => {
+  if (props.routeTip !== undefined) return props.routeTip;
+  if (meta.value.showSiteConfig) return `${meta.value.domainText} → ${meta.value.destinationText}`;
+  if (meta.value.showDeploymentPath) return meta.value.destinationText;
+  return '';
+});
+
+/** 实例胶囊提示文案 */
+const resolvedInstancePillTip = computed(() => {
+  if (props.instancePillTip !== undefined) return props.instancePillTip;
+  if (!meta.value.instanceName) return '';
+  return `关联实例：${meta.value.instanceName} (${meta.value.instanceTypeLabel || '默认'})${meta.value.listenPort ? ` · 端口 :${meta.value.listenPort}` : ''}`;
+});
 
 /** 点击访问地址 */
 const handleOpenVisit = () => {
@@ -43,24 +65,28 @@ const handleBindClick = () => {
 <template>
   <div class="deploy-target-site-summary">
     <!-- 主行：域名 → 目录:端口 路由映射 -->
-    <a-tooltip v-if="meta.showSiteConfig" :title="`${meta.domainText} → ${meta.destinationText}`">
-      <div class="deploy-target-site-summary__route">
-        <span :class="['route-domain', { 'is-fallback': meta.domainText === '未填域名' }]">
-          {{ meta.domainText }}
-        </span>
-        <span class="route-arrow">→</span>
-        <span class="route-dest">{{ meta.destinationText }}</span>
-      </div>
-    </a-tooltip>
+    <div
+      v-if="meta.showSiteConfig"
+      v-fast-tip="resolvedRouteTip"
+      class="deploy-target-site-summary__route"
+    >
+      <span :class="['route-domain', { 'is-fallback': meta.domainText === '未填域名' }]">
+        {{ meta.domainText }}
+      </span>
+      <span class="route-arrow">→</span>
+      <span class="route-dest">{{ meta.destinationText }}</span>
+    </div>
 
     <!-- 微应用没有门户域名时仍展示实际部署路径，但不显示虚假的域名状态。 -->
-    <a-tooltip v-else-if="meta.showDeploymentPath" :title="meta.destinationText">
-      <div class="deploy-target-site-summary__route deploy-target-site-summary__route--path-only">
-        <span class="route-path-label">部署路径</span>
-        <span class="route-arrow">→</span>
-        <span class="route-dest">{{ meta.destinationText }}</span>
-      </div>
-    </a-tooltip>
+    <div
+      v-else-if="meta.showDeploymentPath"
+      v-fast-tip="resolvedRouteTip"
+      class="deploy-target-site-summary__route deploy-target-site-summary__route--path-only"
+    >
+      <span class="route-path-label">部署路径</span>
+      <span class="route-arrow">→</span>
+      <span class="route-dest">{{ meta.destinationText }}</span>
+    </div>
 
     <!-- 副行：状态微标、去绑定动作、实例胶囊 -->
     <div class="deploy-target-site-summary__meta">
@@ -84,22 +110,25 @@ const handleBindClick = () => {
       </a>
 
       <!-- 关联实例信息胶囊 -->
-      <a-tooltip
+      <span
         v-if="meta.instanceName"
-        :title="`关联实例：${meta.instanceName} (${meta.instanceTypeLabel || '默认'})${meta.listenPort ? ` · 端口 :${meta.listenPort}` : ''}`"
+        v-fast-tip="resolvedInstancePillTip"
+        class="instance-pill"
       >
-        <span class="instance-pill">
-          {{ meta.instanceTypeLabel ? `[${meta.instanceTypeLabel}] ` : '' }}{{ meta.instanceName }}{{ meta.listenPort ? ` :${meta.listenPort}` : '' }}
-        </span>
-      </a-tooltip>
+        {{ meta.instanceTypeLabel ? `[${meta.instanceTypeLabel}] ` : '' }}{{ meta.instanceName }}{{ meta.listenPort ? ` :${meta.listenPort}` : '' }}
+      </span>
 
       <!-- 访问地址端口与监听端口对不上时的轻量标记：端口展示仍以监听端口为准 -->
-      <a-tooltip v-if="meta.portMismatchHint" :title="meta.portMismatchHint">
-        <span class="port-mismatch-mark" role="img" :aria-label="meta.portMismatchHint">
-          <ExclamationCircleOutlined />
-          端口不一致
-        </span>
-      </a-tooltip>
+      <span
+        v-if="meta.portMismatchHint"
+        v-fast-tip="meta.portMismatchHint"
+        class="port-mismatch-mark"
+        role="img"
+        :aria-label="meta.portMismatchHint"
+      >
+        <ExclamationCircleOutlined />
+        端口不一致
+      </span>
     </div>
   </div>
 </template>

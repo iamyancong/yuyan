@@ -2,10 +2,115 @@
 
 import path from 'node:path';
 import { getServerWithCredential, listTargets } from './deploy-store.mjs';
+import { getRequestTeamId } from './request-context.mjs';
 import { listRemoteApplicationDirectories, withSsh } from './ssh-service.mjs';
 
 /** 接口最多返回的部署根目录候选数。 */
 const MAX_DEPLOY_ROOT_OPTIONS = 200;
+
+/** 服务端 SSH 应用目录扫描缓存时长（成功 60 秒；失败降级仅短缓存 5 秒避免风暴）。 */
+const DEPLOY_ROOT_SCAN_CACHE_TTL_MS = 60_000;
+const DEPLOY_ROOT_SCAN_WARNING_TTL_MS = 5_000;
+const DEPLOY_ROOT_SCAN_CACHE_MAX_ENTRIES = 200;
+
+/**
+ * 创建服务端 SSH 目录扫描缓存（含 TTL 与在途请求并发合并）。
+ * @description 同一服务器同一配置根在编辑多个目标时共享远端目录扫描结果，
+ * 避免重复建立 SSH/SFTP 连接；数据库目标占用列表仍每次实时读取，确保 excludeTargetId 与占用态零延迟。
+ */
+export function createDeployRootScanCache(options = {}) {
+  const ttlMs = Number(options.ttlMs ?? DEPLOY_ROOT_SCAN_CACHE_TTL_MS);
+  const warningTtlMs = Number(options.warningTtlMs ?? DEPLOY_ROOT_SCAN_WARNING_TTL_MS);
+  const maxEntries = Number(options.maxEntries ?? DEPLOY_ROOT_SCAN_CACHE_MAX_ENTRIES);
+  const nowFn = options.now || (() => Date.now());
+  const entries = new Map();
+  const inflight = new Map();
+
+  /** 清理过期项并控制上限 */
+  const pruneIfNeeded = (now) => {
+    if (entries.size < maxEntries) return;
+    for (const [key, item] of entries) {
+      if (item.expiresAt <= now) entries.delete(key);
+    }
+    while (entries.size >= maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      entries.delete(oldestKey);
+    }
+  };
+
+  /**
+   * 获取或加载 SSH 目录扫描结果。
+   * @param {string} key - 缓存键（teamId:serverId:configuredRoot）
+   * @param {() => Promise<{scanResult: Object, scanWarning: string}>} loader - 实际扫描函数
+   * @param {{forceRefresh?: boolean}} [opts] - 刷新选项
+   */
+  const getOrLoad = async (key, loader, opts = {}) => {
+    const now = nowFn();
+    if (!opts.forceRefresh) {
+      const cached = entries.get(key);
+      if (cached && cached.expiresAt > now) {
+        return cached.value;
+      }
+      const pending = inflight.get(key);
+      if (pending) return pending;
+    }
+
+    const promise = Promise.resolve()
+      .then(loader)
+      .then((value) => {
+        const ts = nowFn();
+        const itemTtl = value?.scanWarning ? warningTtlMs : ttlMs;
+        if (itemTtl > 0) {
+          pruneIfNeeded(ts);
+          entries.set(key, { value, expiresAt: ts + itemTtl });
+        }
+        return value;
+      })
+      .finally(() => {
+        if (inflight.get(key) === promise) {
+          inflight.delete(key);
+        }
+      });
+
+    inflight.set(key, promise);
+    return promise;
+  };
+
+  /** 按服务器 ID 或全量清理缓存 */
+  const invalidate = (serverId) => {
+    if (serverId === undefined || serverId === null || serverId === '') {
+      entries.clear();
+      inflight.clear();
+      return;
+    }
+    const token = `:${Number(serverId)}:`;
+    for (const key of entries.keys()) {
+      if (key.includes(token)) entries.delete(key);
+    }
+    for (const key of inflight.keys()) {
+      if (key.includes(token)) inflight.delete(key);
+    }
+  };
+
+  return {
+    getOrLoad,
+    invalidate,
+    clear: () => {
+      entries.clear();
+      inflight.clear();
+    },
+    size: () => entries.size,
+  };
+}
+
+/** 进程级共享目录扫描缓存 */
+const sharedDeployRootScanCache = createDeployRootScanCache();
+
+/** 失效指定服务器（或全部服务器）的远端目录扫描缓存。 */
+export function invalidateDeployRootScanCache(serverId) {
+  sharedDeployRootScanCache.invalidate(serverId);
+}
 
 /**
  * 标准化绝对 POSIX 路径。
@@ -137,19 +242,25 @@ export function decorateDeployRootOptions(configuredRoot, scanResult, targets = 
 /**
  * 查询服务器前端部署根目录候选。
  * @param {number} serverId - 服务器 ID
- * @param {{nginxInstanceId?: number, excludeTargetId?: number}} options - 查询参数
- * @param {{getServer?: Function, getTargets?: Function, withConnection?: Function, scanDirectories?: Function}} dependencies - 可替换测试依赖
+ * @param {{nginxInstanceId?: number, excludeTargetId?: number, refresh?: boolean}} options - 查询参数
+ * @param {{getServer?: Function, getTargets?: Function, withConnection?: Function, scanDirectories?: Function, scanCache?: Object, teamId?: string}} dependencies - 可替换测试依赖
  * @returns {Promise<{configuredRoot: string, nginxInstanceId: number, truncated: boolean, scanWarning: string, items: Object[]}>} 候选结果
  */
 export async function listDeployRootOptions(serverId, options = {}, dependencies = {}) {
+  const hasCustomMocks = Boolean(
+    dependencies.getServer || dependencies.getTargets || dependencies.withConnection || dependencies.scanDirectories
+  );
   const getServer = dependencies.getServer || getServerWithCredential;
   const getTargets = dependencies.getTargets || listTargets;
   const withConnection = dependencies.withConnection || withSsh;
   const scanDirectories = dependencies.scanDirectories || listRemoteApplicationDirectories;
+  const scanCache = dependencies.scanCache !== undefined
+    ? dependencies.scanCache
+    : (hasCustomMocks ? null : sharedDeployRootScanCache);
   const server = await getServer(serverId);
   if (!server) throw new Error('部署服务器不存在');
   const context = resolveServerDeployRoot(server, options.nginxInstanceId);
-  const [scanOutcome, targets] = await Promise.all([
+  const runScan = () =>
     withConnection(server, (conn) => scanDirectories(conn, context.configuredRoot, {
       limit: 200,
       timeoutMs: 8_000,
@@ -159,7 +270,15 @@ export async function listDeployRootOptions(serverId, options = {}, dependencies
       .catch((error) => ({
         scanResult: { rootExists: false, rootHasIndex: false, truncated: false, directories: [] },
         scanWarning: error instanceof Error && error.message ? error.message : '服务器目录暂时无法读取',
-      })),
+      }));
+
+  const cacheKey = `${dependencies.teamId || getRequestTeamId()}:${Number(serverId)}:${context.configuredRoot}`;
+  const scanPromise = scanCache
+    ? scanCache.getOrLoad(cacheKey, runScan, { forceRefresh: Boolean(options.refresh) })
+    : runScan();
+
+  const [scanOutcome, targets] = await Promise.all([
+    scanPromise,
     getTargets({ serverId, projectType: 'frontend' }),
   ]);
   return {
