@@ -84,6 +84,7 @@ jobs:
       - name: Verify frontend, server and MCP
         run: |
           pnpm typecheck
+          pnpm lint
           pnpm test:central-url
           pnpm test:server
           pnpm test:mcp

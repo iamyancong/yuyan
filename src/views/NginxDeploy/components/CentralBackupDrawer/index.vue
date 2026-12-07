@@ -11,6 +11,11 @@ import {
 import { YButton } from '@yss-ui/components/lite';
 import type { DeployServer } from '@/api/deploy';
 import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createServerSelectOptions,
+} from '@/utils/selectOptions';
+import {
   classifyCertExpiry,
   formatBackupDateTime,
   formatBackupRunContext,
@@ -84,12 +89,7 @@ const serverLabel = computed(() => {
   return hostPart ? `${s.serverName || `服务器 #${s.serverId}`} (${hostPart})` : s.serverName || `服务器 #${s.serverId}`;
 });
 
-const serverOptions = computed(() =>
-  props.servers.map((srv) => ({
-    value: srv.id,
-    label: `${srv.name} (${srv.host}:${srv.port || 22})`,
-  }))
-);
+const serverOptions = computed(() => createServerSelectOptions(props.servers, { includePort: true }));
 
 const patrolCertRows = computed(() => {
   const list = status.value?.patrol?.certs || [];
@@ -217,9 +217,13 @@ const patrolCertRows = computed(() => {
                 placeholder="请选择接收异地备份的服务器"
                 allow-clear
                 show-search
-                option-filter-prop="label"
+                option-filter-prop="searchKey"
+                option-label-prop="title"
+                :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+                :list-item-height="56"
+                :list-height="280"
                 :options="serverOptions"
-                class="config-control"
+                :class="['config-control', YUYAN_SELECT_CLASS]"
               />
             </div>
             <div class="config-row">

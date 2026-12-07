@@ -231,6 +231,7 @@ const MAX_RUNNING_DEPLOY_TASKS = deployTaskScheduler.maxRunning;
 const STOPPABLE_DEPLOY_STAGE_KEYS = new Set([
   'queued',
   'validate',
+  'extract-artifact',
   'clone',
   'waiting-build-slot',
   'waiting-deploy-lock',
@@ -2100,6 +2101,92 @@ export async function handleDeployTarget(req, res) {
   await sendDeployTaskProgress(req, res, task, streamMode);
 }
 
+/**
+ * 供发布编排等扩展控制器复用的单目标调度与进度流入口。
+ * @param {Object} req - Express 请求
+ * @param {Object} res - Express 响应
+ * @param {{ targetId: number, action: string, body?: Object, runner: (signal: AbortSignal, emit: Object) => Promise<Object> }} options - 执行配置
+ */
+export async function executeScheduledTargetTask(req, res, { targetId, action, body = {}, runner }) {
+  const numericTargetId = Number(targetId);
+  if (!numericTargetId) {
+    sendError(res, new Error('部署目标 ID 无效'), 400);
+    return;
+  }
+  const runningTask = deployTasksByTargetId.get(numericTargetId);
+  const streamMode = isStreamRequest(req);
+  if (runningTask) {
+    if (runningTask.action !== action) {
+      sendDeployTargetBusy(res, runningTask, action);
+      return;
+    }
+    await sendDeployTaskProgress(req, res, runningTask, streamMode);
+    return;
+  }
+  if (!isLightweightDeployAction(action) && !deployTaskScheduler.canAcceptTask()) {
+    sendDeployLimitConflict(res);
+    return;
+  }
+  let task;
+  try {
+    task = await createDeployTask(numericTargetId, action, body);
+  } catch (error) {
+    sendError(res, error, Number(error?.status || 409));
+    return;
+  }
+  const emit = createProgressEmitter(task);
+  try {
+    startDeployTask(task, () => runner(task.controller.signal, emit), emit);
+  } catch (scheduleError) {
+    await cleanupAndRespondScheduleError(task, scheduleError, res);
+    return;
+  }
+  if (!streamMode) {
+    try {
+      res.json({ success: true, data: await task.promise });
+    } catch (error) {
+      sendError(res, error, Number(error?.status || error?.statusCode || 400));
+    }
+    return;
+  }
+  await sendDeployTaskProgress(req, res, task, streamMode);
+}
+
+/**
+ * 供批量编排在后台直接通过统一调度器投递单目标任务。
+ * @param {{ targetId: number, action: string, body?: Object, runner: (signal: AbortSignal, emit: Object) => Promise<Object> }} options - 任务参数
+ * @returns {Promise<{ task: Object, promise: Promise<Object> }>} 任务句柄与执行 Promise
+ */
+export async function scheduleBackgroundTargetTask({ targetId, action, body = {}, runner }) {
+  const numericTargetId = Number(targetId);
+  const runningTask = deployTasksByTargetId.get(numericTargetId);
+  if (runningTask) {
+    throw new DeployTargetBusyError(numericTargetId, runningTask, '', action);
+  }
+  if (!isLightweightDeployAction(action) && !deployTaskScheduler.canAcceptTask()) {
+    throw new DeployQueueFullError(deployTaskScheduler.maxRunning, deployTaskScheduler.maxQueued);
+  }
+  const task = await createDeployTask(numericTargetId, action, body);
+  const emit = createProgressEmitter(task);
+  const promise = startDeployTask(task, () => runner(task.controller.signal, emit), emit);
+  return { task, promise };
+}
+
+/**
+ * 读取指定部署目标运行中的实时任务快照（供批量抽屉查看单项进度）。
+ * @param {number} targetId - 部署目标 ID
+ * @returns {Object|null} 序列化后的实时任务或 null
+ */
+export function getActiveTargetTaskSnapshot(targetId) {
+  const task = deployTasksByTargetId.get(Number(targetId));
+  return task ? serializeDeployTask(task) : null;
+}
+
+/** 从请求头或查询参数提取 GitLab Token（供扩展控制器复用）。 */
+export function extractGitlabTokenFromRequest(req) {
+  return getGitlabTokenFromRequest(req);
+}
+
 /** 查询指定任务的持久化终态，连接丢失后不重新发起部署。 */
 export async function handleGetDeployTaskReconciliation(req, res) {
   try {
@@ -2169,7 +2256,7 @@ export async function handleStopDeployTarget(req, res) {
     return;
   }
   const isQueued = Boolean(task.queued || task.currentStage === 'queued');
-  if (!isQueued && !['deploy', 'openapi'].includes(task.action)) {
+  if (!isQueued && !['deploy', 'promoteSync', 'promoteRebuild', 'openapi'].includes(task.action)) {
     sendError(res, new Error('当前任务不支持停止'), 400);
     return;
   }

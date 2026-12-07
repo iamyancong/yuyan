@@ -155,7 +155,7 @@
     transition: transform 0.2s ease, color 0.2s ease, opacity 0.2s ease;
 
     &:hover {
-      color: #dc2626;
+      color: var(--red-text);
       opacity: 1;
       transform: scale(1.12);
     }
@@ -218,7 +218,7 @@
   /* ========== preparing/downloading：服务端准备或客户端下载中 ========== */
   &.status-preparing,
   &.status-downloading {
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     cursor: default;
     
     background: 
@@ -236,7 +236,7 @@
     .progress-text {
       font-weight: 700;
       font-variant-numeric: tabular-nums;
-      color: var(--primary-color);
+      color: var(--primary-color-text);
     }
 
     // 🔮 3D 水珠感进度背景（液态果冻填充）
@@ -270,7 +270,7 @@
 
   /* ========== completed：超频就绪，待安装 ========== */
   &.status-completed {
-    color: #e11d48; // 玫瑰红文本
+    color: var(--red-text); // 玫瑰红文本
     
     background: 
       linear-gradient(135deg, rgba(255, 255, 255, 0.85) 0%, rgba(254, 242, 242, 0.6) 100%) padding-box,
@@ -334,7 +334,7 @@
 
   /* ========== error：系统故障 ========== */
   &.status-error {
-    color: #dc2626; // 鲜红文本
+    color: var(--red-text); // 鲜红文本
     
     background: 
       linear-gradient(135deg, rgba(255, 255, 255, 0.88) 0%, rgba(254, 242, 242, 0.65) 100%) padding-box,

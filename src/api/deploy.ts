@@ -18,7 +18,7 @@ export type DeployAuthType = 'password' | 'privateKey';
 export type DeployRecordStatus = 'running' | 'success' | 'failed' | 'stopped';
 
 /** 发布记录操作类型 */
-export type DeployRecordAction = 'deploy' | 'rollback' | 'undoRollback';
+export type DeployRecordAction = 'deploy' | 'promote' | 'rollback' | 'undoRollback';
 
 /** 部署项目来源 */
 export type DeployProjectSource = 'ops' | 'gitlab';
@@ -314,6 +314,10 @@ export interface DeployTarget {
   serviceStatusOutput: string;
   serviceStatusAt: string;
   directUrl: string;
+  /** 若由发布编排自动派生，记录所属编排链路 ID */
+  managedByPipelineId?: number | null;
+  /** 自动派生托管目标的上游来源目标 ID */
+  originTargetId?: number | null;
 }
 
 /** 部署目标保存参数 */
@@ -554,6 +558,14 @@ export interface DeployRecord {
   sourceRecordId: number;
   restoredRecordId: number;
   backupRecordId: number;
+  /** 编排同步来源链路 ID */
+  promotionPipelineId?: number;
+  /** 编排同步来源上游记录 ID */
+  promotionFromRecordId?: number;
+  /** 编排同步来源上游目标 ID */
+  promotionFromTargetId?: number;
+  /** 编排同步模式：artifactSync | rebuildCommit */
+  promotionMode?: string;
   isCurrentVersion: boolean;
   canRollback: boolean;
   canUndoRollback: boolean;
@@ -654,7 +666,7 @@ export interface DeployProgressSnapshot {
   taskId?: number | null;
   operationId?: string;
   targetId: number;
-  action: 'deploy' | 'rollback' | 'undoRollback' | 'openapi' | 'start' | 'stop' | 'restart';
+  action: 'deploy' | 'promoteSync' | 'promoteRebuild' | 'rollback' | 'undoRollback' | 'openapi' | 'start' | 'stop' | 'restart';
   operator: string;
   startedAt: string;
   currentStage: string;
@@ -686,7 +698,7 @@ export interface DeployRuntimeSnapshotBatch {
 }
 
 /** 部署模块 SSE 变更域。 */
-export type DeployChangeDomain = 'runtime' | 'targets' | 'records' | 'backend-status';
+export type DeployChangeDomain = 'runtime' | 'targets' | 'records' | 'backend-status' | 'pipelines';
 
 /** 部署模块 SSE 事件负载。 */
 export interface DeployStreamEvent {
@@ -1053,7 +1065,11 @@ client.interceptors.response.use((r) => r, (error) => {
 });
 
 /** 提取 API 数据 */
-const unwrap = <T>(response: { data: { data: T } }) => response.data.data;
+export const unwrapDeployResponse = <T>(response: { data: { data: T } }) => response.data.data;
+const unwrap = unwrapDeployResponse;
+
+/** 导出给扩展部署 API 模块复用的 axios 实例 */
+export const deployApiClient = client;
 
 /** 获取服务器列表 */
 export const listDeployServers = (signal?: AbortSignal) => client.get('/servers', { signal, timeout: CENTRAL_LIST_READ_TIMEOUT_MS }).then(unwrap<DeployServer[]>);
@@ -2151,7 +2167,7 @@ async function consumeProgressStreamOnce<T extends DeployTaskResult = DeployReco
 }
 
 /** 消费任务流，断线后只读取同一持久化任务，不重放执行请求。 */
-async function consumeProgressStream<T extends DeployTaskResult = DeployRecord>(response: Response, options: DeployProgressOptions): Promise<T> {
+export async function consumeProgressStream<T extends DeployTaskResult = DeployRecord>(response: Response, options: DeployProgressOptions): Promise<T> {
   let taskId = options.taskId;
   let targetId = options.targetId;
   let confirmedResult: T | undefined;
@@ -2195,7 +2211,7 @@ async function recoverKnownDeployTask<T extends DeployTaskResult>(taskId: number
 }
 
 /** 执行流式请求只发送一次；未收到任务标识前断线，结果必须待确认。 */
-async function fetchDeployProgress(url: string, init: RequestInit): Promise<Response> {
+export async function fetchDeployProgress(url: string, init: RequestInit): Promise<Response> {
   try { return await fetch(url, init); }
   catch (error) {
     if (init.signal?.aborted || isReadCancelled(error)) throw error;
@@ -2502,7 +2518,7 @@ async function getActiveDeployApiBase(): Promise<string> {
  * @param path 部署 API 内部路径
  * @returns 完整请求地址
  */
-async function getActiveDeployApiUrl(path: string): Promise<string> {
+export async function getActiveDeployApiUrl(path: string): Promise<string> {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const base = await getActiveDeployApiBase();
   return `${base}${normalizedPath}`;

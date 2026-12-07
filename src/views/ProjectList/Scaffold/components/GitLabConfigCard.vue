@@ -1,6 +1,12 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import { ExclamationCircleOutlined } from '@ant-design/icons-vue';
 import type { CreateMicroAppPayload } from '@/api/scaffold';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import { SCAFFOLD_TIPS } from '../constant';
 import NamespacePicker from './NamespacePicker.vue';
 
@@ -19,7 +25,24 @@ interface GitLabConfigCardProps {
   namespaceCacheKey: string;
 }
 
-defineProps<GitLabConfigCardProps>();
+const props = defineProps<GitLabConfigCardProps>();
+
+const VISIBILITY_META_MAP: Record<string, { title: string; description: string }> = {
+  private: { title: 'private（私有）', description: '仅明确授权的项目成员可见与访问' },
+  internal: { title: 'internal（内部）', description: '同 GitLab 实例下所有已登录用户可见' },
+  public: { title: 'public（公开）', description: '无需登录即可访问和克隆仓库' },
+};
+
+const formattedVisibilityOptions = computed(() =>
+  props.visibilityOptions.map((item) => {
+    const meta = VISIBILITY_META_MAP[item.value];
+    return createTwoLineSelectOption({
+      value: item.value,
+      title: meta?.title || item.label,
+      description: meta?.description || '',
+    });
+  })
+);
 </script>
 
 <template>
@@ -75,7 +98,15 @@ defineProps<GitLabConfigCardProps>();
         </a-col>
         <a-col :xs="24">
           <a-form-item label="可见性" :tooltip="SCAFFOLD_TIPS.visibility">
-            <a-select v-model:value="form.visibility" :options="visibilityOptions" :disabled="!form.createRepo" popup-class-name="project-select-dropdown" />
+            <a-select
+              v-model:value="form.visibility"
+              :options="formattedVisibilityOptions"
+              option-label-prop="title"
+              :class="YUYAN_SELECT_CLASS"
+              :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+              :list-item-height="56"
+              :disabled="!form.createRepo"
+            />
           </a-form-item>
         </a-col>
       </a-row>

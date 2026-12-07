@@ -124,10 +124,6 @@
   font-weight: 700;
   line-height: 18px;
   white-space: nowrap;
-
-  :global(html[data-theme='dark']) & {
-    color: rgba(255, 255, 255, 0.76) !important;
-  }
 }
 
 :deep(.nginx-runtime-context .ant-select) {
@@ -231,10 +227,6 @@
   font-size: 13px;
   font-weight: 600;
   line-height: 20px;
-
-  :global(html[data-theme='dark']) & {
-    color: rgba(255, 255, 255, 0.76) !important;
-  }
 }
 
 :deep(.nginx-runtime-card__badge) {
@@ -245,7 +237,7 @@
   border: 1px solid var(--primary-color-light);
   border-radius: 999px;
   background: var(--primary-color-lighter);
-  color: var(--primary-color) !important;
+  color: var(--primary-color-text) !important;
   font-size: 12px !important;
   font-weight: 800 !important;
   white-space: nowrap;
@@ -318,7 +310,7 @@
   border: 1px solid var(--primary-color-light);
   border-radius: 12px;
   background: linear-gradient(135deg, var(--primary-color-lighter), var(--glass-bg-heavy));
-  color: var(--primary-color);
+  color: var(--primary-color-text);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.8),
     0 8px 16px var(--primary-color-lighter);
@@ -352,10 +344,6 @@
   font-size: 12px;
   font-weight: 600;
   line-height: 16px;
-
-  :global(html[data-theme='dark']) & {
-    color: rgba(255, 255, 255, 0.65) !important;
-  }
 }
 
 :deep(.nginx-instance-card__meta) {
@@ -371,10 +359,6 @@
   color: var(--text-color-secondary);
   font-size: 12px;
   font-weight: 700;
-
-  :global(html[data-theme='dark']) & {
-    color: rgba(255, 255, 255, 0.68) !important;
-  }
 }
 
 :deep(.nginx-instance-card__bottom) {
@@ -504,16 +488,16 @@
       cursor: pointer;
 
       &:hover {
-        color: var(--primary-color, #4f46e5) !important;
+        color: var(--primary-color-text, #4f46e5) !important;
         border-color: var(--primary-color, #4f46e5) !important;
         z-index: 2;
 
         span {
-          color: var(--primary-color, #4f46e5) !important;
+          color: var(--primary-color-text, #4f46e5) !important;
         }
 
         .anticon {
-          color: var(--primary-color, #4f46e5) !important;
+          color: var(--primary-color-text, #4f46e5) !important;
         }
       }
       
@@ -706,10 +690,24 @@
   }
 }
 
-
-
-
 :deep(.nginx-runtime-context__version--pending) {
-  color: #faad14;
+  color: var(--amber-text);
   font-weight: 600;
+}
+
+/* 暗色覆盖：不能写成 `:global(html[data-theme='dark']) &`（Vue 3.5 scoped 编译会丢掉 `&`，规则会落到 <html> 上） */
+:global(html[data-theme='dark'] .nginx-runtime-context__version > span) {
+  color: rgba(255, 255, 255, 0.76) !important;
+}
+
+:global(html[data-theme='dark'] .nginx-runtime-section-title span) {
+  color: rgba(255, 255, 255, 0.76) !important;
+}
+
+:global(html[data-theme='dark'] .nginx-instance-card__identity small) {
+  color: rgba(255, 255, 255, 0.65) !important;
+}
+
+:global(html[data-theme='dark'] .nginx-instance-card__meta span) {
+  color: rgba(255, 255, 255, 0.68) !important;
 }

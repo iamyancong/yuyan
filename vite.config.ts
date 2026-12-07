@@ -79,6 +79,7 @@ const resolveManualChunk = (id: string) => {
     return 'vendor-vxe';
   }
   if (normalizedId.includes('/node_modules/@formily/')) return 'vendor-formily';
+  if (normalizedId.includes('/node_modules/@xyflow/')) return 'vendor-xyflow';
   if (normalizedId.includes('/node_modules/@babel/')) return 'vendor-babel';
   if (normalizedId.includes('/node_modules/@univerjs/')) return 'vendor-univerjs';
   if (

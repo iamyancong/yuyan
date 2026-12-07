@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { YMonaco, YMonacoDiff } from 'virtual:yss-heavy-components';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import type { FileItem, OperationMode } from '../constant';
 
 defineOptions({ name: 'FilePreviewCard' });
@@ -43,6 +48,21 @@ const vActiveIndex = computed({
   set: (v) => emit('update:activeIndex', v),
 });
 
+/** 多文件双行下拉选项（主标题文件名，副标题完整路径） */
+const fileSelectOptions = computed(() =>
+  props.files.map((f, index) => {
+    const segments = String(f.targetPath || '').split('/');
+    const fileName = segments[segments.length - 1] || f.targetPath;
+    const isModify = f.existingContent !== undefined && f.existingContent !== '';
+    return createTwoLineSelectOption({
+      value: index,
+      title: fileName,
+      description: f.targetPath,
+      badge: isModify ? '修改' : '新增',
+    });
+  })
+);
+
 /** 绑定编辑内容 */
 const vEditedContent = computed({
   get: () => currentFile.value?.editedContent || '',
@@ -65,7 +85,13 @@ const vEditedContent = computed({
         <a-select
           v-if="files.length > 1"
           v-model:value="vActiveIndex"
-          :options="files.map((f, i) => ({ label: f.targetPath, value: i }))"
+          :options="fileSelectOptions"
+          option-label-prop="title"
+          option-filter-prop="searchKey"
+          show-search
+          :class="YUYAN_SELECT_CLASS"
+          :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+          :list-item-height="56"
           size="small"
         />
 
@@ -75,7 +101,7 @@ const vEditedContent = computed({
           :value="files[0].targetPath"
           readonly
           size="small"
-          style="color: var(--primary-color); background-color: var(--primary-color-lighter); border-color: var(--primary-color-light)"
+          style="color: var(--primary-color-text); background-color: var(--primary-color-lighter); border-color: var(--primary-color-light)"
         />
       </a-form-item>
     </a-form>

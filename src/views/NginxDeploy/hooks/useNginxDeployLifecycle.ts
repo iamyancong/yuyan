@@ -16,6 +16,7 @@ interface UseNginxDeployLifecycleParams {
   initAuthCheck?: () => Promise<boolean>;
   openLoginModal?: () => void;
   refreshTargetList?: (signal?: AbortSignal) => Promise<void>;
+  refreshPipelineList?: (signal?: AbortSignal, options?: { loadMatrix?: boolean; silent?: boolean }) => Promise<void>;
   refreshServerList?: (signal?: AbortSignal) => Promise<void>;
   refreshRecordList?: (options?: RefreshActiveTabOptions) => Promise<void>;
   getRefreshKey?: () => string;
@@ -60,6 +61,7 @@ export function useNginxDeployLifecycle(params?: UseNginxDeployLifecycleParams) 
   };
   const openLoginModal = params?.openLoginModal ?? context?.openLoginModal!;
   const refreshTargetList = params?.refreshTargetList ?? context?.refreshTargetList!;
+  const refreshPipelineList = params?.refreshPipelineList;
   const refreshServerList = params?.refreshServerList ?? context?.refreshServerList!;
   const refreshRecordList = params?.refreshRecordList ?? context?.refreshRecordList!;
   const resetRecordPage = params?.resetRecordPage ?? context?.resetRecordPage!;
@@ -132,9 +134,16 @@ export function useNginxDeployLifecycle(params?: UseNginxDeployLifecycleParams) 
           await refreshServerList(signal);
         } else if (tabKey === 'records') {
           await refreshRecordList({ ...options, signal });
+          if (refreshPipelineList) {
+            void refreshPipelineList(signal, { loadMatrix: false, silent: true }).catch(() => undefined);
+          }
         } else {
-          /** 等待两个读取都结束，避免失败重试与上轮未结束请求交叉回写。 */
-          const [serverResult, targetResult] = await Promise.allSettled([refreshServerList(signal), refreshTargetList(signal)]);
+          /** 等待目标与辅助读取结束，避免失败重试与上轮未结束请求交叉回写。 */
+          const [serverResult, targetResult] = await Promise.allSettled([
+            refreshServerList(signal),
+            refreshTargetList(signal),
+            refreshPipelineList ? refreshPipelineList(signal, { loadMatrix: false, silent: true }) : Promise.resolve(),
+          ]);
           if (targetResult.status === 'rejected') throw targetResult.reason;
           /** 服务器列表只是目标页的辅助数据：失败时保留旧数据，不把整页标为异常。 */
           if (serverResult.status === 'rejected' && !signal.aborted) {

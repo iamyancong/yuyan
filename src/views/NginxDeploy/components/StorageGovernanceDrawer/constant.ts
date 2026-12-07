@@ -3,19 +3,23 @@ import type { YTableColumn } from '@yss-ui/components/lite';
 /** 存量内嵌备份清理模式选项 */
 export const INLINE_BACKUP_CLEAN_OPTIONS = [
   {
-    label: '保留最新 1 份（已迁移外置仓的则全清内嵌）',
+    label: '保留最新 1 份',
+    description: '已迁移外置仓的则全清内嵌备份',
     value: 'keep_latest_1',
   },
   {
-    label: '仅清理脱离发布记录的孤儿内嵌备份',
+    label: '仅清理孤儿内嵌备份',
+    description: '仅删除脱离发布记录的孤儿内嵌备份目录',
     value: 'purge_unreferenced',
   },
   {
-    label: '清空全部旧内嵌 .yuyan-backups（彻底瘦身 html/）',
+    label: '清空全部旧内嵌 .yuyan-backups',
+    description: '彻底瘦身站点 html/ 目录，仅保留外置仓快照',
     value: 'purge_all',
   },
   {
-    label: '暂不处理内嵌备份（仅执行策略裁剪与 CAS GC）',
+    label: '暂不处理内嵌备份',
+    description: '仅执行保留策略裁剪与外置仓 CAS 孤儿回收',
     value: 'none',
   },
 ] as const;

@@ -10,6 +10,8 @@ export interface NginxDeployOverlayHostProps {
   recordState: Record<string, any>;
   progressState: Record<string, any>;
   openApiState: Record<string, any>;
+  pipelineState?: Record<string, any>;
+  promotionState?: Record<string, any>;
 }
 
 /** 弹层状态入参支持可选 */
@@ -23,7 +25,7 @@ export type OverlayStates = Partial<NginxDeployOverlayHostProps>;
  */
 export function hasAnyVisibleOverlay(states?: OverlayStates | null): boolean {
   if (!states) return false;
-  const { serverState, targetState, recordState, progressState, openApiState } = states;
+  const { serverState, targetState, recordState, progressState, openApiState, pipelineState, promotionState } = states;
   return Boolean(
     unref(serverState?.serverModalOpen) ||
       unref(serverState?.runtimeDrawerOpen) ||
@@ -38,6 +40,8 @@ export function hasAnyVisibleOverlay(states?: OverlayStates | null): boolean {
       unref(progressState?.publishConfirmOpen) ||
       unref(progressState?.rollbackProgressOpen) ||
       unref(progressState?.rollbackConfirmOpen) ||
-      unref(openApiState?.drawerOpen)
+      unref(openApiState?.drawerOpen) ||
+      unref(promotionState?.open) ||
+      unref(pipelineState?.batchDrawerOpen)
   );
 }

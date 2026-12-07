@@ -41,8 +41,8 @@
   --logo-border: color-mix(in srgb, var(--theme-primary) 10%, rgba(197, 207, 223, 0.62));
   --logo-shadow: color-mix(in srgb, var(--theme-primary) 13%, transparent);
   --brand-title: #20273a;
-  --brand-subtitle: #8a91a4;
-  --caption-color: #a0a7b7;
+  --brand-subtitle: #646d82;
+  --caption-color: #656d82;
   --caption-line: linear-gradient(90deg, rgba(148, 163, 184, 0.24), transparent);
   --menu-text: #5a6376;
   --menu-text-hover: #30384b;
@@ -58,7 +58,7 @@
   --footer-line: linear-gradient(90deg, transparent, rgba(148, 163, 184, 0.25), transparent);
   --control-surface: linear-gradient(145deg, rgba(255, 255, 255, 0.93), rgba(239, 242, 249, 0.82));
   --control-border: rgba(199, 209, 224, 0.62);
-  --control-text: #6c7589;
+  --control-text: #5f687d;
   --control-shadow: rgba(64, 70, 98, 0.055);
 }
 
@@ -76,8 +76,8 @@
   --logo-border: rgba(255, 255, 255, 0.12);
   --logo-shadow: color-mix(in srgb, var(--theme-primary) 23%, transparent);
   --brand-title: rgba(255, 255, 255, 0.94);
-  --brand-subtitle: rgba(207, 214, 229, 0.54);
-  --caption-color: rgba(192, 201, 219, 0.44);
+  --brand-subtitle: rgba(207, 214, 229, 0.74);
+  --caption-color: rgba(192, 201, 219, 0.7);
   --caption-line: linear-gradient(90deg, rgba(255, 255, 255, 0.12), transparent);
   --menu-text: #9ca6ba;
   --menu-text-hover: #f5f7ff;
@@ -435,7 +435,7 @@
     transform: translateX(2px);
 
     .ant-menu-item-icon {
-      color: var(--theme-primary) !important;
+      color: var(--primary-color-text) !important;
       border-color: var(--menu-icon-border);
       transform: translateY(-1px);
     }
@@ -514,7 +514,7 @@
     transform 0.16s ease;
 
   &:hover {
-    color: var(--theme-primary);
+    color: var(--primary-color-text);
     border-color: color-mix(in srgb, var(--theme-primary) 28%, var(--control-border));
     box-shadow:
       0 5px 14px var(--control-shadow),
@@ -522,7 +522,7 @@
     transform: translateY(-1px);
 
     .collapse-icon {
-      color: var(--theme-primary);
+      color: var(--primary-color-text);
       transform: scale(1.04);
     }
 
@@ -673,7 +673,7 @@
       transform: none !important;
 
       .ant-menu-item-icon {
-        color: var(--theme-primary) !important;
+        color: var(--primary-color-text) !important;
         border-color: var(--menu-icon-border);
         box-shadow:
           0 3px 10px var(--menu-selected-shadow),
@@ -711,7 +711,7 @@
       transform: none;
 
       .collapse-icon {
-        color: var(--theme-primary);
+        color: var(--primary-color-text);
         border-color: color-mix(in srgb, var(--theme-primary) 28%, var(--control-border));
         box-shadow:
           0 4px 12px var(--control-shadow),

@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { ClearOutlined, DatabaseOutlined, ReloadOutlined } from '@ant-design/icons-vue';
 import { YButton, YTable } from '@yss-ui/components/lite';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import OrphanAssetsPreviewModal from './components/OrphanAssetsPreviewModal.vue';
 import StoragePruneConfirmModal from './components/StoragePruneConfirmModal.vue';
 import StoragePruneProgressBanner from './components/StoragePruneProgressBanner.vue';
@@ -15,6 +20,15 @@ const props = defineProps<StorageGovernanceDrawerProps>();
 const emit = defineEmits<StorageGovernanceDrawerEmits>();
 
 const gov = useStorageGovernance(props, emit);
+
+/** 内嵌备份清理策略双行下拉选项 */
+const inlineCleanSelectOptions = INLINE_BACKUP_CLEAN_OPTIONS.map((item) =>
+  createTwoLineSelectOption({
+    value: item.value,
+    title: item.label,
+    description: item.description,
+  })
+);
 </script>
 
 <template>
@@ -32,8 +46,14 @@ const gov = useStorageGovernance(props, emit);
         <div class="sg-action-panel__controls">
           <a-select
             v-model:value="gov.inlineAction.value"
-            :options="[...INLINE_BACKUP_CLEAN_OPTIONS]"
-            style="min-width: 310px"
+            :options="inlineCleanSelectOptions"
+            option-label-prop="title"
+            :class="YUYAN_SELECT_CLASS"
+            :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+            :dropdown-match-select-width="false"
+            :dropdown-style="{ minWidth: '340px' }"
+            :list-item-height="56"
+            style="min-width: 240px"
             :disabled="gov.cleaning.value"
           />
           <a-checkbox v-model:checked="gov.applyRetentionPolicy.value" :disabled="gov.cleaning.value">

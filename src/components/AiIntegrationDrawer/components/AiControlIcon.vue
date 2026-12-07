@@ -80,7 +80,7 @@ defineOptions({ name: 'AiControlIcon' });
   }
 }
 
-:global(.header-action-btn.btn-ai-control:hover) .ai-control-icon {
+.header-action-btn.btn-ai-control:hover .ai-control-icon {
   .ai-spark-core {
     transform: scale(1.05);
     filter: drop-shadow(0 0 4px rgba(0, 242, 254, 0.7));
@@ -91,7 +91,7 @@ defineOptions({ name: 'AiControlIcon' });
   }
 }
 
-:global(.ai-drawer-header__mark) .ai-control-icon {
+.ai-drawer-header__mark .ai-control-icon {
   width: 24px;
   height: 24px;
 }

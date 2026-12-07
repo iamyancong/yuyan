@@ -1,5 +1,11 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { CreateMicroAppPayload } from '@/api/scaffold';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import { SCAFFOLD_TIPS } from '../constant';
 
 /** 框架下拉选项。 */
@@ -15,7 +21,23 @@ interface ApplicationInfoCardProps {
   frameworkOptions: FrameworkOption[];
 }
 
-defineProps<ApplicationInfoCardProps>();
+const props = defineProps<ApplicationInfoCardProps>();
+
+const FRAMEWORK_DESC_MAP: Record<string, string> = {
+  vue3: 'Vue 3 + TypeScript + Vite + YSS UI 标准模板',
+  other: '暂未开放，敬请期待更多技术栈模板',
+};
+
+const formattedFrameworkOptions = computed(() =>
+  props.frameworkOptions.map((item) =>
+    createTwoLineSelectOption({
+      value: item.value,
+      title: item.label,
+      description: FRAMEWORK_DESC_MAP[item.value] || '',
+      disabled: item.disabled,
+    })
+  )
+);
 </script>
 
 <template>
@@ -28,7 +50,14 @@ defineProps<ApplicationInfoCardProps>();
     <a-row :gutter="[16, 16]">
       <a-col :xs="24" :sm="24" :md="12" :lg="12" :xl="12" :xxl="12">
         <a-form-item name="framework" label="框架" :tooltip="SCAFFOLD_TIPS.framework">
-          <a-select v-model:value="form.framework" :options="frameworkOptions" popup-class-name="project-select-dropdown" />
+          <a-select
+            v-model:value="form.framework"
+            :options="formattedFrameworkOptions"
+            option-label-prop="title"
+            :class="YUYAN_SELECT_CLASS"
+            :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+            :list-item-height="56"
+          />
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="24" :md="12" :lg="12" :xl="12" :xxl="12">

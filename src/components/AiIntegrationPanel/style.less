@@ -138,7 +138,7 @@
     }
 
     .ai-section__icon {
-      color: var(--primary-color);
+      color: var(--primary-color-text);
       background: color-mix(in srgb, var(--primary-color) 9%, transparent);
     }
   }
@@ -349,7 +349,7 @@
   height: 34px;
   align-items: center;
   justify-content: center;
-  color: var(--primary-color);
+  color: var(--primary-color-text);
   font-size: 16px;
   background: color-mix(in srgb, var(--primary-color) 8%, transparent);
   border-radius: 9px;
@@ -476,7 +476,7 @@
 
   :deep(.ai-operation-item__error) {
     margin: 7px 0;
-    color: var(--error-color, #ff4d4f);
+    color: var(--red-text);
     font-size: 11px;
   }
 
@@ -701,22 +701,23 @@
   }
 }
 
-:global(.ai-integration-drawer-root--dark) .ai-integration {
+/* 暗色：必须写成 `:global(.a .b)` 整体形式（`:global(.a) .b` 会被 Vue scoped 编译丢掉 `.b`，样式误套到抽屉根节点） */
+:global(.ai-integration-drawer-root--dark .ai-integration) {
   --ai-surface: rgba(29, 33, 44, 0.96);
   --ai-surface-soft: rgba(20, 24, 34, 0.76);
   --ai-border: rgba(255, 255, 255, 0.1);
+}
 
-  .ai-device-item {
-    background: rgba(16, 20, 29, 0.72);
-  }
+:global(.ai-integration-drawer-root--dark .ai-integration .ai-device-item) {
+  background: rgba(16, 20, 29, 0.72);
+}
 
-  .ai-account-summary__session {
-    color: #70d7a8;
-  }
+:global(.ai-integration-drawer-root--dark .ai-integration .ai-account-summary__session) {
+  color: #70d7a8;
+}
 
-  :deep(.ai-operation-item pre) {
-    background: rgba(0, 0, 0, 0.24);
-  }
+:global(.ai-integration-drawer-root--dark .ai-integration .ai-operation-item pre) {
+  background: rgba(0, 0, 0, 0.24);
 }
 
 @media (max-width: 900px) {

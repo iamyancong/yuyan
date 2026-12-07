@@ -3,6 +3,11 @@ import { computed } from 'vue';
 import { ArrowUpOutlined, CheckCircleOutlined, ExclamationCircleFilled, FolderFilled, FolderOpenFilled, LockFilled, LockOutlined, RightOutlined, ReloadOutlined } from '@ant-design/icons-vue';
 import { YButton, YTable } from '@yss-ui/components/lite';
 import type { RemoteFsEntry } from '@/api/deploy';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import { fsSelectTableColumns, type RemoteFsSelectModalProps } from './constant';
 import { useRemoteFsSelect } from './hooks/useRemoteFsSelect';
 
@@ -21,6 +26,17 @@ const {
 
 const getPopupContainer = (triggerNode: HTMLElement) =>
   triggerNode?.closest<HTMLElement>('.ant-modal-content') || triggerNode?.parentElement || triggerNode;
+
+/** 受限作用域根双行下拉选项（主标题名称，副标题绝对路径） */
+const rootSelectOptions = computed(() =>
+  roots.value.map((item) =>
+    createTwoLineSelectOption({
+      value: item.id,
+      title: item.label || item.path,
+      description: item.path,
+    })
+  )
+);
 </script>
 
 <template>
@@ -51,16 +67,17 @@ const getPopupContainer = (triggerNode: HTMLElement) =>
           v-else
           :value="activeRoot?.id"
           size="small"
-          class="root-select"
-          popup-class-name="root-select-dropdown"
-          dropdown-class-name="root-select-dropdown"
-          :dropdown-style="{ zIndex: 1300 }"
+          :class="['root-select', YUYAN_SELECT_CLASS]"
+          :popup-class-name="`${YUYAN_SELECT_DROPDOWN_CLASS} root-select-dropdown`"
+          :dropdown-match-select-width="false"
+          :dropdown-style="{ zIndex: 1300, minWidth: '280px' }"
           :get-popup-container="getPopupContainer"
+          option-label-prop="title"
+          :list-item-height="56"
+          :options="rootSelectOptions"
           placeholder="切换受限作用域"
           @change="(val: any) => { const found = roots.find((r) => r.id === val); if (found) switchRoot(found); }"
-        >
-          <a-select-option v-for="item in roots" :key="item.id" :value="item.id">{{ item.label }}</a-select-option>
-        </a-select>
+        />
         <div class="breadcrumbs-wrap">
           <template v-for="seg in breadcrumbs" :key="seg.path">
             <span class="crumb-sep">/</span>

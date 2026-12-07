@@ -109,6 +109,25 @@ import {
   handleRunNginxConfigPatrol,
   handleGetTargetNginxCentralSnapshot,
 } from '../controllers/deploy-controller.mjs';
+import {
+  handleListPipelines,
+  handleSuggestPipelines,
+  handlePreviewDraftPipeline,
+  handleGetPipeline,
+  handleCreatePipeline,
+  handleUpdatePipeline,
+  handleDeletePipeline,
+  handleGetPipelineMatrix,
+  handleUpsertPipelineOverride,
+  handleDeletePipelineOverride,
+  handleGetTargetPipelines,
+  handlePreviewPromotion,
+  handlePromoteTarget,
+  handlePreviewBatchPromotion,
+  handleStartBatchPromotion,
+  handleGetPromotionBatch,
+  handleRetryBatchPromotionFailed,
+} from '../controllers/deploy-pipeline-controller.mjs';
 
 const router = express.Router();
 
@@ -219,6 +238,25 @@ router.get('/targets/:id/deploy-progress', handleGetTargetDeployProgress);
 router.get('/targets/:id/deploy-tasks/:taskId', handleGetDeployTaskReconciliation);
 router.post('/targets/:id/deploy', handleDeployTarget);
 router.post('/targets/:id/deploy/stop', handleStopDeployTarget);
+router.get('/targets/:id/pipelines', handleGetTargetPipelines);
+
+// 前端多环境发布编排接口（suggestions / preview-draft / batches 固定路径需置于 :id 之前）
+router.get('/pipelines', handleListPipelines);
+router.post('/pipelines', handleCreatePipeline);
+router.get('/pipelines/suggestions', handleSuggestPipelines);
+router.post('/pipelines/preview-draft', handlePreviewDraftPipeline);
+router.get('/pipelines/batches/:batchId', handleGetPromotionBatch);
+router.post('/pipelines/batches/:batchId/retry-failed', handleRetryBatchPromotionFailed);
+router.get('/pipelines/:id', handleGetPipeline);
+router.put('/pipelines/:id', handleUpdatePipeline);
+router.delete('/pipelines/:id', handleDeletePipeline);
+router.get('/pipelines/:id/matrix', handleGetPipelineMatrix);
+router.post('/pipelines/:id/preview', handlePreviewPromotion);
+router.post('/pipelines/:id/promote', handlePromoteTarget);
+router.post('/pipelines/:id/batch-preview', handlePreviewBatchPromotion);
+router.post('/pipelines/:id/batch-promote', handleStartBatchPromotion);
+router.put('/pipelines/:id/overrides', handleUpsertPipelineOverride);
+router.delete('/pipelines/:id/overrides/:overrideId', handleDeletePipelineOverride);
 router.post('/targets/:id/inspect', handleInspectBackendTarget);
 router.get('/targets/:id/service-status', handleGetBackendServiceStatus);
 router.post('/targets/:id/service-actions/:action', handleRunBackendServiceAction);

@@ -19,6 +19,8 @@ interface NginxDeployOverlaysProps {
   recordState: Record<string, any>;
   progressState: Record<string, any>;
   openApiState: Record<string, any>;
+  pipelineState?: Record<string, any>;
+  promotionState?: Record<string, any>;
 }
 
 const props = defineProps<NginxDeployOverlaysProps>();
@@ -35,6 +37,8 @@ const BackendDeployOverlays = defineResilientAsyncComponent(() => import('../Bac
 const BackendServiceProgressModal = defineResilientAsyncComponent(() => import('../BackendServiceProgressModal/index.vue'));
 const NginxConflictDiffModal = defineResilientAsyncComponent(() => import('../NginxConflictDiffModal/index.vue'));
 const CentralBackupDrawer = defineResilientAsyncComponent(() => import('../CentralBackupDrawer/index.vue'));
+const PromotionWorkbenchDrawer = defineResilientAsyncComponent(() => import('../PromotionWorkbenchDrawer/index.vue'));
+const BatchPromoteDrawer = defineResilientAsyncComponent(() => import('../DeployPipelineTab/components/BatchPromoteDrawer/index.vue'));
 
 /** 首次激活保活状态，未激活前零下载零挂载，关闭后保持保活避免重新渲染 */
 const serverOverlaysEverOpened = ref(false);
@@ -47,6 +51,8 @@ const recordLogEverOpened = ref(false);
 const backendOverlaysEverOpened = ref(false);
 const conflictDiffModalEverOpened = ref(false);
 const centralBackupEverOpened = ref(false);
+const promotionWorkbenchEverOpened = ref(false);
+const batchPromoteEverOpened = ref(false);
 
 /** 当前进度对应的服务器 ID：优先使用失败详情，其次发布目标或回滚记录。 */
 const resolveProgressServerId = (failure: SshFailureInfo | null) => {
@@ -115,6 +121,22 @@ watch(
   () => Boolean(unref(props.serverState?.centralBackupDrawerOpen)),
   (val) => {
     if (val && !centralBackupEverOpened.value) centralBackupEverOpened.value = true;
+  },
+  { immediate: true }
+);
+
+watch(
+  () => Boolean(unref(props.promotionState?.open)),
+  (val) => {
+    if (val && !promotionWorkbenchEverOpened.value) promotionWorkbenchEverOpened.value = true;
+  },
+  { immediate: true }
+);
+
+watch(
+  () => Boolean(unref(props.pipelineState?.batchDrawerOpen)),
+  (val) => {
+    if (val && !batchPromoteEverOpened.value) batchPromoteEverOpened.value = true;
   },
   { immediate: true }
 );
@@ -279,8 +301,64 @@ const updateTargetForm = (values: Partial<DeployTargetPayload>) => {
     @republish="progressState.republishFromConfirm"
     @stop="progressState.stopCurrentPublish"
     @view-record="handleViewRecord"
+    @promote-downstream="(ctx: any) => {
+      if (!promotionState) return;
+      const sourceTargetId = progressState.activePublishTarget.value?.id;
+      if (!sourceTargetId) return;
+      progressState.publishConfirmOpen.value = false;
+      void promotionState.openPromotionConfirm({
+        pipelineId: ctx.pipelineId,
+        sourceTargetId,
+        toStageId: ctx.toStage.id,
+      });
+    }"
     :ssh-failure="progressState.progressState.sshFailure"
     @ssh-action="handleSshAction"
+  />
+
+  <PromotionWorkbenchDrawer
+    v-if="promotionWorkbenchEverOpened && promotionState"
+    :open="promotionState.open.value"
+    :preview-loading="promotionState.previewLoading.value"
+    :preview-error="promotionState.previewError.value"
+    :preview="promotionState.preview.value"
+    :selected-mode="promotionState.selectedMode.value"
+    :force-install-dependencies="promotionState.forceInstallDependencies.value"
+    :clean-replace-confirmed="promotionState.cleanReplaceConfirmed.value"
+    :started="promotionState.started.value"
+    :running="promotionState.running.value"
+    :stopped="promotionState.stopped.value"
+    :stopping="promotionState.stopping.value"
+    :result-record="promotionState.resultRecord.value"
+    :progress="promotionState.progress"
+    :readonly-reason="promotionState.permissions?.value?.readonlyReason || ''"
+    @update:open="(v: boolean) => { promotionState!.open.value = v; }"
+    @update:selected-mode="(v: any) => { promotionState!.selectedMode.value = v; }"
+    @update:force-install-dependencies="(v: boolean) => { promotionState!.forceInstallDependencies.value = v; }"
+    @update:clean-replace-confirmed="(v: boolean) => { promotionState!.cleanReplaceConfirmed.value = v; }"
+    @reload-preview="promotionState.reloadPreview"
+    @start="promotionState.startPromotion"
+    @stop="promotionState.stopCurrentPromotion"
+    @view-records="() => {
+      if (promotionState) promotionState.open.value = false;
+      lifecycleState?.handleTabChange?.('records');
+    }"
+  />
+
+  <BatchPromoteDrawer
+    v-if="batchPromoteEverOpened && pipelineState"
+    :open="pipelineState.batchDrawerOpen.value"
+    :pipeline-id="pipelineState.activePipelineId.value"
+    :pipeline-name="pipelineState.activePipeline.value?.name || ''"
+    :to-stage-id="pipelineState.matrix.value?.activeTransition?.toStageId || null"
+    :to-env-label="pipelineState.matrix.value?.activeTransition?.toEnvLabel || '下游'"
+    :source-target-ids="pipelineState.selectedSourceTargetIds.value"
+    :user-name="progressState.userName?.value || ''"
+    :readonly-reason="promotionState?.permissions?.value?.readonlyReason || ''"
+    :on-completed="async () => {
+      await lifecycleState?.refreshActiveTab?.({ force: true, silent: true });
+    }"
+    @update:open="(v: boolean) => { pipelineState!.batchDrawerOpen.value = v; }"
   />
 
   <RollbackConfirmModal

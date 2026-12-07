@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { InfoCircleOutlined, CheckCircleOutlined } from '@ant-design/icons-vue';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import type { AutoCompleteOption } from '../constant';
 import { filterDirOption } from '../constant';
 import type { SimilarDirectory } from '../hooks/useDirectoryMatcher';
@@ -55,6 +60,17 @@ const vNewBranchName = computed({
   set: (v) => emit('update:newBranchName', v),
 });
 
+/** 分支下拉选项 */
+const branchSelectOptions = computed(() =>
+  props.branches.map((branch) =>
+    createTwoLineSelectOption({
+      value: branch,
+      title: branch,
+      description: 'Git 目标分支',
+    })
+  )
+);
+
 /** 处理分支变更 */
 const handleBranchChange = () => {
   emit('branch-change');
@@ -84,7 +100,13 @@ const applySuggestion = () => {
         <a-form-item label="目标分支">
           <a-select
             v-model:value="vSelectedBranch"
-            :options="branches.map((b) => ({ label: b, value: b }))"
+            :options="branchSelectOptions"
+            show-search
+            option-label-prop="title"
+            option-filter-prop="searchKey"
+            :class="YUYAN_SELECT_CLASS"
+            :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+            :list-item-height="56"
             size="small"
             @change="handleBranchChange"
           />

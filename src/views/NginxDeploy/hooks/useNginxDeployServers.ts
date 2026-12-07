@@ -15,6 +15,7 @@ import { createDefaultServerForm, getErrorMessage, getServerConnectionErrorMessa
 import { extractSshFailure, type SshFailureField, type SshFailureInfo } from '../sshFailureGuide';
 import { extractServerDuplicate, findServerDuplicate, type ServerDuplicateInfo } from '../serverDuplicatePolicy';
 import { readSystemAdminFlag, shouldShowCentralBackupEntry } from '../components/CentralBackupDrawer/centralBackupPolicy';
+import { setCachedDeployServers } from '@/services/deployAssetCache';
 import { useNginxDeployContext } from './useNginxDeployContext';
 import { useNginxRuntimeDrawer } from './useNginxRuntimeDrawer';
 
@@ -159,6 +160,8 @@ export function useNginxDeployServers(params?: UseNginxDeployServersParams) {
     const list = await listDeployServers(signal);
     if (signal?.aborted || sequence !== serverRefreshSequence) return;
     servers.value = list;
+    const scopeKey = `${(authState?.value as any)?.accountId || ''}:${(authState?.value as any)?.teamId || ''}`;
+    setCachedDeployServers(list, scopeKey);
   };
 
   /**

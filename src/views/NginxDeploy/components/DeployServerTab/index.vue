@@ -2,12 +2,15 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { YTable } from '@yss-ui/components/lite';
 import { useTableHeight } from '@yss-ui/hooks';
-import type { YTableActionConfig } from '@yss-ui/components/lite';
+import type { YTableActionConfig, YTableColumn } from '@yss-ui/components/lite';
+import { DeleteOutlined } from '@ant-design/icons-vue';
 import type { DeployServer } from '@/api/deploy';
 import { formatDeployDateTime, serverColumns } from '../../constant';
 import DeployServerNginxCell from '../DeployServerNginxCell/index.vue';
 import { getServerConnectionStatusTag as getStatusTag } from '../../sshFailureGuide';
 import { useDeployTabTableLayout } from '../../hooks/useDeployTabTableLayout';
+import RowActionBar from '../RowActionBar/index.vue';
+import type { RowActionButton } from '../RowActionBar/rowActionLayout';
 
 /** 服务器连接状态标签（时间按本地时区展示） */
 const getServerConnectionStatusTag = (server: DeployServer) => getStatusTag(server, { formatTime: formatDeployDateTime });
@@ -36,6 +39,40 @@ const emit = defineEmits<{
   /** 点击 Nginx 实例单元格触发管理 */
   (event: 'manageNginx', server: DeployServer): void;
 }>();
+
+/**
+ * 行操作列：与部署目标表一致使用 RowActionBar，viewer/operator 无权限的写操作置灰而不是隐藏，
+ * 悬停显示「当前角色无权限」；可见性与禁用原因仍来自 actionConfig.buttons 的 hideFn / disabledReasonFn。
+ */
+const ACTION_COLUMN_WIDTH = 300;
+const rowActionButtons = computed<RowActionButton[]>(() =>
+  (props.actionConfig.buttons || []).map((btn: any) => ({
+    ...btn,
+    variant: 'link' as const,
+    ...(btn.key === 'delete' ? { danger: true, icon: DeleteOutlined } : {}),
+  }))
+);
+const tableColumns = computed<YTableColumn[]>(() => {
+  const dataColumns = serverColumns.map((col) => ({ ...col }));
+  const last = dataColumns[dataColumns.length - 1];
+  if (last) {
+    last.minWidth = last.minWidth || last.width || 120;
+    delete last.width;
+  }
+  return [
+    ...dataColumns,
+    {
+      field: 'rowActions',
+      title: '操作',
+      width: ACTION_COLUMN_WIDTH,
+      minWidth: ACTION_COLUMN_WIDTH,
+      fixed: 'right',
+      align: 'center',
+      showOverflow: false,
+      slots: { default: 'rowActions' },
+    },
+  ];
+});
 
 const tableAreaRef = ref<HTMLElement>();
 const tableData = ref<DeployServer[]>([]);
@@ -245,9 +282,9 @@ const handleRowDragEnd = (params: any) => {
       <!-- 不强制虚拟滚动。显式 min-height 关掉 YTable 在仅有 max-height 时的反复 recalculate，否则切 Tab 会卡住数秒。 -->
       <YTable
         v-model:data="tableData"
-        :columns="serverColumns"
+        :columns="tableColumns"
+        :auto-flex-column="false"
         :loading="loading"
-        :action-config="actionConfig"
         :max-height="tableHeight"
         :min-height="TABLE_MIN_HEIGHT"
         :row-config="{ keyField: 'id', useKey: true, drag: isDragable }"
@@ -257,6 +294,9 @@ const handleRowDragEnd = (params: any) => {
         id="nginx-deploy-servers"
         @row-dragend="handleRowDragEnd"
       >
+      <template #rowActions="{ row }">
+        <RowActionBar :buttons="rowActionButtons" :scope="{ row }" :max-links="4" :label-of="({ row: item }) => item?.name" />
+      </template>
       <template #nginxRuntime="{ row }">
         <DeployServerNginxCell :server="row" @click="(server) => emit('manageNginx', server)" />
       </template>

@@ -1,6 +1,7 @@
 import { computed, h, nextTick, reactive, ref, watch, type Ref } from 'vue';
 import { Modal, message } from 'ant-design-vue';
 import { ExclamationCircleOutlined } from '@ant-design/icons-vue';
+import { setCachedDeployTargets } from '@/services/deployAssetCache';
 import { isReadonlyNginxRole } from '../components/NginxConfigDrawer/historyPolicy';
 import {
   createDeployTarget,
@@ -46,6 +47,9 @@ import {
   type BackendTemplateKey,
 } from '../constant';
 import { normalizeApplicationKind, shouldShowListenPort } from './applicationKindPolicy';
+import {
+  hydrateSchemaSelectOptions,
+} from '@/utils/selectOptions';
 import {
   PROJECT_SELECT_DROPDOWN_CLASS,
   normalizeProjectSource,
@@ -276,7 +280,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   } = useTargetRuntime(targets, {
     onDomainChange: ({ domains, targetIds }) => {
       if (targetSaving.value || targetModalOpen.value) return;
-      if (domains.includes('targets') || domains.includes('records')) {
+      if (domains.includes('targets') || domains.includes('records') || domains.includes('pipelines')) {
         if (domainChangeRefreshTimer !== null) window.clearTimeout(domainChangeRefreshTimer);
         domainChangeRefreshTimer = window.setTimeout(() => {
           domainChangeRefreshTimer = null;
@@ -388,7 +392,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   );
 
   /** 部署目标表单稳定 Schema，避免下拉状态变化时重建表单 */
-  const targetSchema = JSON.parse(JSON.stringify(targetFormSchema));
+  const targetSchema = hydrateSchemaSelectOptions(JSON.parse(JSON.stringify(targetFormSchema)));
 
   const targetServerFilterOptions = computed(() => {
     if (servers?.value?.length) {
@@ -546,9 +550,24 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     syncSelectFieldState(
       targetFormRef.value,
       'environmentId',
-      deployEnvironments.value.map((item) => ({ label: item.name, title: item.name, value: item.id, searchKey: item.name })),
+      deployEnvironments.value.map((item) => {
+        const desc = [item.nacosServerAddr, item.nacosNamespace].filter(Boolean).join(' · ') || '共享环境依赖配置';
+        return {
+          label: renderTwoLineSelectOption({ title: item.name, description: desc }),
+          title: item.name,
+          value: item.id,
+          searchKey: [item.name, item.nacosServerAddr, item.nacosNamespace].filter(Boolean).join(' '),
+        };
+      }),
       {
         allowClear: true,
+        showSearch: true,
+        optionFilterProp: 'searchKey',
+        optionLabelProp: 'title',
+        class: 'project-select',
+        popupClassName: PROJECT_SELECT_DROPDOWN_CLASS,
+        listItemHeight: 56,
+        listHeight: 280,
         placeholder: '可选；选择后继承 Nacos/Gateway 配置',
         onChange: (value?: number) => {
           const environment = deployEnvironments.value.find((item) => item.id === Number(value || 0));
@@ -1122,6 +1141,8 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     const completeTargetList = await listDeployTargets(undefined, signal);
     if (signal?.aborted || refreshSequence !== targetListRefreshSequence) return;
     allTargets.value = completeTargetList;
+    const scopeKey = `${(authState?.value as any)?.accountId || ''}:${(authState?.value as any)?.teamId || ''}`;
+    setCachedDeployTargets(completeTargetList, scopeKey);
     ensureTargetServerFilter();
     targetFilterForm.nginxInstanceId = resolveInstanceFilterAfterServerChange(targetFilterForm.nginxInstanceId, targetInstanceFilterOptions.value);
     const targetList = filterDeployTargets(completeTargetList, getTargetQueryParams());

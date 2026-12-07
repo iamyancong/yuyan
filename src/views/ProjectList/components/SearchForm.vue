@@ -3,6 +3,11 @@ import { reactive, watch } from 'vue';
 import { YButton } from '@yss-ui/components/lite';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons-vue';
 import type { ProjectSearchParams } from '@/api/gitlab';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import { PROJECT_LIST_SCOPE_OPTIONS } from '../hooks/projectListQueryPolicy';
 
 defineOptions({ name: 'ProjectSearchForm' });
@@ -37,6 +42,24 @@ const onReset = () => {
 };
 
 const onRefresh = () => emit('refresh');
+const SCOPE_DESC_MAP: Record<string, string> = {
+  membership: '包含当前账号加入的全部项目',
+  owned: '仅展示当前账号创建或拥有的项目',
+};
+
+const scopeSelectOptions = PROJECT_LIST_SCOPE_OPTIONS.map((option) =>
+  createTwoLineSelectOption({
+    value: option.value,
+    title: option.label,
+    description: SCOPE_DESC_MAP[option.value] || '',
+  })
+);
+
+const visibilitySelectOptions = [
+  createTwoLineSelectOption({ value: 'public', title: '公开', description: 'public · 所有人可见' }),
+  createTwoLineSelectOption({ value: 'internal', title: '内部', description: 'internal · 登录用户可见' }),
+  createTwoLineSelectOption({ value: 'private', title: '私有', description: 'private · 仅项目成员可见' }),
+];
 </script>
 
 <template>
@@ -51,19 +74,31 @@ const onRefresh = () => emit('refresh');
       </a-form-item> -->
 
       <a-form-item v-if="props.showScope" label="范围">
-        <a-select v-model:value="localForm.scope" class="scope-select" popup-class-name="project-select-dropdown">
-          <a-select-option v-for="option in PROJECT_LIST_SCOPE_OPTIONS" :key="option.value" :value="option.value">
-            {{ option.label }}
-          </a-select-option>
-        </a-select>
+        <a-select
+          v-model:value="localForm.scope"
+          :class="['scope-select', YUYAN_SELECT_CLASS]"
+          :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+          :dropdown-match-select-width="false"
+          :dropdown-style="{ minWidth: '220px' }"
+          option-label-prop="title"
+          :list-item-height="56"
+          :options="scopeSelectOptions"
+        />
       </a-form-item>
 
       <a-form-item label="可见性">
-        <a-select v-model:value="localForm.visibility" placeholder="选择可见性" class="visibility-select" allow-clear popup-class-name="project-select-dropdown">
-          <a-select-option value="public">公开</a-select-option>
-          <a-select-option value="internal">内部</a-select-option>
-          <a-select-option value="private">私有</a-select-option>
-        </a-select>
+        <a-select
+          v-model:value="localForm.visibility"
+          placeholder="选择可见性"
+          :class="['visibility-select', YUYAN_SELECT_CLASS]"
+          :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+          :dropdown-match-select-width="false"
+          :dropdown-style="{ minWidth: '210px' }"
+          option-label-prop="title"
+          :list-item-height="56"
+          :options="visibilitySelectOptions"
+          allow-clear
+        />
       </a-form-item>
 
       <!-- <a-form-item label="创建者">

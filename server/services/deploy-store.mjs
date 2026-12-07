@@ -46,6 +46,10 @@ const SHARED_DEPLOY_WORKSPACE_TABLES = [
   'backend_releases',
   'deploy_tasks',
   'nginx_config_snapshots',
+  'deploy_pipelines',
+  'deploy_pipeline_stages',
+  'deploy_pipeline_overrides',
+  'deploy_promotion_batches',
 ];
 
 /**
@@ -301,11 +305,11 @@ function normalizeRecordId(value) {
 /**
  * 根据历史字段推断发布记录操作类型。
  * @param {Object} row - 发布记录数据库行
- * @returns {'deploy'|'rollback'|'undoRollback'} 操作类型
+ * @returns {'deploy'|'promote'|'rollback'|'undoRollback'} 操作类型
  */
 function resolveRecordAction(row) {
   const action = String(row?.action || '').trim();
-  if (['deploy', 'rollback', 'undoRollback'].includes(action)) return action;
+  if (['deploy', 'promote', 'rollback', 'undoRollback'].includes(action)) return action;
   const branch = String(row?.branch || '');
   if (branch.startsWith('undo-rollback-')) return 'undoRollback';
   return branch.startsWith('rollback-') ? 'rollback' : 'deploy';
@@ -966,6 +970,8 @@ function mapTarget(row) {
     cleanupConfirmedAt: row.cleanup_confirmed_at || '',
     cleanupConfirmedBy: row.cleanup_confirmed_by || '',
     cleanupConfirmedScope: row.cleanup_confirmed_scope || '',
+    managedByPipelineId: row.managed_by_pipeline_id ? Number(row.managed_by_pipeline_id) : null,
+    originTargetId: row.origin_target_id ? Number(row.origin_target_id) : null,
   };
 }
 
@@ -1005,6 +1011,10 @@ function mapRecord(row, options = {}) {
     sourceRecordId: normalizeRecordId(row.source_record_id),
     restoredRecordId: normalizeRecordId(row.restored_record_id),
     backupRecordId: normalizeRecordId(row.backup_record_id),
+    promotionPipelineId: normalizeRecordId(row.promotion_pipeline_id),
+    promotionFromRecordId: normalizeRecordId(row.promotion_from_record_id),
+    promotionFromTargetId: normalizeRecordId(row.promotion_from_target_id),
+    promotionMode: String(row.promotion_mode || ''),
     isCurrentVersion: false,
     canRollback: false,
     canUndoRollback: false,
@@ -1676,6 +1686,128 @@ function applyDisasterRecoverySchemaMigration(db) {
 }
 
 /**
+ * 应用前端多环境发布编排数据迁移（v8，幂等）。
+ * @description 创建编排链路表、阶段节点表、单项目例外覆盖表、批量晋级批次表，
+ * 并为 deploy_targets / deploy_records 增量扩展托管与晋级追溯字段。
+ * @param {DatabaseSync} db 数据库实例
+ */
+function applyPromotionPipelineSchemaMigration(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS deploy_pipelines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id TEXT NOT NULL DEFAULT 'legacy-team',
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_deploy_pipelines_team ON deploy_pipelines(team_id, id DESC);
+
+    CREATE TABLE IF NOT EXISTS deploy_pipeline_stages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id TEXT NOT NULL DEFAULT 'legacy-team',
+      pipeline_id INTEGER NOT NULL,
+      stage_order INTEGER NOT NULL,
+      env_label TEXT NOT NULL,
+      server_id INTEGER NOT NULL,
+      anchor_target_id INTEGER NOT NULL,
+      sync_mode TEXT NOT NULL DEFAULT 'artifactSync',
+      pos_x REAL,
+      pos_y REAL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(pipeline_id, stage_order),
+      FOREIGN KEY(pipeline_id) REFERENCES deploy_pipelines(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_deploy_pipeline_stages_team_pipeline ON deploy_pipeline_stages(team_id, pipeline_id, stage_order ASC);
+    CREATE INDEX IF NOT EXISTS idx_deploy_pipeline_stages_anchor ON deploy_pipeline_stages(team_id, anchor_target_id);
+    CREATE INDEX IF NOT EXISTS idx_deploy_pipeline_stages_server ON deploy_pipeline_stages(team_id, server_id);
+
+    CREATE TABLE IF NOT EXISTS deploy_pipeline_overrides (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id TEXT NOT NULL DEFAULT 'legacy-team',
+      pipeline_id INTEGER NOT NULL,
+      source_target_id INTEGER NOT NULL,
+      to_stage_id INTEGER NOT NULL,
+      target_id INTEGER,
+      sync_mode TEXT NOT NULL DEFAULT '',
+      excluded INTEGER NOT NULL DEFAULT 0,
+      custom_relative_path TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(pipeline_id, source_target_id, to_stage_id),
+      FOREIGN KEY(pipeline_id) REFERENCES deploy_pipelines(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_deploy_pipeline_overrides_team_pipeline ON deploy_pipeline_overrides(team_id, pipeline_id);
+
+    CREATE TABLE IF NOT EXISTS deploy_promotion_batches (
+      id TEXT PRIMARY KEY,
+      team_id TEXT NOT NULL DEFAULT 'legacy-team',
+      pipeline_id INTEGER NOT NULL,
+      from_stage_id INTEGER NOT NULL,
+      to_stage_id INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'running',
+      operator TEXT NOT NULL DEFAULT '',
+      items_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      finished_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_deploy_promotion_batches_team_pipeline ON deploy_promotion_batches(team_id, pipeline_id, created_at DESC);
+  `);
+
+  const stageColumns = getTableColumns(db, 'deploy_pipeline_stages');
+  if (!stageColumns.includes('pos_x')) {
+    db.exec('ALTER TABLE deploy_pipeline_stages ADD COLUMN pos_x REAL');
+  }
+  if (!stageColumns.includes('pos_y')) {
+    db.exec('ALTER TABLE deploy_pipeline_stages ADD COLUMN pos_y REAL');
+  }
+  if (!stageColumns.includes('scope_mode')) {
+    db.exec("ALTER TABLE deploy_pipeline_stages ADD COLUMN scope_mode TEXT NOT NULL DEFAULT 'anchor'");
+  }
+  if (!stageColumns.includes('base_deploy_root')) {
+    db.exec("ALTER TABLE deploy_pipeline_stages ADD COLUMN base_deploy_root TEXT NOT NULL DEFAULT ''");
+  }
+  if (!stageColumns.includes('nginx_instance_id')) {
+    db.exec('ALTER TABLE deploy_pipeline_stages ADD COLUMN nginx_instance_id INTEGER');
+  }
+
+  const overrideColumns = getTableColumns(db, 'deploy_pipeline_overrides');
+  if (!overrideColumns.includes('custom_deploy_root')) {
+    db.exec("ALTER TABLE deploy_pipeline_overrides ADD COLUMN custom_deploy_root TEXT NOT NULL DEFAULT ''");
+  }
+
+  const targetColumns = getTableColumns(db, 'deploy_targets');
+  if (!targetColumns.includes('managed_by_pipeline_id')) {
+    db.exec('ALTER TABLE deploy_targets ADD COLUMN managed_by_pipeline_id INTEGER');
+  }
+  if (!targetColumns.includes('origin_target_id')) {
+    db.exec('ALTER TABLE deploy_targets ADD COLUMN origin_target_id INTEGER');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_deploy_targets_managed_pipeline ON deploy_targets(team_id, managed_by_pipeline_id)');
+
+  const recordColumns = getTableColumns(db, 'deploy_records');
+  if (!recordColumns.includes('promotion_pipeline_id')) {
+    db.exec('ALTER TABLE deploy_records ADD COLUMN promotion_pipeline_id INTEGER');
+  }
+  if (!recordColumns.includes('promotion_from_record_id')) {
+    db.exec('ALTER TABLE deploy_records ADD COLUMN promotion_from_record_id INTEGER');
+  }
+  if (!recordColumns.includes('promotion_from_target_id')) {
+    db.exec('ALTER TABLE deploy_records ADD COLUMN promotion_from_target_id INTEGER');
+  }
+  if (!recordColumns.includes('promotion_mode')) {
+    db.exec("ALTER TABLE deploy_records ADD COLUMN promotion_mode TEXT NOT NULL DEFAULT ''");
+  }
+
+  db.prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (8, ?, ?)')
+    .run('deploy-promotion-pipelines-v8', now());
+}
+
+/**
  * 为发布历史高频查询补齐复合索引（幂等，可重复执行）。
  * @description
  * - team_started：覆盖「共享工作区 + 时间倒序分页」的默认列表查询，避免全表扫描后排序；
@@ -2250,6 +2382,7 @@ export async function getDeployDb() {
   await backupDeployDbBeforeMultiTenantMigration(dbInstance);
   applyMultiTenantSchemaMigration(dbInstance);
   applyDisasterRecoverySchemaMigration(dbInstance);
+  applyPromotionPipelineSchemaMigration(dbInstance);
   ensureDeployRecordQueryIndexes(dbInstance);
   normalizeServerSortOrder(dbInstance);
   migrateExternalNginxSiteManagedTargets(dbInstance);
@@ -3370,6 +3503,20 @@ export async function deleteServer(id, options = {}) {
   if (options.requireEmpty && targets.length) {
     throw new Error(`服务器仍被 ${targets.length} 个部署目标引用，请先逐个删除目标`);
   }
+  if (hasTable(db, 'deploy_pipeline_stages')) {
+    const boundPipelines = db
+      .prepare(
+        `SELECT DISTINCT p.name
+         FROM deploy_pipeline_stages s
+         INNER JOIN deploy_pipelines p ON p.id = s.pipeline_id
+         WHERE s.server_id = ? AND s.team_id = ?`
+      )
+      .all(serverId, teamId);
+    if (boundPipelines.length > 0) {
+      const names = boundPipelines.map((row) => `「${row.name}」`).join('、');
+      throw new Error(`该服务器正被发布编排 ${names} 引用，请先在「发布编排」中解除绑定或删除编排后再删除`);
+    }
+  }
   const recordRows = db
     .prepare(
       `SELECT r.log_path
@@ -3878,14 +4025,16 @@ export async function createTarget(payload) {
   const nextBackupMaxSizeMb = normalizeOptionalRetentionInt(payload.backupMaxSizeMb, { min: 0, max: 102400, fallback: null });
   const nextBackupTtlDays = normalizeOptionalRetentionInt(payload.backupTtlDays, { min: 0, max: 3650, fallback: null });
   const nextHashedAssetDirs = isBackend ? '' : normalizeHashedAssetDirsInput(payload.hashedAssetDirs);
+  const managedByPipelineId = payload.managedByPipelineId ? Number(payload.managedByPipelineId) : null;
+  const originTargetId = payload.originTargetId ? Number(payload.originTargetId) : null;
   const result = db
     .prepare(
       `INSERT INTO deploy_targets
        (project_id, project_source, project_name, project_description, project_path, repository_url, default_branch, env_name, application_kind, server_id, deploy_root,
         nginx_instance_id, nginx_conf_path, nginx_site_managed, listen_port, server_name, enable_nginx_test, enable_nginx_reload, install_command, build_command, build_memory_mb, artifact_dir,
         preserve_sub_dirs, upload_strategy, backup_keep_count, backup_max_size_mb, backup_ttl_days, hashed_asset_dirs, visit_url, remark, created_by, created_at, updated_at,
-        project_type, jdk_id, stop_command, start_command, health_check_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        project_type, jdk_id, stop_command, start_command, health_check_url, managed_by_pipeline_id, origin_target_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       Number(safePayload.projectId),
@@ -3925,7 +4074,9 @@ export async function createTarget(payload) {
       payload.jdkId ? Number(payload.jdkId) : null,
       payload.stopCommand || '',
       payload.startCommand || '',
-      payload.healthCheckUrl || ''
+      payload.healthCheckUrl || '',
+      managedByPipelineId,
+      originTargetId
     );
   const targetId = Number(result.lastInsertRowid);
   upsertBackendTargetConfig(db, targetId, payload);
@@ -4197,9 +4348,30 @@ export async function deleteTarget(id, options = {}) {
     const runningTask = db.prepare("SELECT id FROM deploy_tasks WHERE target_id = ? AND status IN ('queued', 'running') LIMIT 1").get(targetId);
     if (runningTask) throw new Error('部署目标仍有运行中的发布或生成任务，无法删除');
   }
+  if (hasTable(db, 'deploy_pipeline_stages')) {
+    const boundPipelines = db
+      .prepare(
+        `SELECT DISTINCT p.name
+         FROM deploy_pipeline_stages s
+         INNER JOIN deploy_pipelines p ON p.id = s.pipeline_id
+         WHERE s.anchor_target_id = ? AND s.team_id = ? AND COALESCE(s.scope_mode, 'anchor') = 'anchor'`
+      )
+      .all(targetId, teamId);
+    if (boundPipelines.length > 0) {
+      const names = boundPipelines.map((row) => `「${row.name}」`).join('、');
+      throw new Error(`该部署目标正作为发布编排 ${names} 的环境锚点，请先在「发布编排」中解除绑定或删除编排后再删除`);
+    }
+  }
   const recordRows = db.prepare('SELECT log_path FROM deploy_records WHERE target_id = ?').all(targetId);
   db.exec('BEGIN');
   try {
+    if (hasTable(db, 'deploy_pipeline_stages')) {
+      db.prepare("UPDATE deploy_pipeline_stages SET anchor_target_id = 0 WHERE anchor_target_id = ? AND team_id = ? AND COALESCE(scope_mode, 'anchor') != 'anchor'").run(targetId, teamId);
+    }
+    if (hasTable(db, 'deploy_pipeline_overrides')) {
+      db.prepare('DELETE FROM deploy_pipeline_overrides WHERE (source_target_id = ? OR target_id = ?) AND team_id = ?').run(targetId, targetId, teamId);
+    }
+    db.prepare('UPDATE deploy_targets SET origin_target_id = NULL WHERE origin_target_id = ? AND team_id = ?').run(targetId, teamId);
     db.prepare('DELETE FROM openapi_artifacts WHERE target_id = ?').run(targetId);
     db.prepare('DELETE FROM deploy_tasks WHERE target_id = ?').run(targetId);
     db.prepare('DELETE FROM backend_releases WHERE target_id = ?').run(targetId);
@@ -4230,8 +4402,9 @@ export async function createRecord(payload) {
     .prepare(
       `INSERT INTO deploy_records
        (target_id, project_id, project_name, env_name, branch, commit_sha, commit_message, commit_author, status, release_path, backup_path,
-        action, source_record_id, restored_record_id, backup_record_id, logs, log_path, operator, started_at, finished_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        action, source_record_id, restored_record_id, backup_record_id, promotion_pipeline_id, promotion_from_record_id, promotion_from_target_id, promotion_mode,
+        logs, log_path, operator, started_at, finished_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       Number(payload.targetId),
@@ -4249,6 +4422,10 @@ export async function createRecord(payload) {
       normalizeRecordId(payload.sourceRecordId) || null,
       normalizeRecordId(payload.restoredRecordId) || null,
       normalizeRecordId(payload.backupRecordId) || null,
+      normalizeRecordId(payload.promotionPipelineId) || null,
+      normalizeRecordId(payload.promotionFromRecordId) || null,
+      normalizeRecordId(payload.promotionFromTargetId) || null,
+      String(payload.promotionMode || ''),
       '[]',
       '',
       payload.operator || '',
@@ -4286,7 +4463,9 @@ export async function updateRecord(id, patch) {
   db.prepare(
     `UPDATE deploy_records
      SET commit_sha = ?, commit_message = ?, commit_author = ?, status = ?, release_path = ?, backup_path = ?,
-         action = ?, source_record_id = ?, restored_record_id = ?, backup_record_id = ?, logs = ?, log_path = ?, finished_at = ?,
+         action = ?, source_record_id = ?, restored_record_id = ?, backup_record_id = ?,
+         promotion_pipeline_id = ?, promotion_from_record_id = ?, promotion_from_target_id = ?, promotion_mode = ?,
+         logs = ?, log_path = ?, finished_at = ?,
          commit_meta_checked_at = CASE WHEN ? THEN NULL ELSE commit_meta_checked_at END,
          error_summary = ?
      WHERE id = ?`
@@ -4301,6 +4480,10 @@ export async function updateRecord(id, patch) {
     patch.sourceRecordId !== undefined ? normalizeRecordId(patch.sourceRecordId) || null : normalizeRecordId(current.sourceRecordId) || null,
     patch.restoredRecordId !== undefined ? normalizeRecordId(patch.restoredRecordId) || null : normalizeRecordId(current.restoredRecordId) || null,
     patch.backupRecordId !== undefined ? normalizeRecordId(patch.backupRecordId) || null : normalizeRecordId(current.backupRecordId) || null,
+    patch.promotionPipelineId !== undefined ? normalizeRecordId(patch.promotionPipelineId) || null : normalizeRecordId(current.promotionPipelineId) || null,
+    patch.promotionFromRecordId !== undefined ? normalizeRecordId(patch.promotionFromRecordId) || null : normalizeRecordId(current.promotionFromRecordId) || null,
+    patch.promotionFromTargetId !== undefined ? normalizeRecordId(patch.promotionFromTargetId) || null : normalizeRecordId(current.promotionFromTargetId) || null,
+    patch.promotionMode !== undefined ? String(patch.promotionMode || '') : String(current.promotionMode || ''),
     '[]',
     nextLogPath,
     patch.finishedAt ?? current.finishedAt ?? '',

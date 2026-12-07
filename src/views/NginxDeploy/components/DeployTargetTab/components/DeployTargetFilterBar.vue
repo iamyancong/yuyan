@@ -33,6 +33,10 @@ interface DeployTargetFilterBarProps {
   instanceOptions?: SelectOption[];
   /** 是否展示实例筛选（后端项目隐藏） */
   showInstanceFilter?: boolean;
+  /** 是否显示由发布编排自动派生的托管目标 */
+  showManagedTargets?: boolean;
+  /** 当前默认隐藏的编排托管目标数量 */
+  hiddenManagedCount?: number;
 }
 
 const props = defineProps<DeployTargetFilterBarProps>();
@@ -40,6 +44,8 @@ const props = defineProps<DeployTargetFilterBarProps>();
 const emit = defineEmits<{
   /** 更新筛选表单值 */
   (e: 'update:filterForm', value: TargetFilterForm): void;
+  /** 切换显示编排托管目标 */
+  (e: 'update:showManagedTargets', value: boolean): void;
   /** 触发搜索查询 */
   (e: 'search'): void;
   /** 触发重置筛选 */
@@ -155,6 +161,14 @@ const nginxInstanceId = computed({
               查询
             </YButton>
             <YButton @click="emit('reset')">重置</YButton>
+            <a-checkbox
+              v-if="showManagedTargets || (hiddenManagedCount || 0) > 0"
+              :checked="Boolean(showManagedTargets)"
+              style="margin-left: 4px; white-space: nowrap"
+              @change="(e: any) => emit('update:showManagedTargets', Boolean(e.target.checked))"
+            >
+              显示编排托管{{ hiddenManagedCount ? ` (${hiddenManagedCount})` : '' }}
+            </a-checkbox>
           </a-space>
         </a-col>
       </a-row>

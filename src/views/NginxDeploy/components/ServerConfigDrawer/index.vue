@@ -2,6 +2,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import { YButton, YssFormily } from '@yss-ui/components/lite';
 import type { DeployServerPayload } from '@/api/deploy';
+import { hydrateSchemaSelectOptions } from '@/utils/selectOptions';
 import type { FormilyRef } from '../../types';
 import { serverFormSchema } from '../../constant';
 import type { SshFailureAction, SshFailureField, SshFailureInfo } from '../../sshFailureGuide';
@@ -36,6 +37,9 @@ const emit = defineEmits<{
 }>();
 
 const formRef = ref<FormilyRef | null>(null);
+
+/** 水合双行下拉后的服务器配置表单 Schema */
+const hydratedServerFormSchema = hydrateSchemaSelectOptions(JSON.parse(JSON.stringify(serverFormSchema)));
 
 /** 抽屉显隐状态 */
 const visible = computed({
@@ -103,7 +107,7 @@ onUnmounted(() => {
       </a-alert>
       <SshFailureGuideCard v-if="failure" :failure="failure" @action="handleGuideAction" />
       <section class="server-config-form">
-        <YssFormily :key="formKey" ref="formRef" v-model:modelValue="formModel" :schema="serverFormSchema">
+        <YssFormily :key="formKey" ref="formRef" v-model:modelValue="formModel" :schema="hydratedServerFormSchema">
           <template #serverBasicSection>
             <div class="server-form-section">
               <strong>基础连接</strong>

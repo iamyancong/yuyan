@@ -76,7 +76,7 @@ defineOptions({ name: 'ThemePaintIcon' });
   }
 }
 
-:global(.header-action-btn.btn-settings:hover) .theme-paint-icon {
+.header-action-btn.btn-settings:hover .theme-paint-icon {
   .paint-bucket-body {
     transform: rotate(-12deg);
     transform-origin: 10px 10px;

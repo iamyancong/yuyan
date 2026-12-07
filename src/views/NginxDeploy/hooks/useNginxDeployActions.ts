@@ -1,13 +1,17 @@
 import { computed, type Ref } from 'vue';
 import type { YTableActionConfig } from '@yss-ui/components/lite';
 import type { DeployProgressSnapshot, DeployRecord, DeployServer, DeployTarget } from '@/api/deploy';
+import type { TargetPipelineBadge } from './pipelineMatrixPolicy';
 import { useNginxDeployContext } from './useNginxDeployContext';
 import { isTauri } from '@/utils/env';
 import message from 'ant-design-vue/es/message';
+import { resolveDeployActionReason } from './deployActionReasons';
 
 /** 部署中心表格操作 Hook 参数 */
 interface UseNginxDeployActionsParams {
   centralUnavailable?: Ref<boolean>;
+  /** 当前中央角色（viewer / operator / admin；网页或本机会话为空串）；缺省取注入上下文 */
+  userRole?: Ref<string>;
   targetFormLoading?: Ref<boolean>;
   activeTargetId?: Ref<number | null>;
   testServer?: (server: DeployServer) => Promise<void>;
@@ -29,6 +33,8 @@ interface UseNginxDeployActionsParams {
   openRollbackConfirm?: (record: DeployRecord, action: 'rollback' | 'undoRollback') => void;
   runRollback?: (record: DeployRecord) => Promise<void>;
   runUndoRollback?: (record: DeployRecord) => Promise<void>;
+  getTargetPrimaryPipelineBadge?: (targetId?: number | null) => TargetPipelineBadge | null;
+  openPromotionFromBadge?: (sourceTargetId: number, badge: TargetPipelineBadge) => Promise<void> | void;
 }
 
 /**
@@ -48,9 +54,6 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
   };
   const context = getContext();
 
-  const targetFormLoading = params?.targetFormLoading ?? context?.targetFormLoading;
-  const activeTargetId = params?.activeTargetId ?? context?.activeTargetId;
-
   const testServer = params?.testServer;
   const openRemoteFsBrowse = params?.openRemoteFsBrowse;
   const openNginxRuntime = params?.openNginxRuntime;
@@ -59,6 +62,8 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
 
   const openPublishConfirm = params?.openPublishConfirm;
   const openOpenApi = params?.openOpenApi;
+  const getTargetPrimaryPipelineBadge = params?.getTargetPrimaryPipelineBadge;
+  const openPromotionFromBadge = params?.openPromotionFromBadge;
   const runServiceAction = params?.runServiceAction;
   const openServiceLogs = params?.openServiceLogs;
   const openTargetProgress = params?.openTargetProgress;
@@ -84,6 +89,23 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
    */
   const isTargetRunning = (target: DeployTarget) => Boolean(getTargetRuntimeSnapshot(target)?.running);
 
+  const userRole = params?.userRole ?? context?.userRole;
+
+  /**
+   * 生成行操作的禁用原因函数（无权限 > 中心不可用 > 目标运行中），空串表示可用。
+   * 注意：不再按全局 targetFormLoading 联动禁用其它行的编辑按钮，打开弹窗的并发防重入由 openEditTarget 自身与弹窗遮罩兜底，
+   * 行内 loading 仅体现在当前被点击的那一行。
+   * @param reasonKey deployActionReasons 里的操作 key（服务器表的编辑/删除用 serverEdit/serverDelete）
+   */
+  const reasonFn =
+    (reasonKey: string) =>
+    ({ row }: { row?: any } = {}) =>
+      resolveDeployActionReason(reasonKey, {
+        role: userRole?.value,
+        centralUnavailable: Boolean(params?.centralUnavailable?.value),
+        targetRunning: row ? isTargetRunning(row) : false,
+      });
+
   const serverActionConfig = computed<YTableActionConfig>(() => ({
     width: 310,
     fixed: 'right',
@@ -91,6 +113,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
     buttons: [
       {
         key: 'test',
+        disabledReasonFn: reasonFn('test'),
         text: '检测连接',
         type: 'link',
         confirmProps: { needLoading: true },
@@ -121,6 +144,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'nginxInit',
+        disabledReasonFn: reasonFn('nginxInit'),
         text: '初始化/发现',
         type: 'link',
         hideFn: ({ row }) => Boolean(row.nginxInstances?.length || row.nginxRuntime?.initializedAt),
@@ -130,12 +154,14 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'edit',
+        disabledReasonFn: reasonFn('serverEdit'),
         text: '编辑',
         type: 'link',
         clickFn: ({ row }) => openEditServer?.(row),
       },
       {
         key: 'delete',
+        disabledReasonFn: reasonFn('serverDelete'),
         text: '删除',
         type: 'link',
         isConfirm: true,
@@ -163,6 +189,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'deploy',
+        disabledReasonFn: reasonFn('deploy'),
         disabledFn: () => Boolean(params?.centralUnavailable?.value),
         text: '发布',
         type: 'link',
@@ -177,6 +204,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'nginx',
+        disabledReasonFn: reasonFn('nginx'),
         text: 'Nginx 配置',
         type: 'link',
         hideFn: ({ row }) => row.projectType === 'backend',
@@ -186,7 +214,31 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
         },
       },
       {
+        key: 'edit',
+        disabledReasonFn: reasonFn('edit'),
+        text: '编辑',
+        type: 'link',
+        disabledFn: ({ row }) => isTargetRunning(row),
+        clickFn: ({ row }) => openEditTarget?.(row),
+      },
+      {
+        key: 'promote',
+        disabledReasonFn: reasonFn('promote'),
+        text: '同步下游',
+        type: 'link',
+        disabledFn: () => Boolean(params?.centralUnavailable?.value),
+        hideFn: ({ row }) =>
+          row.projectType === 'backend' ||
+          isTargetRunning(row) ||
+          !getTargetPrimaryPipelineBadge?.(row.id),
+        clickFn: ({ row }) => {
+          const badge = getTargetPrimaryPipelineBadge?.(row.id);
+          if (badge) void openPromotionFromBadge?.(row.id, badge);
+        },
+      },
+      {
         key: 'openapi',
+        disabledReasonFn: reasonFn('openapi'),
         text: '生成 OpenAPI',
         type: 'link',
         hideFn: ({ row }) => row.projectType !== 'backend' || isTargetRunning(row),
@@ -199,14 +251,8 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
         },
       },
       {
-        key: 'edit',
-        text: '编辑',
-        type: 'link',
-        disabledFn: ({ row }) => isTargetRunning(row) || Boolean(targetFormLoading?.value && activeTargetId?.value !== row.id),
-        clickFn: ({ row }) => openEditTarget?.(row),
-      },
-      {
         key: 'syncSite',
+        disabledReasonFn: reasonFn('syncSite'),
         text: '更新站点配置',
         type: 'link',
         hideFn: ({ row }) => row.projectType === 'backend' || row.nginxInstanceType !== 'managed' || !row.nginxSiteManaged,
@@ -235,6 +281,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
 
       {
         key: 'startService',
+        disabledReasonFn: reasonFn('startService'),
         disabledFn: () => Boolean(params?.centralUnavailable?.value),
         text: '启动',
         type: 'link',
@@ -256,6 +303,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'stopService',
+        disabledReasonFn: reasonFn('stopService'),
         disabledFn: () => Boolean(params?.centralUnavailable?.value),
         text: '停止',
         type: 'link',
@@ -272,6 +320,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'restartService',
+        disabledReasonFn: reasonFn('restartService'),
         disabledFn: () => Boolean(params?.centralUnavailable?.value),
         text: '重启',
         type: 'link',
@@ -295,11 +344,17 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'delete',
+        disabledReasonFn: reasonFn('delete'),
         text: '删除',
         type: 'link',
         disabledFn: ({ row }) => isTargetRunning(row),
         isConfirm: true,
-        confirmProps: { title: '确认删除该部署目标？', okText: '删除', cancelText: '取消' },
+        confirmProps: {
+          title: '确认删除该部署目标？',
+          content: '删除后该目标的发布配置将被移除且无法恢复，请确认没有进行中的发布任务。',
+          okText: '删除',
+          cancelText: '取消',
+        },
         clickFn: async ({ row }) => {
           await deleteTarget?.(row);
         },
@@ -313,7 +368,24 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
     buttons: [
       { key: 'logs', text: '日志', type: 'link', clickFn: ({ row }) => openRecordLogs?.(row) },
       {
+        key: 'promote',
+        disabledReasonFn: reasonFn('promote'),
+        disabledFn: () => Boolean(params?.centralUnavailable?.value),
+        text: '同步下游',
+        type: 'link',
+        hideFn: ({ row }) =>
+          row.status !== 'success' ||
+          !row.isCurrentVersion ||
+          row.projectType === 'backend' ||
+          !getTargetPrimaryPipelineBadge?.(row.targetId),
+        clickFn: ({ row }) => {
+          const badge = getTargetPrimaryPipelineBadge?.(row.targetId);
+          if (badge) void openPromotionFromBadge?.(row.targetId, badge);
+        },
+      },
+      {
         key: 'rollback',
+        disabledReasonFn: reasonFn('rollback'),
         disabledFn: () => Boolean(params?.centralUnavailable?.value),
         text: '回滚',
         type: 'link',
@@ -328,6 +400,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
       },
       {
         key: 'undoRollback',
+        disabledReasonFn: reasonFn('undoRollback'),
         disabledFn: () => Boolean(params?.centralUnavailable?.value),
         text: '撤销回滚',
         type: 'link',

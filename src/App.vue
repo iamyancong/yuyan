@@ -42,6 +42,12 @@ const showSplash = ref(shouldShowSplash());
 <style scoped></style>
 
 <style lang="less">
+/* 主题色文字兜底：useTheme 会在 <html> 上内联覆盖；暗色下为提亮后满足 WCAG AA 的同色相文字色 */
+:root {
+  --primary-color-text: var(--primary-color);
+  --primary-color-text-hover: var(--primary-color-hover);
+}
+
 html:not(.is-transparent-window) {
   height: 100%;
   margin: 0;
@@ -149,10 +155,10 @@ html[data-theme='dark'] {
       a,
       .ant-btn-link,
       .ant-btn-text {
-        color: var(--primary-color) !important;
+        color: var(--primary-color-text) !important;
 
         &:hover {
-          color: var(--primary-color-hover) !important;
+          color: var(--primary-color-text-hover) !important;
         }
 
         &[disabled],
@@ -176,10 +182,10 @@ html[data-theme='dark'] {
   .y-table-action-pop-list {
     .ant-btn-link,
     .y-table-action-link {
-      color: var(--primary-color) !important;
+      color: var(--primary-color-text) !important;
 
       &:hover:not(:disabled) {
-        color: var(--primary-color-hover) !important;
+        color: var(--primary-color-text-hover) !important;
         opacity: 0.8;
       }
 
@@ -214,6 +220,171 @@ html[data-theme='dark'] {
       justify-content: center !important;
     }
   }
+}
+
+/* YTable「更多」触发器内部 button 未带 y-table-action-link 类，需显式对齐主题色 */
+.y-table-action-list .y-table-action-btn {
+  .ant-btn-link {
+    padding: 0 2px;
+    color: var(--primary-color-text) !important;
+
+    &:hover:not(:disabled),
+    &:focus:not(:disabled) {
+      color: var(--primary-color-text-hover) !important;
+      opacity: 0.85;
+    }
+
+    &:disabled,
+    &[disabled] {
+      color: var(--text-color-tertiary) !important;
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+  }
+}
+
+/* 亮色：危险按钮（默认/文字/链接）的红字取 7 号红，白底 ≥ 5:1 */
+html[data-theme='light'] {
+  .ant-btn-dangerous.ant-btn-default:not(:disabled),
+  .ant-btn-dangerous.ant-btn-text:not(:disabled),
+  .ant-btn-dangerous.ant-btn-link:not(:disabled) {
+    color: #cf1322;
+  }
+}
+
+/* 危险菜单项文字：亮色取 7 号红，暗色取亮红，均 ≥ 4.5:1 */
+html[data-theme='light'] .ant-dropdown-menu-item-danger:not(.ant-dropdown-menu-item-disabled) { color: #cf1322; }
+html[data-theme='dark'] .ant-dropdown-menu-item-danger:not(.ant-dropdown-menu-item-disabled) { color: #ff9c9e; }
+
+/* 暗色：危险按钮分主次两级
+ * - 主危险（确认删除等 primary + danger）：实心红底白字（白字对比 5.6:1）；
+ * - 次危险（卸载/撤销等 default + danger）：浅红底 + 亮红描边 + 亮红字（≥ 4.5:1），层级低于实心；
+ * - 文字/链接型危险按钮：仅提亮文字。 */
+html[data-theme='dark'] {
+  .ant-btn-dangerous.ant-btn-default:not(:disabled),
+  .ant-btn-dangerous:not(.ant-btn-primary):not(.ant-btn-text):not(.ant-btn-link):not(:disabled) {
+    color: #ff9c9e;
+    background: rgba(255, 77, 79, 0.14);
+    border-color: rgba(255, 120, 117, 0.75);
+
+    &:hover {
+      color: #fff;
+      background: rgba(255, 77, 79, 0.32);
+      border-color: #ff7875;
+    }
+  }
+
+  .ant-btn-dangerous.ant-btn-text:not(:disabled),
+  .ant-btn-dangerous.ant-btn-link:not(:disabled) {
+    color: #ff9c9e;
+  }
+}
+
+/* 暗色：分页当前页数字（antd 取品牌紫压暗后的 #642ab5，对比仅 2.2:1）改用提亮后的文字色 */
+html[data-theme='dark'] .ant-pagination-item-active a { color: var(--primary-color-text); }
+
+/* 暗色：占位符文字（antd 默认约 3.4:1）提亮到 AA */
+html[data-theme='dark'] {
+  .ant-select-selection-placeholder,
+  .ant-input::placeholder,
+  .ant-input-affix-wrapper input::placeholder,
+  .ant-picker-input > input::placeholder,
+  .ant-select-selection-search-input::placeholder {
+    color: #a3a3a3;
+  }
+}
+
+/* =====================================================
+ * 语义色「文字」专用变量（WCAG AA）
+ * 填充/描边继续用 --success-color 等；凡是 `color:` 的文字用法统一走 *-text：
+ * 亮色取 8 号深色（白底/浅色底 ≥ 4.5:1），暗色取明亮色（暗底 ≥ 4.5:1）。
+ * ===================================================== */
+:root {
+  /* 禁用态文字：规范允许低于 4.5:1，但要和可用态拉开层级 */
+  --disabled-text: rgba(0, 0, 0, 0.32);
+  /* 玻璃面板顶部/侧边 1px 高光：浅色是白色高光，暗色必须压低，否则会变成一条刺眼的白线 */
+  --glass-highlight: rgba(255, 255, 255, 0.8);
+  --green-text: #237804;
+  --amber-text: #92400e;
+  --red-text: #cf1322;
+  --blue-text: #0958d9;
+}
+
+html[data-theme='dark'] {
+  --disabled-text: rgba(255, 255, 255, 0.34);
+  --glass-highlight: rgba(255, 255, 255, 0.06);
+  --green-text: #34d399;
+  --amber-text: #fbbf24;
+  --red-text: #ff7875;
+  --blue-text: #69b1ff;
+}
+
+/* 亮色：antd 预设色 Tag / 状态 Tag 文字（默认 6 号色在 10% 浅底上仅 2.2~3.7:1）统一取 8 号深色 */
+html[data-theme='light'] {
+  .ant-tag-blue,
+  .ant-tag-geekblue,
+  .ant-tag-processing { color: #0958d9; }
+  .ant-tag-red,
+  .ant-tag-error { color: #a8071a; }
+  .ant-tag-volcano { color: #ad2102; }
+  .ant-tag-orange,
+  .ant-tag-warning { color: #ad4e00; }
+  .ant-tag-gold,
+  .ant-tag-yellow { color: #874d00; }
+  .ant-tag-lime { color: #3f6600; }
+  .ant-tag-green,
+  .ant-tag-success { color: #237804; }
+  .ant-tag-cyan { color: #006d75; }
+  .ant-tag-purple { color: #531dab; }
+  .ant-tag-magenta,
+  .ant-tag-pink { color: #c41d7f; }
+}
+
+/* 暗色：YTable 操作列文字链接（组件库内置样式取品牌主色，对比度 ~2.4:1）统一走提亮后的主题色文字 */
+html[data-theme='dark'] {
+  .y-table-action-list,
+  .y-table-action-pop-list {
+    .ant-btn-link,
+    .y-table-action-link,
+    .y-table-action-link__text {
+      color: var(--primary-color-text) !important;
+
+      &:hover:not(:disabled) {
+        color: var(--primary-color-text-hover) !important;
+      }
+
+      &:disabled,
+      &[disabled] {
+        color: var(--text-color-tertiary) !important;
+      }
+    }
+  }
+}
+
+/* =====================================================
+ * 🌙 暗色主题：Tag / 状态文字对比度（WCAG AA 4.5:1）
+ * antd 预设色 Tag 在暗色下文字取 6 号色，落在 10% 透明底上约 3.5~4.2:1，统一提亮为 8 号色。
+ * 仅覆盖文字色，底色与描边沿用 antd 暗色算法产物。
+ * ===================================================== */
+html[data-theme='dark'] {
+  .ant-tag-blue,
+  .ant-tag-geekblue { color: #91b4ff; }
+  .ant-tag-processing { color: #8fb7ff; }
+  .ant-tag-red,
+  .ant-tag-error { color: #ff9a9c; }
+  .ant-tag-volcano { color: #ffa27c; }
+  .ant-tag-orange,
+  .ant-tag-warning { color: #ffc069; }
+  .ant-tag-gold,
+  .ant-tag-yellow { color: #ffd666; }
+  .ant-tag-lime { color: #c5e86c; }
+  .ant-tag-green,
+  .ant-tag-success { color: #8de07a; }
+  .ant-tag-cyan { color: #6fe3e3; }
+  .ant-tag-purple { color: #cfaeff; }
+  .ant-tag-magenta,
+  .ant-tag-pink { color: #ff9ac8; }
+  .ant-tag-default:not([class*='ant-tag-has-color']) { color: var(--text-color); }
 }
 
 /* 强制主按钮（含第三方组件库按钮）走全局配置的主题色变量，应对跨实例和打包外部化失效 */
@@ -268,6 +439,25 @@ html[data-theme='dark'] {
     .anticon {
       color: var(--text-color-tertiary) !important;
     }
+  }
+}
+
+/* 主危险按钮（okType=primary + danger：确认删除等）：上面的全局规则用 !important 把所有 primary 都刷成品牌紫，
+ * 会让「删除」确认键长得和普通确认一样。这里用更高优先级（亮/暗两套主题）还原为实心红底白字（白字对比 5.6:1）。 */
+.ant-btn-primary.ant-btn-dangerous:not(:disabled) {
+  background-color: #cf1322 !important;
+  border-color: #cf1322 !important;
+  box-shadow: 0 2px 0 rgba(207, 19, 34, 0.18);
+
+  &:hover,
+  &:focus {
+    background-color: #e0262e !important;
+    border-color: #e0262e !important;
+  }
+
+  &:active {
+    background-color: #a8071a !important;
+    border-color: #a8071a !important;
   }
 }
 
@@ -359,7 +549,7 @@ html[data-theme='dark'] {
     transition: all 0.2s ease;
 
     &:hover {
-      color: var(--primary-color) !important;
+      color: var(--primary-color-text) !important;
       transform: scale(1.1) rotate(90deg);
     }
   }
@@ -558,7 +748,7 @@ html[data-theme='dark'] {
           }
 
           &.is-default {
-            color: var(--primary-color, #4f46e5);
+            color: var(--primary-color-text, #4f46e5);
             background: rgba(99, 102, 241, 0.08);
             border: 1px solid rgba(99, 102, 241, 0.2);
 

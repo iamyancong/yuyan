@@ -1,5 +1,6 @@
 import { computed } from 'vue';
 import type { NginxInstancePayload, NginxRuntimePayload } from '@/api/deploy';
+import { hydrateSchemaSelectOptions } from '@/utils/selectOptions';
 import {
   NGINX_RUNTIME_STATUS_COLOR,
   NGINX_RUNTIME_STATUS_LABEL,
@@ -153,7 +154,7 @@ export function useNginxRuntimeDrawerView(props: Readonly<NginxRuntimeDrawerProp
         };
       }
     }
-    return schema;
+    return hydrateSchemaSelectOptions(schema);
   });
 
   return {

@@ -1,0 +1,445 @@
+.deploy-pipeline-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 20px 20px;
+  min-height: 460px;
+}
+
+.pipeline-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pipeline-toolbar__left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pipeline-toolbar__select {
+  min-width: 240px;
+}
+
+.pipeline-toolbar__desc {
+  font-size: 12px;
+  color: var(--text-color-secondary);
+}
+
+.pipeline-toolbar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pipeline-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 56px 24px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-color);
+  background: var(--bg-color-elevated);
+  text-align: center;
+  gap: 12px;
+}
+
+.pipeline-empty__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-color);
+}
+
+.pipeline-empty__desc {
+  margin: 0;
+  max-width: 520px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-color-secondary);
+}
+
+/* 横向环境链路拓扑区 */
+.pipeline-flow {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color-split);
+  background:
+    linear-gradient(135deg, var(--primary-color-lighter), transparent 55%),
+    var(--bg-color-container);
+  overflow-x: auto;
+}
+
+.pipeline-flow__segment {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.pipeline-stage-card {
+  width: 248px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color-split);
+  background: var(--bg-color-container);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--primary-color) 6%, transparent);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  cursor: pointer;
+
+  &:hover,
+  &.is-active {
+    border-color: var(--primary-color);
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--primary-color) 14%, transparent);
+  }
+}
+
+.pipeline-stage-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pipeline-stage-card__env {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-color);
+}
+
+.pipeline-stage-card__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--primary-color);
+  flex-shrink: 0;
+}
+
+.pipeline-stage-card__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-color-secondary);
+}
+
+.pipeline-stage-card__line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  code {
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-color-elevated);
+    color: var(--text-color);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.pipeline-connector {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 132px;
+  padding: 0 10px;
+  cursor: pointer;
+}
+
+.pipeline-connector__badge {
+  margin-bottom: 6px;
+  font-size: 11px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color-split);
+  background: var(--bg-color-container);
+  color: var(--text-color-secondary);
+  transition: all 0.2s ease;
+
+  &.is-active {
+    border-color: var(--primary-color);
+    background: var(--primary-color-lighter);
+    color: var(--primary-color-text);
+    font-weight: 500;
+  }
+}
+
+.pipeline-connector__line {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  background: var(--border-color);
+
+  &.is-active {
+    background: var(--primary-color);
+  }
+
+  &::after {
+    content: '';
+    position: absolute;
+    right: -1px;
+    top: -4px;
+    border-top: 5px solid transparent;
+    border-bottom: 5px solid transparent;
+    border-left: 7px solid currentColor;
+    color: var(--border-color);
+  }
+
+  &.is-active::after {
+    color: var(--primary-color-text);
+  }
+}
+
+.pipeline-flow__add {
+  display: flex;
+  align-items: center;
+  margin-left: 12px;
+}
+
+.pipeline-add-stage-btn {
+  height: 100%;
+  min-height: 86px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-color);
+  background: transparent;
+  color: var(--text-color-secondary);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+
+  &:hover {
+    border-color: var(--primary-color);
+    color: var(--primary-color-text);
+    background: var(--primary-color-lighter);
+  }
+}
+
+/* 版本对齐矩阵区 */
+.pipeline-matrix-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pipeline-matrix-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pipeline-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color-split);
+  background: var(--bg-color-container);
+  color: var(--text-color-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+
+  &:hover {
+    border-color: var(--primary-color);
+    color: var(--primary-color-text);
+  }
+
+  &.is-active {
+    border-color: var(--primary-color);
+    background: var(--primary-color-lighter);
+    color: var(--primary-color-text);
+    font-weight: 600;
+  }
+}
+
+.pipeline-matrix-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pipeline-matrix-search {
+  width: 220px;
+}
+
+.pipeline-matrix-table-wrap {
+  width: 100%;
+
+  &.is-fit-container {
+    flex: 1 1 0;
+    // 预留表头、一行数据与横向滚动条，停靠坞据此计算最小高度。
+    min-height: 128px;
+    contain: size;
+    overflow: hidden;
+  }
+}
+
+.pipeline-app-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.pipeline-app-cell__title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--text-color);
+  flex-wrap: nowrap;
+}
+
+.pipeline-app-cell__tag {
+  flex-shrink: 0;
+  margin-inline-end: 0 !important;
+}
+
+.pipeline-app-cell__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pipeline-app-cell__remark {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  color: var(--text-color-secondary);
+  background: var(--bg-color-elevated);
+  max-width: 120px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pipeline-app-cell__port {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--primary-color-text);
+}
+
+.pipeline-app-cell__path {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pipeline-version-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.pipeline-version-cell__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+
+  :deep(.ant-tag) {
+    margin-inline-end: 0;
+  }
+}
+
+.pipeline-version-cell__sha {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-color-elevated);
+  color: var(--text-color);
+}
+
+.pipeline-version-cell__meta {
+  font-size: 11px;
+  color: var(--text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pipeline-version-cell__empty {
+  color: var(--text-color-secondary);
+  font-size: 12px;
+}
+
+.pipeline-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 链路配置抽屉 */
+.pipeline-config-stage-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color-split);
+  background: var(--bg-color-elevated);
+  margin-bottom: 12px;
+}
+
+.pipeline-config-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-weight: 600;
+  color: var(--text-color);
+}
+
+.pipeline-mapping-preview {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--primary-color-light);
+  background: var(--primary-color-lighter);
+  font-size: 12px;
+  color: var(--text-color);
+  line-height: 1.6;
+  margin-top: 8px;
+}

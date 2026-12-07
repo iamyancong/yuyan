@@ -1,6 +1,7 @@
 import { computed, reactive, toRefs, watch } from 'vue';
 import { theme as antdTheme } from 'ant-design-vue';
 import { syncAppIcon } from './appIconSync';
+import { ensureReadableOnDark } from '@/utils/themeContrast';
 
 export type MenuTheme = 'light' | 'dark';
 
@@ -74,8 +75,10 @@ function syncCssVariables() {
 
   // 基础颜色
   const textColor = isDark ? '#e8e8e8' : 'rgba(0, 0, 0, 0.88)';
-  const textColorSecondary = isDark ? '#a6a6a6' : 'rgba(0, 0, 0, 0.45)';
-  const textColorTertiary = isDark ? '#8c8c8c' : 'rgba(0, 0, 0, 0.25)';
+  // 次要/三级文字：亮色下旧值 .45 / .25 在白底仅 3.3:1 / 1.9:1，不满足 WCAG AA；
+  // 调整为 .65 / .6（白底 ≈ 6.7:1 / 5.7:1，在 #f0f2f5 页面底上仍 ≥ 4.7:1）。占位符与 disabled 文字按规范可低于该值，仍走 antd 的 placeholder/disabled token。
+  const textColorSecondary = isDark ? '#b0b0b0' : 'rgba(0, 0, 0, 0.65)';
+  const textColorTertiary = isDark ? '#9a9a9a' : 'rgba(0, 0, 0, 0.6)';
   const bgColor = isDark ? '#141414' : '#f0f2f5';
   const bgColorContainer = isDark ? '#1f1f1f' : '#ffffff';
   const bgColorElevated = isDark ? '#262626' : '#fafafa';
@@ -86,6 +89,10 @@ function syncCssVariables() {
   // 主题色变体
   const primaryColorHover = isDark ? lightenColor(primaryColor, 10) : darkenColor(primaryColor, 5);
   const primaryColorActive = isDark ? lightenColor(primaryColor, 15) : darkenColor(primaryColor, 10);
+  // 主题色文字/链接专用色：品牌紫（#722ED1）在暗色底上对比度仅 ~2.4:1，文字改用提亮后的同色相（≥5.6:1：留出余量，落在 10%~20% 品牌色着色底上仍 ≥4.5:1）；
+  // 填充（按钮/徽标底色）仍使用 --primary-color，避免白字落在过亮底色上。
+  const primaryTextColor = isDark ? ensureReadableOnDark(primaryColor, '#262626', 5.6) : primaryColor;
+  const primaryTextColorHover = isDark ? lightenColor(primaryTextColor, 8) : primaryColorHover;
   const primaryColorLight = isDark ? addOpacity(primaryColor, 0.2) : addOpacity(primaryColor, 0.1);
   const primaryColorLighter = isDark ? addOpacity(primaryColor, 0.1) : addOpacity(primaryColor, 0.06);
   const vxePrimaryLighten = lightenColor(primaryColor, 15);
@@ -101,6 +108,11 @@ function syncCssVariables() {
   root.style.setProperty('--text-color', textColor);
   root.style.setProperty('--text-color-secondary', textColorSecondary);
   root.style.setProperty('--text-color-tertiary', textColorTertiary);
+  // 项目里大量 `var(--ant-color-text-*, #8c8c8c)` 写法：antd-vue 未开 cssVar 时这些变量并不存在，实际一直走 #8c8c8c 等回退色（亮色 3.4:1）。
+  // 这里显式提供，保证次要文字统一走同一套 token；quaternary 在项目里多用作文字/图标，同样对齐到三级文字色。
+  root.style.setProperty('--ant-color-text-secondary', textColorSecondary);
+  root.style.setProperty('--ant-color-text-tertiary', textColorTertiary);
+  root.style.setProperty('--ant-color-text-quaternary', textColorTertiary);
   root.style.setProperty('--bg-color', bgColor);
   root.style.setProperty('--bg-color-container', bgColorContainer);
   root.style.setProperty('--bg-color-elevated', bgColorElevated);
@@ -111,6 +123,8 @@ function syncCssVariables() {
   // 主题色变体
   root.style.setProperty('--primary-color', primaryColor);
   root.style.setProperty('--primary-color-hover', primaryColorHover);
+  root.style.setProperty('--primary-color-text', primaryTextColor);
+  root.style.setProperty('--primary-color-text-hover', primaryTextColorHover);
   root.style.setProperty('--primary-color-active', primaryColorActive);
   root.style.setProperty('--primary-color-light', primaryColorLight);
   root.style.setProperty('--primary-color-lighter', primaryColorLighter);
@@ -276,6 +290,8 @@ const themeConfig = computed(() => {
     token: {
       colorPrimary: themeState.primaryColor,
       borderRadius: themeState.borderRadius,
+      // 亮色：antd 的三级/说明文字默认 .45（3.3:1），统一提到 .6；暗色文字沿用 darkAlgorithm 结果（已由全局规则校正），链接色 antd 默认是蓝（#1668dc，约 3.2:1），改为品牌紫的提亮色
+      ...(themeState.isDark ? { colorLink: ensureReadableOnDark(themeState.primaryColor, '#262626', 5.6) } : { colorTextTertiary: 'rgba(0, 0, 0, 0.6)', colorTextDescription: 'rgba(0, 0, 0, 0.6)', colorLink: themeState.primaryColor }),
     },
     components: {
       Drawer: {

@@ -28,7 +28,7 @@
       font-family: Menlo, Consolas, monospace;
       font-size: 12px;
       word-break: break-all;
-      color: #faad14;
+      color: var(--amber-text);
     }
 
     .external-line {
@@ -53,7 +53,7 @@
       align-items: center;
       gap: 8px;
       font-weight: 600;
-      color: #ff4d4f;
+      color: var(--red-text);
       font-size: 14px;
 
       .line-tag {
@@ -86,7 +86,7 @@
         font-size: 12px;
 
         &:hover {
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
         }
       }
 
@@ -95,7 +95,7 @@
         padding: 0 4px;
 
         &:hover {
-          color: #ff4d4f;
+          color: var(--red-text);
         }
       }
     }
@@ -125,10 +125,10 @@
 
       &.suggestion {
         .label {
-          color: #faad14;
+          color: var(--amber-text);
         }
         .value {
-          color: #faad14;
+          color: var(--amber-text);
         }
       }
     }
@@ -190,11 +190,11 @@
       font-size: 14px;
 
       &.is-safe {
-        color: #faad14;
+        color: var(--amber-text);
       }
 
       &.is-severe {
-        color: #ff4d4f;
+        color: var(--red-text);
       }
     }
 

@@ -8,6 +8,7 @@ import {
   useNginxDeployActions,
   useNginxDeployAuth,
   useNginxDeployLifecycle,
+  useNginxDeployPipelines,
   useNginxDeployProgress,
   useNginxDeployProjectContext,
   useNginxDeployRecords,
@@ -16,6 +17,7 @@ import {
   useTargetOpenApi,
 } from './hooks/useNginxDeploy';
 import { provideNginxDeployContext } from './hooks/useNginxDeployContext';
+import { usePromotionWorkbench } from './components/PromotionWorkbenchDrawer/hooks/usePromotionWorkbench';
 import type { RefreshActiveTabOptions } from './types';
 
 defineOptions({ name: 'NginxDeploy' });
@@ -90,6 +92,19 @@ const targetState = useNginxDeployTargets({
   authState,
 });
 const openApiState = useTargetOpenApi({ ensureLoggedIn, authState });
+const pipelineState = useNginxDeployPipelines({
+  ensureLoggedIn,
+  allTargets: targetState.allTargets,
+  userName,
+});
+const promotionState = usePromotionWorkbench({
+  ensureLoggedIn,
+  userName,
+  userRole,
+  onCompleted: async () => {
+    await refreshActiveTab({ force: true, silent: true, resetRecordsPage: true });
+  },
+});
 const recordState = useNginxDeployRecords({
   project,
   hasProjectContext: targetState.hasProjectContext,
@@ -126,6 +141,7 @@ const lifecycleState = useNginxDeployLifecycle({
   initAuthCheck,
   openLoginModal,
   refreshTargetList: targetState.refreshTargetList,
+  refreshPipelineList: pipelineState.refreshPipelineList,
   refreshServerList: serverState.refreshServerList,
   refreshRecordList: recordState.refreshRecordList,
   resetRecordPage: recordState.resetRecordPage,
@@ -134,6 +150,7 @@ const lifecycleState = useNginxDeployLifecycle({
   clearDataHandlers: [
     serverState.clearServerData,
     targetState.clearTargetData,
+    pipelineState.clearPipelineData,
     recordState.clearRecordData,
     progressState.clearProgressData,
   ],
@@ -143,6 +160,7 @@ refreshActiveTabDelegate = lifecycleState.refreshActiveTab;
 
 const { serverActionConfig, targetActionConfig, recordActionConfig } = useNginxDeployActions({
   centralUnavailable: computed(() => lifecycleState.centralUnavailable.value || progressState.resultUnconfirmed.value),
+  userRole,
   targetFormLoading: targetState.targetFormLoading,
   activeTargetId: targetState.activeTargetId,
   testServer: serverState.testServer,
@@ -164,6 +182,13 @@ const { serverActionConfig, targetActionConfig, recordActionConfig } = useNginxD
   openRollbackConfirm: progressState.openRollbackConfirm,
   runRollback: progressState.runRollback,
   runUndoRollback: progressState.runUndoRollback,
+  getTargetPrimaryPipelineBadge: pipelineState.getTargetPrimaryPipelineBadge,
+  openPromotionFromBadge: (sourceTargetId, badge) =>
+    promotionState.openPromotionConfirm({
+      pipelineId: badge.pipelineId,
+      sourceTargetId,
+      toStageId: badge.toStageId,
+    }),
 });
 
 // 提供全局 NginxDeployContext，解除跨 Hooks/组件依赖传递链路
@@ -212,6 +237,8 @@ onMounted(() => {
       :lifecycle-state="lifecycleState"
       :server-state="serverState"
       :target-state="targetState"
+      :pipeline-state="pipelineState"
+      :promotion-state="promotionState"
       :record-state="recordState"
       :progress-state="progressState"
       :server-action-config="serverActionConfig"
@@ -222,6 +249,8 @@ onMounted(() => {
       :lifecycle-state="lifecycleState"
       :server-state="serverState"
       :target-state="targetState"
+      :pipeline-state="pipelineState"
+      :promotion-state="promotionState"
       :record-state="recordState"
       :progress-state="progressState"
       :open-api-state="openApiState"

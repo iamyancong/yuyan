@@ -39,7 +39,7 @@
 
         .node-icon {
           font-size: 13px;
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
 
           &--instance {
             color: #722ed1;
@@ -103,7 +103,7 @@
         gap: 6px;
         font-size: 11px;
         font-weight: 500;
-        color: #389e0d;
+        color: var(--green-text);
         background: rgba(82, 196, 26, 0.08);
         border: 1px solid rgba(82, 196, 26, 0.25);
         padding: 1px 8px;
@@ -139,7 +139,7 @@
         white-space: nowrap;
 
         &:hover {
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
           border-color: var(--primary-color, #1890ff);
         }
 
@@ -154,7 +154,7 @@
         align-items: center;
         gap: 4px;
         font-size: 11px;
-        color: var(--primary-color, #1890ff);
+        color: var(--primary-color-text, #1890ff);
         background: rgba(24, 144, 255, 0.06);
         border: 1px solid rgba(24, 144, 255, 0.25);
         border-radius: 4px;
@@ -206,7 +206,7 @@
         white-space: nowrap;
 
         .file-icon {
-          color: #fa8c16;
+          color: var(--amber-text);
           font-size: 12px;
         }
       }
@@ -229,7 +229,7 @@
         }
 
         .file-path-name {
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
           font-weight: 600;
         }
       }
@@ -251,12 +251,12 @@
 
         &:hover {
           background: rgba(24, 144, 255, 0.12);
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
         }
 
         &.is-copied {
           background: rgba(82, 196, 26, 0.12);
-          color: #52c41a;
+          color: var(--green-text);
         }
 
         .copy-icon {
@@ -301,7 +301,7 @@
         }
 
         .mapping-arrow {
-          color: var(--text-color-quaternary, #d9d9d9);
+          color: var(--text-color-tertiary, #8c8c8c);
           font-size: 11px;
         }
 
@@ -322,7 +322,7 @@
             background: rgba(0, 0, 0, 0.04);
             padding: 1px 6px;
             border-radius: 4px;
-            color: var(--primary-color, #1890ff);
+            color: var(--primary-color-text, #1890ff);
             max-width: 240px;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -360,7 +360,7 @@ html[data-theme='dark'] .nginx-config-header-bar {
         color: rgba(255, 255, 255, 0.88);
 
         .node-sub {
-          color: rgba(255, 255, 255, 0.45);
+          color: var(--text-color-tertiary);
         }
       }
 
@@ -383,13 +383,13 @@ html[data-theme='dark'] .nginx-config-header-bar {
       .ssl-badge {
         background: rgba(255, 255, 255, 0.05);
         border-color: rgba(255, 255, 255, 0.15);
-        color: rgba(255, 255, 255, 0.45);
+        color: var(--text-color-tertiary);
       }
 
       .visit-action-btn {
         background: rgba(24, 144, 255, 0.15);
         border-color: rgba(24, 144, 255, 0.4);
-        color: #4096ff;
+        color: var(--blue-text);
       }
     }
   }
@@ -405,11 +405,11 @@ html[data-theme='dark'] .nginx-config-header-bar {
 
       .file-path-container {
         .file-path-dir {
-          color: rgba(255, 255, 255, 0.45);
+          color: var(--text-color-tertiary);
         }
 
         .file-path-name {
-          color: #4096ff;
+          color: var(--blue-text);
         }
       }
 
@@ -419,7 +419,7 @@ html[data-theme='dark'] .nginx-config-header-bar {
 
         &:hover {
           background: rgba(24, 144, 255, 0.25);
-          color: #4096ff;
+          color: var(--blue-text);
         }
       }
     }
@@ -432,7 +432,7 @@ html[data-theme='dark'] .nginx-config-header-bar {
 
         .mapping-dest .dest-code {
           background: rgba(255, 255, 255, 0.08);
-          color: #4096ff;
+          color: var(--blue-text);
         }
       }
     }

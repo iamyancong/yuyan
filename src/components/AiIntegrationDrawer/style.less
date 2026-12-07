@@ -132,13 +132,17 @@
   border-bottom-color: rgba(255, 255, 255, 0.08);
 }
 
-:global(.ai-integration-drawer-root--dark) .ai-drawer-header__close {
+/* 注意：Vue 3.5 的 scoped 编译会把 `:global(.a) .b` 丢掉后面的 `.b`，只剩 `.a`，
+ * 结果样式被套到抽屉根节点上（整屏被刷成纯色 = 黑屏）。必须写成 `:global(.a .b)`。 */
+:global(.ai-integration-drawer-root--dark .ai-drawer-header__close) {
+  color: rgba(255, 255, 255, 0.72);
   background: #1d222d;
   border-color: rgba(255, 255, 255, 0.1);
+}
 
-  &:hover {
-    background: #252b37;
-  }
+:global(.ai-integration-drawer-root--dark .ai-drawer-header__close:hover) {
+  color: #ffffff;
+  background: #252b37;
 }
 
 .ai-drawer-shell--dark {

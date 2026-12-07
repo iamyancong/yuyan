@@ -97,7 +97,7 @@
         font-family: Menlo, Monaco, Consolas, 'Courier New', monospace;
         font-size: 11px;
         font-weight: bold;
-        color: #10b981;
+        color: var(--green-text);
         user-select: none;
         flex-shrink: 0;
         text-shadow: 0 0 4px rgba(16, 185, 129, 0.4);
@@ -168,8 +168,7 @@
 }
 
 // 暗色主题适配
-:global(body.dark) .mac-quarantine-card,
-:global(.is-dark) .mac-quarantine-card {
+html[data-theme='dark'] .mac-quarantine-card {
   background: rgba(255, 255, 255, 0.04);
   border-color: rgba(255, 255, 255, 0.08);
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.06);

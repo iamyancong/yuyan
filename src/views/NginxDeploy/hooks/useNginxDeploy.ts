@@ -1,6 +1,7 @@
 export { useNginxDeployActions } from './useNginxDeployActions';
 export { useNginxDeployAuth } from './useNginxDeployAuth';
 export { useNginxDeployLifecycle } from './useNginxDeployLifecycle';
+export { useNginxDeployPipelines } from './useNginxDeployPipelines';
 export { useNginxDeployProgress } from './useNginxDeployProgress';
 export { useNginxDeployProjectContext } from './useNginxDeployProjectContext';
 export { useNginxDeployRecords } from './useNginxDeployRecords';

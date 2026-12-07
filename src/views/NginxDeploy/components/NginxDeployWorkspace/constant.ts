@@ -7,6 +7,8 @@ export interface NginxDeployWorkspaceProps {
   lifecycleState: Record<string, any>;
   serverState: Record<string, any>;
   targetState: Record<string, any>;
+  pipelineState?: Record<string, any>;
+  promotionState?: Record<string, any>;
   recordState: Record<string, any>;
   progressState: Record<string, any>;
   serverActionConfig: YTableActionConfig;

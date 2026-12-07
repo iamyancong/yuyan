@@ -68,7 +68,7 @@
 
 .profile-drawer-header__eyebrow {
   margin-bottom: 1px;
-  color: var(--primary-color);
+  color: var(--primary-color-text);
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.12em;
@@ -117,7 +117,7 @@
   }
 
   &:hover:not(:disabled) {
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     background: rgba(255, 255, 255, 0.86);
     border-color: color-mix(in srgb, var(--primary-color) 32%, rgba(255, 255, 255, 0.8));
     transform: translateY(-1px) scale(1.06);
@@ -150,7 +150,7 @@
   }
 
   &.is-loading {
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     border-color: color-mix(in srgb, var(--primary-color) 28%, transparent);
     background: var(--primary-color-light);
   }
@@ -162,7 +162,7 @@
   }
 }
 
-:global(.profile-drawer-root--dark) .profile-drawer-header__icon-btn {
+:global(.profile-drawer-root--dark .profile-drawer-header__icon-btn) {
   color: rgba(255, 255, 255, 0.68);
   background: rgba(15, 22, 42, 0.42);
   border-color: rgba(255, 255, 255, 0.1);
@@ -170,15 +170,15 @@
     0 4px 12px rgba(0, 0, 0, 0.24),
     inset 0 1px 1px rgba(255, 255, 255, 0.14),
     inset 0 -1px 2px rgba(0, 0, 0, 0.4);
+}
 
-  &:hover:not(:disabled) {
-    color: var(--primary-color-hover);
-    background: rgba(255, 255, 255, 0.1);
-    border-color: rgba(255, 255, 255, 0.22);
-    box-shadow:
-      0 8px 20px var(--primary-color-light),
-      inset 0 1px 1px rgba(255, 255, 255, 0.28);
-  }
+:global(.profile-drawer-root--dark .profile-drawer-header__icon-btn:hover:not(:disabled)) {
+  color: var(--primary-color-text-hover);
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 8px 20px var(--primary-color-light),
+    inset 0 1px 1px rgba(255, 255, 255, 0.28);
 }
 
 .profile-alert {
@@ -442,7 +442,7 @@
   flex: 0 0 auto;
   width: 34px;
   height: 34px;
-  color: var(--primary-color);
+  color: var(--primary-color-text);
   font-size: 16px;
   background: var(--primary-color-light);
   border-radius: 9px;

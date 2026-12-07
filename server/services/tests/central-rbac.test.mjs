@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { getRequiredRoles, guardCentralDeployRequest, isDestructiveNameConfirmed } from '../central-deploy-guard.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  getRequiredRoles,
+  guardCentralDeployRequest,
+  isDestructiveNameConfirmed,
+  resolveResourceLookup,
+} from '../central-deploy-guard.mjs';
 import {
   getRequestContext,
   runRequestContext,
@@ -144,4 +150,46 @@ test('非灾备路由仍按团队角色拦截，viewer 不能写入', async () =
   assert.equal(result.nextCalled, false);
   assert.equal(result.res.statusCode, 403);
   assert.equal(result.res.body?.error?.code, 'forbidden_role');
+});
+
+test('发布编排：只读预检全角色开放，删除覆盖规则降为运维，删除整条编排仍需管理员', () => {
+  const all = ['viewer', 'operator', 'admin'];
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/preview-draft'), all);
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/3/preview'), all);
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/3/batch-preview'), all);
+  assert.deepEqual(getRequiredRoles('GET', '/pipelines/3/matrix'), all);
+  // 真正执行/修改仍需运维及以上
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/3/promote'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/3/batch-promote'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/batches/abc/retry-failed'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('PUT', '/pipelines/3'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('PUT', '/pipelines/3/overrides'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('DELETE', '/pipelines/3/overrides/9'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('DELETE', '/pipelines/3'), ['admin']);
+  // 预检白名单不能被前缀/后缀绕过
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/3/preview/extra'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('POST', '/pipelines/3/previewx'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('DELETE', '/pipelines/3/overrides'), ['admin']);
+});
+
+test('发布编排 /pipelines/:id 按团队隔离解析根资源，非数字段不命中', () => {
+  assert.equal(resolveResourceLookup('/pipelines'), null);
+  assert.equal(resolveResourceLookup('/pipelines/suggestions'), null);
+  assert.equal(resolveResourceLookup('/pipelines/preview-draft'), null);
+  assert.equal(resolveResourceLookup('/pipelines/batches/abc'), null);
+  for (const path of ['/pipelines/7', '/pipelines/7/matrix', '/pipelines/7/overrides/2']) {
+    const lookup = resolveResourceLookup(path);
+    assert.equal(lookup?.type, 'pipeline', path);
+    assert.equal(lookup?.id, 7, path);
+  }
+  assert.equal(resolveResourceLookup('/pipelines/7x'), null);
+
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE deploy_pipelines (id INTEGER PRIMARY KEY, team_id TEXT NOT NULL, name TEXT NOT NULL)');
+  db.prepare('INSERT INTO deploy_pipelines (id, team_id, name) VALUES (?, ?, ?)').run(7, 'team-a', '门户编排');
+  const { sql, id } = resolveResourceLookup('/pipelines/7/preview');
+  assert.deepEqual({ ...db.prepare(sql).get(id, 'team-a') }, { id: 7, name: '门户编排' });
+  assert.equal(db.prepare(sql).get(id, 'team-b'), undefined);
+  db.close();
 });

@@ -167,7 +167,7 @@ onUnmounted(() => {
           <span />
         </div>
         <router-view v-slot="{ Component, route }">
-          <KeepAlive :max="4">
+          <KeepAlive :max="5">
             <component :is="Component" :key="String(route.name || route.path)" />
           </KeepAlive>
         </router-view>

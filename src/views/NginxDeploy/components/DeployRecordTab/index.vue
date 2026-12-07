@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { toRef } from 'vue';
+import { computed, toRef } from 'vue';
 import { YTable } from '@yss-ui/components/lite';
-import type { YTableActionConfig } from '@yss-ui/components/lite';
+import type { YTableActionConfig, YTableColumn } from '@yss-ui/components/lite';
 import type { DeployRecord } from '@/api/deploy';
 import { describeRecordFailureReason, getDeployRecordStatusColor, getDeployRecordStatusLabel, recordColumns } from '../../constant';
 import type { RecordProjectOption, RecordServerOption } from '../../types';
@@ -12,6 +12,8 @@ import NginxProjectNameCell from '../NginxProjectNameCell/index.vue';
 import DeployServerCell from '../DeployServerCell/index.vue';
 import DeployCommitMessageCell from '../DeployCommitMessageCell/index.vue';
 import MiddleEllipsisText from '@/components/MiddleEllipsisText.vue';
+import RowActionBar from '../RowActionBar/index.vue';
+import type { RowActionButton } from '../RowActionBar/rowActionLayout';
 
 defineOptions({ name: 'DeployRecordTab' });
 
@@ -52,6 +54,33 @@ interface DeployRecordTabProps {
 
 const props = defineProps<DeployRecordTabProps>();
 
+/** 行操作列：RowActionBar 链接形态；无权限（回滚/同步下游）置灰并提示，不再隐藏 */
+const ACTION_COLUMN_WIDTH = 160;
+const rowActionButtons = computed<RowActionButton[]>(() =>
+  (props.actionConfig.buttons || []).map((btn: any) => ({ ...btn, variant: 'link' as const }))
+);
+const tableColumns = computed<YTableColumn[]>(() => {
+  const dataColumns = recordColumns.map((col) => ({ ...col }));
+  const last = dataColumns[dataColumns.length - 1];
+  if (last) {
+    last.minWidth = last.minWidth || last.width || 120;
+    delete last.width;
+  }
+  return [
+    ...dataColumns,
+    {
+      field: 'rowActions',
+      title: '操作',
+      width: ACTION_COLUMN_WIDTH,
+      minWidth: ACTION_COLUMN_WIDTH,
+      fixed: 'right',
+      align: 'center',
+      showOverflow: false,
+      slots: { default: 'rowActions' },
+    },
+  ];
+});
+
 const emit = defineEmits<{
   (e: 'serverChange', value?: number): void;
   (e: 'projectChange', value?: string): void;
@@ -89,9 +118,8 @@ const { tableAreaRef, tableHeight, getCommitUrl } = useDeployRecordTab({
     <div ref="tableAreaRef" class="nginx-deploy-table-area">
       <YTable
         :data="records"
-        :columns="recordColumns"
+        :columns="tableColumns"
         :loading="loading"
-        :action-config="actionConfig"
         :max-height="tableHeight"
         :min-height="TABLE_MIN_HEIGHT"
         :cell-config="TABLE_CELL_CONFIG"
@@ -131,6 +159,9 @@ const { tableAreaRef, tableHeight, getCommitUrl } = useDeployRecordTab({
           <a-tag v-else :color="getDeployRecordStatusColor(row.status)">
             {{ getDeployRecordStatusLabel(row.status) }}
           </a-tag>
+        </template>
+        <template #rowActions="{ row }">
+          <RowActionBar :buttons="rowActionButtons" :scope="{ row }" :max-links="3" />
         </template>
         <template #releasePath="{ row }">
           <MiddleEllipsisText :text="row.releasePath" />

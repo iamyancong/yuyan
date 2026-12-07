@@ -49,7 +49,7 @@
     background:
       linear-gradient(135deg, var(--primary-color-lighter), rgba(255, 255, 255, 0.9)),
       var(--primary-color-lighter);
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     box-shadow:
       inset 0 1px 0 rgba(255, 255, 255, 0.78),
       0 8px 18px var(--primary-color-lighter);
@@ -102,7 +102,7 @@
     place-items: center;
     border-radius: 50%;
     background: conic-gradient(from 35deg, var(--primary-color) 0 72%, var(--primary-color-light) 72% 100%);
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     box-shadow:
       0 0 0 4px var(--primary-color-lighter),
       0 6px 12px var(--primary-color-lighter);
@@ -165,11 +165,11 @@
   }
 
   &.is-running &__content strong {
-    color: var(--primary-color);
+    color: var(--primary-color-text);
   }
 
   &.is-running &__content small {
-    color: var(--primary-color-hover);
+    color: var(--primary-color-text-hover);
   }
 
   &__progress {

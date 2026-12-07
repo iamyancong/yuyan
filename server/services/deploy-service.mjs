@@ -1222,7 +1222,8 @@ async function isGitWorkspace(repoDir) {
  * @param {AbortSignal} options.signal - 停止信号
  * @param {(level: string, message: string, stage?: string) => void} options.log - 日志函数
  */
-async function syncDeployWorkspace({ target, branch, cloneUrl, repoDir, signal, log }) {
+async function syncDeployWorkspace({ target, branch, cloneUrl, repoDir, checkoutCommitSha = '', signal, log }) {
+  const targetSha = String(checkoutCommitSha || '').trim();
   const hasWorkspace = await isGitWorkspace(repoDir);
   if (!hasWorkspace) {
     await fs.rm(repoDir, { recursive: true, force: true }).catch(() => {});
@@ -1233,6 +1234,10 @@ async function syncDeployWorkspace({ target, branch, cloneUrl, repoDir, signal, 
       onLog: (level, message, source) => log(level, message, 'clone', source),
       signal,
     });
+    if (targetSha) {
+      await checkoutExactCommitInWorkspace({ target, branch, cloneUrl, repoDir, targetSha, signal, log });
+      return;
+    }
     await runLocalCommand(`git remote set-url origin ${shellQuote(target.repositoryUrl)}`, {
       cwd: repoDir,
       label: '重置仓库远程地址',
@@ -1241,7 +1246,11 @@ async function syncDeployWorkspace({ target, branch, cloneUrl, repoDir, signal, 
     return;
   }
 
-  log('info', '复用发布工作区，正在同步目标分支最新代码', 'clone');
+  log('info', targetSha ? `复用发布工作区，正在锁定精确提交 ${targetSha.slice(0, 8)}` : '复用发布工作区，正在同步目标分支最新代码', 'clone');
+  if (targetSha) {
+    await checkoutExactCommitInWorkspace({ target, branch, cloneUrl, repoDir, targetSha, signal, log });
+    return;
+  }
   try {
     await runLocalCommand(`git remote set-url origin ${shellQuote(cloneUrl)}`, { cwd: repoDir, label: '设置仓库远程地址', signal });
     await runLocalCommand(`git fetch --depth 1 origin ${shellQuote(branch)}`, {
@@ -1254,6 +1263,51 @@ async function syncDeployWorkspace({ target, branch, cloneUrl, repoDir, signal, 
     await runLocalCommand(`git clean -fdx ${GIT_CLEAN_NODE_MODULES_EXCLUDES}`, { cwd: repoDir, label: '清理构建残留', signal });
     await runLocalCommand(`git checkout -B ${shellQuote(branch)} FETCH_HEAD`, { cwd: repoDir, label: '切换发布分支', signal });
     await runLocalCommand('git reset --hard FETCH_HEAD', { cwd: repoDir, label: '重置到最新提交', signal });
+    await runLocalCommand(`git clean -fdx ${GIT_CLEAN_NODE_MODULES_EXCLUDES}`, { cwd: repoDir, label: '清理构建残留', signal });
+  } finally {
+    await runLocalCommand(`git remote set-url origin ${shellQuote(target.repositoryUrl)}`, {
+      cwd: repoDir,
+      label: '还原仓库远程地址',
+      signal,
+    }).catch(() => {});
+  }
+}
+
+/**
+ * 在发布工作区中拉取并检出精确 Commit SHA（用于编排「同 Commit 重新构建」模式）。
+ * @param {Object} options - 检出参数
+ */
+async function checkoutExactCommitInWorkspace({ target, branch, cloneUrl, repoDir, targetSha, signal, log }) {
+  try {
+    await runLocalCommand(`git remote set-url origin ${shellQuote(cloneUrl)}`, { cwd: repoDir, label: '设置仓库远程地址', signal });
+    const hasCommitLocally = await runLocalCommand(`git cat-file -e ${shellQuote(`${targetSha}^{commit}`)}`, {
+      cwd: repoDir,
+      label: '检查本地提交',
+      signal,
+    }).then(() => true).catch(() => false);
+    if (!hasCommitLocally) {
+      // 优先按 SHA 浅拉；若 Git 服务不支持按 SHA fetch，则拉取分支历史再定位
+      try {
+        await runLocalCommand(`git fetch --depth 1 origin ${shellQuote(targetSha)}`, {
+          cwd: repoDir,
+          label: '拉取指定 Commit',
+          onLog: (level, message, source) => log(level, message, 'clone', source),
+          signal,
+        });
+      } catch {
+        log('info', `远程仓库不支持按 Commit 浅拉，正在拉取分支 ${branch} 历史以定位 ${targetSha.slice(0, 8)}`, 'clone');
+        await runLocalCommand(`git fetch origin ${shellQuote(branch)}`, {
+          cwd: repoDir,
+          label: '拉取分支历史',
+          onLog: (level, message, source) => log(level, message, 'clone', source),
+          signal,
+        });
+      }
+    }
+    await runLocalCommand('git reset --hard', { cwd: repoDir, label: '重置工作区', signal });
+    await runLocalCommand(`git clean -fdx ${GIT_CLEAN_NODE_MODULES_EXCLUDES}`, { cwd: repoDir, label: '清理构建残留', signal });
+    await runLocalCommand(`git checkout --detach ${shellQuote(targetSha)}`, { cwd: repoDir, label: '检出精确 Commit', signal });
+    await runLocalCommand(`git reset --hard ${shellQuote(targetSha)}`, { cwd: repoDir, label: '对齐精确 Commit', signal });
     await runLocalCommand(`git clean -fdx ${GIT_CLEAN_NODE_MODULES_EXCLUDES}`, { cwd: repoDir, label: '清理构建残留', signal });
   } finally {
     await runLocalCommand(`git remote set-url origin ${shellQuote(target.repositoryUrl)}`, {
@@ -4336,13 +4390,21 @@ async function deployTargetInLease(targetId, payload, emit) {
   log('info', `资源上传策略：${getUploadStrategyLabel(uploadStrategy)}`, 'validate');
   const previousSuccessRecord = await getLatestSuccessfulRecord(target.id);
 
+  const recordAction = payload.recordAction || 'deploy';
+  const promotionMeta = payload.promotionMeta || null;
+  const preparedArtifact = payload.preparedArtifact?.artifactPath ? payload.preparedArtifact : null;
+  const checkoutCommitSha = String(payload.checkoutCommitSha || '').trim();
   const record = await createRecord({
     targetId: target.id,
     projectId: target.projectId,
     projectName: target.projectName,
     envName: target.envName || '测试',
     branch,
-    action: 'deploy',
+    action: recordAction,
+    promotionPipelineId: promotionMeta?.pipelineId || 0,
+    promotionFromRecordId: promotionMeta?.fromRecordId || 0,
+    promotionFromTargetId: promotionMeta?.fromTargetId || 0,
+    promotionMode: promotionMeta?.mode || '',
     status: 'running',
     operator,
     logs,
@@ -4413,7 +4475,16 @@ async function deployTargetInLease(targetId, payload, emit) {
     await touchWorkspaceUsed(workspaceRoot);
     deployAccess = await effectiveWithSsh(server, async (conn) => resolveDeployRootAccess(conn, server, target, deployUseSudo, log));
 
-    if (testHooks?.skipBuild) {
+    if (preparedArtifact) {
+      commitSha = String(preparedArtifact.commitSha || '');
+      commitMessage = String(preparedArtifact.commitMessage || '');
+      commitAuthor = String(preparedArtifact.commitAuthor || '');
+      log(
+        'info',
+        `复用上游构建产物直推（跳过拉代码与重新构建）：${commitSha ? commitSha.slice(0, 8) : '未知提交'}${commitMessage ? ` ${commitMessage}` : ''}`,
+        'validate'
+      );
+    } else if (testHooks?.skipBuild) {
       commitSha = String(testHooks.commitSha || 'test-sha-123456');
       commitMessage = 'test commit message';
       commitAuthor = 'test-author';
@@ -4422,13 +4493,14 @@ async function deployTargetInLease(targetId, payload, emit) {
       }
     } else {
       throwIfDeployStopped(signal);
-      stage('clone', 15, '拉取代码', `正在拉取 ${target.projectName}#${branch}`);
+      stage('clone', 15, '拉取代码', checkoutCommitSha ? `正在拉取 ${target.projectName}@${checkoutCommitSha.slice(0, 8)}` : `正在拉取 ${target.projectName}#${branch}`);
       const cloneUrl = resolveCloneUrl(target.repositoryUrl, payload.gitlabToken || '');
       await syncDeployWorkspace({
         target,
         branch,
         cloneUrl,
         repoDir,
+        checkoutCommitSha,
         signal,
         log,
       });
@@ -4444,8 +4516,8 @@ async function deployTargetInLease(targetId, payload, emit) {
       log('success', `代码拉取完成：${commitSha.slice(0, 8)}${commitMessage ? ` ${commitMessage}` : ''}`, 'clone');
     }
 
-    const expectedCommitSha = String(payload.expectedCommitSha || '').trim();
-    if (expectedCommitSha && !String(commitSha || '').toLowerCase().startsWith(expectedCommitSha.toLowerCase())) {
+    const expectedCommitSha = String(payload.expectedCommitSha || checkoutCommitSha || '').trim();
+    if (!preparedArtifact && expectedCommitSha && !String(commitSha || '').toLowerCase().startsWith(expectedCommitSha.toLowerCase())) {
       const mismatchMessage = `远程分支 ${branch} 当前 HEAD（${String(commitSha || '').slice(0, 8) || '未知'}）与期望 Commit（${expectedCommitSha.slice(0, 8)}）不一致，已中止发布且未进入构建`;
       log('error', mismatchMessage, 'clone', '', { code: 'commit_mismatch' });
       const mismatchError = new Error(mismatchMessage);
@@ -4474,7 +4546,7 @@ async function deployTargetInLease(targetId, payload, emit) {
 
     let npmConfigEnv = {};
     let installPlan = null;
-    if (!isBackend) {
+    if (!isBackend && !preparedArtifact) {
       npmConfigEnv = await prepareRuntimeNpmConfig(repoDir, log);
 
       throwIfDeployStopped(signal);
@@ -4523,7 +4595,7 @@ async function deployTargetInLease(targetId, payload, emit) {
           targetBuildPeakMb: target.buildPeakMb,
         });
 
-    if (!testHooks?.skipBuild) {
+    if (!testHooks?.skipBuild && !preparedArtifact) {
       await executeBuildWithOomRetry({
       initialHeapMb,
       initialReserveMb,
@@ -4675,6 +4747,21 @@ async function deployTargetInLease(targetId, payload, emit) {
       }
       jarFileName = path.basename(localJarPath);
       log('success', `识别到后端构建产物 Jar 包：${jarFileName}`, 'build');
+    } else if (preparedArtifact) {
+      artifactPath = preparedArtifact.artifactPath;
+      artifactDir = preparedArtifact.label || '(上游同步产物)';
+      log('success', `已就绪上游同步产物目录：${artifactDir}`, 'extract-artifact');
+      uploadableFiles = await collectUploadableArtifactFiles(artifactPath, protectedSubDirs);
+      artifactManifestPath = await createArtifactManifestFile(workspaceRoot, releaseName, uploadableFiles, protectedSubDirs);
+      log('info', `本次同步产物清单：${uploadableFiles.length} 个文件`, 'extract-artifact');
+      const artifactEntries = await fs.readdir(artifactPath).catch(() => []);
+      rawArtifactTopNames = artifactEntries.filter(isValidEntryName);
+      const manualProtectedNames = parsePreserveSubDirs(target.preserveSubDirs);
+      const skippedManual = rawArtifactTopNames.filter((name) => manualProtectedNames.includes(name));
+      if (skippedManual.length > 0) {
+        log('info', `同步产物项「${skippedManual.join('、')}」命中手填保留目录，已按保留配置跳过上传`, 'extract-artifact');
+      }
+      artifactTopNames = artifactEntries.filter((name) => isValidEntryName(name) && !protectedSubDirs.includes(name));
     } else {
       log(
         'info',

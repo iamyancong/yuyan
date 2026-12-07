@@ -84,7 +84,7 @@
       background-color 0.16s cubic-bezier(0.4, 0, 0.2, 1);
 
     &:hover {
-      color: var(--primary-color);
+      color: var(--primary-color-text);
       background: var(--primary-color-lighter);
     }
   }
@@ -93,7 +93,7 @@
     background: var(--primary-color-lighter);
 
     .ant-tabs-tab-btn {
-      color: var(--primary-color) !important;
+      color: var(--primary-color-text) !important;
       font-weight: 600;
     }
   }
@@ -165,7 +165,8 @@
   .vxe-body--row {
     transition: background-color 0.2s ease;
     
-    &.row--hover {
+    &.row--hover,
+    &.row--hover .vxe-body--column {
       background-color: var(--primary-color-lighter) !important;
     }
   }
@@ -177,12 +178,12 @@
 
   // 链接文字设计
   a {
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     font-weight: 600;
     transition: color 0.18s ease;
 
     &:hover {
-      color: var(--primary-color-hover);
+      color: var(--primary-color-text-hover);
       text-decoration: underline;
     }
   }
@@ -196,19 +197,19 @@
     &.ant-tag-processing {
       background-color: var(--primary-color-lighter);
       border-color: var(--primary-color-light);
-      color: var(--primary-color);
+      color: var(--primary-color-text);
     }
 
     &.ant-tag-success {
       background-color: rgba(16, 185, 129, 0.06);
       border-color: rgba(16, 185, 129, 0.18);
-      color: #10b981;
+      color: var(--green-text);
     }
 
     &.ant-tag-error {
       background-color: rgba(239, 68, 68, 0.06);
       border-color: rgba(239, 68, 68, 0.18);
-      color: #ef4444;
+      color: var(--red-text);
     }
   }
   
@@ -216,7 +217,7 @@
   .branch-tag {
     background-color: var(--primary-color-lighter);
     border-color: var(--primary-color-light);
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     padding: 1px 8px;
     border-radius: 999px;
   }

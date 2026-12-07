@@ -1,16 +1,28 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { CloudServerOutlined, PlusOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from '@ant-design/icons-vue';
+import { useRouter } from 'vue-router';
+import { CloudServerOutlined, DeploymentUnitOutlined, PlusOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from '@ant-design/icons-vue';
 import { YButton } from '@yss-ui/components/lite';
 import type { DeployServer, DeployTarget } from '@/api/deploy';
+import {
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import type { RuntimeAwareDeployTarget } from '../../types';
 import { useNginxDeployContext } from '../../hooks/useNginxDeployContext';
 import { shouldShowCentralBackupEntry } from '../CentralBackupDrawer/centralBackupPolicy';
 import { calcStep2Diagnostic } from './constant';
+import DisabledTip from '@/components/DisabledTip/index.vue';
+import { resolveCreateReason } from '../../hooks/deployActionReasons';
 
 defineOptions({ name: 'DeployHero' });
 
-const { projectType, setProjectType, authState } = useNginxDeployContext();
+const router = useRouter();
+const { projectType, setProjectType, authState, userRole } = useNginxDeployContext();
+
+/** 新增服务器（仅 admin）/ 新增部署目标（operator 及以上）：无权限置灰并提示，不隐藏 */
+const createServerReason = computed(() => resolveCreateReason('server', userRole?.value));
+const createTargetReason = computed(() => resolveCreateReason('target', userRole?.value));
 
 /** 是否展示「中央灾备」入口（前端隐藏仅作体验，门禁以服务端为准）。 */
 const showCentralBackup = computed(() => shouldShowCentralBackupEntry(Boolean(authState.value?.isSystemAdmin)));
@@ -76,6 +88,30 @@ const handleStep2Click = () => {
 const handleStep3Click = () => {
   emit('selectTab', 'records');
 };
+
+/** 部署中心顶部项目类型双行切换选项 */
+const projectTypeOptions = [
+  createTwoLineSelectOption({
+    value: 'all',
+    title: '全部项目',
+    description: '同时展示前端静态站点与后端托管服务',
+  }),
+  createTwoLineSelectOption({
+    value: 'frontend',
+    title: '前端应用',
+    description: '静态站点、门户主应用与微应用目标',
+  }),
+  createTwoLineSelectOption({
+    value: 'backend',
+    title: '后端服务',
+    description: 'Java Jar 构建部署与进程健康托管',
+  }),
+];
+
+/** 步骤 4 点击处理：前往独立可视化发布编排工作台 */
+const handleOpenPipelineWorkspace = () => {
+  void router.push('/pipelines');
+};
 </script>
 
 <template>
@@ -91,15 +127,14 @@ const handleStep3Click = () => {
               :value="projectType"
               :bordered="false"
               class="glass-type-select"
-              popupClassName="glass-type-select-popup"
-              :popupMatchSelectWidth="false"
-              :dropdownStyle="{ minWidth: '120px' }"
+              :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+              :popup-match-select-width="false"
+              :dropdown-style="{ minWidth: '250px' }"
+              option-label-prop="title"
+              :list-item-height="56"
+              :options="projectTypeOptions"
               @change="setProjectType"
-            >
-              <a-select-option value="all">全部项目</a-select-option>
-              <a-select-option value="frontend">前端应用</a-select-option>
-              <a-select-option value="backend">后端服务</a-select-option>
-            </a-select>
+            />
           </span>
         </h1>
         <div class="deploy-hero__subtitle">
@@ -139,15 +174,24 @@ const handleStep3Click = () => {
               3. 发布与版本管理
             </span>
           </a-tooltip>
+          <i class="flow-line" />
+          <a-tooltip title="前往多环境节点画布，配置 SIT → UAT 可视化发布编排与批量同步">
+            <span class="flow-step is-clickable" @click="handleOpenPipelineWorkspace">
+              <DeploymentUnitOutlined style="margin-right: 5px" />
+              4. 发布编排画布 ↗
+            </span>
+          </a-tooltip>
         </div>
       </div>
 
       <div class="deploy-hero__right">
         <a-space :size="12" class="hero-actions">
-          <YButton class="hero-btn" @click="emit('createServer')">
-            <template #icon><CloudServerOutlined /></template>
-            新增服务器
-          </YButton>
+          <DisabledTip :reason="createServerReason" placement="bottom">
+            <YButton class="hero-btn" :disabled="Boolean(createServerReason)" @click="emit('createServer')">
+              <template #icon><CloudServerOutlined /></template>
+              新增服务器
+            </YButton>
+          </DisabledTip>
           <YButton class="hero-btn" @click="emit('nginxManage')">
             <template #icon><ThunderboltOutlined /></template>
             Nginx 管理
@@ -156,10 +200,12 @@ const handleStep3Click = () => {
             <template #icon><SafetyCertificateOutlined /></template>
             中央灾备
           </YButton>
-          <YButton class="hero-btn primary-hero-btn" type="primary" @click="emit('createTarget')">
-            <template #icon><PlusOutlined /></template>
-            新增部署目标
-          </YButton>
+          <DisabledTip :reason="createTargetReason" placement="bottom">
+            <YButton class="hero-btn primary-hero-btn" type="primary" :disabled="Boolean(createTargetReason)" @click="emit('createTarget')">
+              <template #icon><PlusOutlined /></template>
+              新增部署目标
+            </YButton>
+          </DisabledTip>
         </a-space>
       </div>
     </div>

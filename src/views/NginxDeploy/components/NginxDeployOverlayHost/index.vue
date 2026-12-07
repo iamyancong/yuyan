@@ -53,5 +53,7 @@ onMounted(() => {
     :record-state="recordState"
     :progress-state="progressState"
     :open-api-state="openApiState"
+    :pipeline-state="pipelineState"
+    :promotion-state="promotionState"
   />
 </template>

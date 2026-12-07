@@ -81,12 +81,12 @@
       height: auto;
       font-size: 11px;
       line-height: 16px;
-      color: var(--primary-color, #1890ff);
+      color: var(--primary-color-text, #1890ff);
       cursor: pointer;
       text-decoration: underline;
 
       &:hover {
-        color: #40a9ff;
+        color: var(--blue-text);
       }
     }
 
@@ -126,12 +126,12 @@ html[data-theme='dark'] .deploy-target-site-summary {
       color: rgba(255, 255, 255, 0.95);
 
       &.is-fallback {
-        color: rgba(255, 255, 255, 0.45);
+        color: var(--text-color-tertiary);
       }
     }
 
     .route-arrow {
-      color: rgba(255, 255, 255, 0.35);
+      color: rgba(255, 255, 255, 0.6);
     }
 
     .route-dest {

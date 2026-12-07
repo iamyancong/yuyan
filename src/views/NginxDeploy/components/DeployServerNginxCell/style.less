@@ -28,7 +28,7 @@
     transition: all 0.2s;
 
     &:hover {
-      color: var(--primary-color, #1890ff);
+      color: var(--primary-color-text, #1890ff);
       border-color: var(--primary-color, #1890ff);
       background: var(--ant-primary-1, rgba(22, 119, 255, 0.04));
     }
@@ -49,7 +49,7 @@
     border-radius: 3px;
 
     &.managed {
-      color: #1677ff;
+      color: var(--blue-text);
       background: #e6f4ff;
       border-color: #91caff;
     }
@@ -107,7 +107,7 @@ html[data-theme='dark'] .deploy-server-nginx-cell {
 
   &__empty {
     border-color: rgba(255, 255, 255, 0.16);
-    color: rgba(255, 255, 255, 0.45);
+    color: var(--text-color-tertiary);
 
     &:hover {
       border-color: #177ddc;
@@ -124,7 +124,7 @@ html[data-theme='dark'] .deploy-server-nginx-cell {
     }
 
     &.external {
-      color: #9254de;
+      color: #b37feb;
       background: #1a1325;
       border-color: #391085;
     }

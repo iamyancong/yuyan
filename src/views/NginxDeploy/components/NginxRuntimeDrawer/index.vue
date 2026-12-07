@@ -268,10 +268,10 @@ html[data-theme='dark'] .nginx-runtime-drawer-root {
     &:hover:not([disabled]):not(.ant-btn-disabled) {
       background: rgba(255, 255, 255, 0.15) !important;
       border-color: var(--primary-color) !important;
-      color: var(--primary-color) !important;
+      color: var(--primary-color-text) !important;
 
       &, span, .anticon {
-        color: var(--primary-color) !important;
+        color: var(--primary-color-text) !important;
       }
     }
 

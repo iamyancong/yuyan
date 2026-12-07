@@ -1,0 +1,183 @@
+/* 行操作列：1 个主操作 + 至多 2 个图标 + 更多。行悬停时整体增强，操作列因此可收窄到 ~150px。 */
+.row-action-bar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  width: 100%;
+
+  > * {
+    flex-shrink: 0;
+  }
+
+  &__primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 56px;
+    height: 26px;
+    padding: 0 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1;
+    color: var(--primary-color-text, var(--primary-color));
+    background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--primary-color) 28%, transparent);
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+
+    &:hover:not(:disabled),
+    &:focus-visible {
+      color: #fff;
+      background: var(--primary-color);
+      border-color: var(--primary-color);
+      box-shadow: 0 4px 10px color-mix(in srgb, var(--primary-color) 32%, transparent);
+      outline: none;
+    }
+
+    &:disabled {
+      color: var(--disabled-text);
+      background: color-mix(in srgb, var(--disabled-text) 12%, transparent);
+      border-color: var(--border-color-split);
+      cursor: not-allowed;
+    }
+  }
+
+  /* 文字链接：发布编排矩阵等密集表格行操作 */
+  &__link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 6px;
+    font-size: 13px;
+    line-height: 1;
+    color: var(--primary-color-text, var(--primary-color));
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.18s ease, color 0.18s ease;
+
+    &:hover:not(:disabled),
+    &:focus-visible {
+      color: var(--primary-color-text-hover, var(--primary-color));
+      background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+      outline: none;
+    }
+
+    &:disabled {
+      color: var(--disabled-text);
+      cursor: not-allowed;
+    }
+  }
+
+  &__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    font-size: 15px;
+    color: var(--text-color-secondary);
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background 0.18s ease, color 0.18s ease;
+
+    &:hover:not(:disabled),
+    &:focus-visible,
+    &.ant-dropdown-open {
+      color: var(--primary-color-text, var(--primary-color));
+      background: color-mix(in srgb, var(--primary-color) 12%, transparent);
+      outline: none;
+    }
+
+    &.is-danger:hover:not(:disabled) {
+      color: var(--red-text);
+      background: color-mix(in srgb, var(--error-color, #ff4d4f) 12%, transparent);
+    }
+
+    &:disabled {
+      color: var(--disabled-text);
+      cursor: not-allowed;
+    }
+  }
+}
+
+/* 行悬停：主操作实心、图标按钮文字加深。固定列是独立表，必须单独覆盖其单元格实心底，否则悬停只铺到非固定列。 */
+.row-action-bar-row-hover() {
+  background-color: var(--primary-color-lighter, color-mix(in srgb, var(--primary-color) 6%, var(--container-bg, #fff))) !important;
+}
+
+.vxe-table--render-default .vxe-body--row.row--hover,
+.vxe-table--render-default .vxe-body--row.row--hover .vxe-body--column,
+.vxe-table--fixed-left-wrapper .vxe-body--row.row--hover,
+.vxe-table--fixed-left-wrapper .vxe-body--row.row--hover .vxe-body--column,
+.vxe-table--fixed-right-wrapper .vxe-body--row.row--hover,
+.vxe-table--fixed-right-wrapper .vxe-body--row.row--hover .vxe-body--column {
+  .row-action-bar-row-hover();
+}
+
+.vxe-body--row.row--hover .row-action-bar {
+  &__primary:not(:disabled) {
+    color: #fff;
+    background: var(--primary-color);
+    border-color: var(--primary-color);
+  }
+
+  &__icon:not(:disabled) {
+    color: var(--text-color);
+  }
+}
+
+/*
+ * 「更多」菜单（dropdown teleport 到 body）：样式写在非 scoped 全局，靠 overlayClassName
+ * `.row-action-bar__overlay` 挂到弹层上，不能写在组件 scoped 里用 :global 拼接。
+ */
+.row-action-bar__overlay {
+  .ant-dropdown-menu {
+    padding: 6px;
+    border-radius: 10px;
+  }
+
+  .ant-dropdown-menu-item {
+    min-width: 148px;
+    margin: 0;
+    padding: 5px 10px;
+    border-radius: 6px;
+    line-height: 22px;
+  }
+
+  .ant-dropdown-menu-item-divider {
+    margin: 4px 8px;
+  }
+
+  .ant-dropdown-menu-title-content,
+  .ant-dropdown-menu-title-content .disabled-tip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ant-dropdown-menu-item-danger,
+  .row-action-bar__menu-danger {
+    color: var(--red-text);
+
+    .anticon {
+      color: inherit;
+    }
+
+    &:hover,
+    &:hover:not(.ant-dropdown-menu-item-disabled),
+    &.ant-dropdown-menu-item-active {
+      color: var(--red-text) !important;
+      background: color-mix(in srgb, var(--error-color, #ff4d4f) 12%, transparent) !important;
+    }
+  }
+}

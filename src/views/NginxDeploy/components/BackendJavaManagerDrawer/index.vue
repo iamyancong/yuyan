@@ -2,6 +2,11 @@
 import { computed, toRef } from 'vue';
 import { YButton } from '@yss-ui/components/lite';
 import type { BuildJdk, DeployServer, ServerJavaRuntime } from '@/api/deploy';
+import {
+  YUYAN_SELECT_CLASS,
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  createServerSelectOptions,
+} from '@/utils/selectOptions';
 import { OVERLAY_Z_INDEX } from '../../constant';
 import { useBackendJavaManager } from './hooks/useBackendJavaManager';
 
@@ -28,6 +33,7 @@ const emit = defineEmits<{
 
 const drawerOpen = computed({ get: () => props.open, set: (value: boolean) => emit('update:open', value) });
 const activeServerId = computed({ get: () => props.serverId, set: (value: number) => emit('update:serverId', value) });
+const serverOptions = computed(() => createServerSelectOptions(props.servers));
 const state = useBackendJavaManager({
   open: toRef(props, 'open'),
   serverId: toRef(props, 'serverId'),
@@ -95,9 +101,19 @@ const getArchitectureLabel = (arch: string) => {
             message="运行 JDK 位于目标服务器，必须能在服务器自身架构上执行；它可与本机构建 JDK 架构不同，但 Java 主版本和编译目标必须兼容。"
           />
           <div class="java-server-toolbar">
-            <a-select v-model:value="activeServerId" placeholder="选择服务器" style="min-width: 260px">
-              <a-select-option v-for="server in servers" :key="server.id" :value="server.id">{{ server.name }}（{{ server.host }}）</a-select-option>
-            </a-select>
+            <a-select
+              v-model:value="activeServerId"
+              placeholder="选择服务器"
+              show-search
+              option-label-prop="title"
+              option-filter-prop="searchKey"
+              :class="YUYAN_SELECT_CLASS"
+              :popup-class-name="YUYAN_SELECT_DROPDOWN_CLASS"
+              :list-item-height="56"
+              :list-height="280"
+              :options="serverOptions"
+              style="min-width: 260px"
+            />
             <YButton :disabled="!activeServerId" :loading="state.actionKey.value === 'scan-server'" @click="state.scanServerRuntimes">扫描常见路径</YButton>
           </div>
           <div class="java-add-row">

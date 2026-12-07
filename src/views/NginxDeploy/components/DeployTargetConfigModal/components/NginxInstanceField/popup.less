@@ -1,32 +1,38 @@
 // 全局下拉与气泡弹层样式（挂载在 body 上，由全局非 scoped 样式加载）
 
 .nginx-instance-select-dropdown {
-  padding: 6px;
-  border-radius: 10px;
+  padding: 6px 0;
+  border-radius: 14px;
   min-width: 280px;
 
   .ant-select-item {
-    padding: 6px 10px;
-    border-radius: 8px;
+    min-height: 52px;
+    padding: 8px 12px;
+    border-radius: 10px;
     margin-bottom: 2px;
-    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    transition: background-color 0.16s ease, color 0.16s ease;
 
     &:last-child {
       margin-bottom: 0;
     }
 
     &-option-active:not(&-option-disabled) {
-      background: var(--ant-color-bg-text-hover, rgba(0, 0, 0, 0.04));
+      background: var(--bg-color-elevated);
     }
 
     &-option-selected:not(&-option-disabled) {
-      background: var(--primary-color-lighter, rgba(24, 144, 255, 0.08));
+      background: color-mix(in srgb, var(--primary-color) 10%, transparent);
       font-weight: 500;
+
+      .option-name {
+        color: var(--primary-color-text);
+      }
     }
   }
 
   .instance-select-option {
-    padding: 2px 0;
+    width: 100%;
+    min-width: 0;
 
     .option-header {
       display: flex;
@@ -36,29 +42,32 @@
 
       .option-name {
         font-weight: 600;
-        color: var(--ant-color-text, #262626);
-        font-size: 13px;
-        line-height: 18px;
+        color: var(--text-color);
+        font-size: 14.5px;
+        line-height: 1.32;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
 
       .option-tag {
-        font-size: 10px;
+        font-size: 10.5px;
         line-height: 16px;
-        padding: 0 5px;
+        padding: 0 6px;
         margin-right: 0;
-        border-radius: 3px;
+        border-radius: 999px;
         flex-shrink: 0;
       }
     }
 
     .option-desc {
-      font-size: 11px;
-      color: var(--ant-color-text-tertiary, #8c8c8c);
+      font-size: 12.5px;
+      color: color-mix(in srgb, var(--text-color) 50%, transparent);
       display: flex;
       align-items: center;
       gap: 6px;
-      margin-top: 4px;
-      line-height: 16px;
+      margin-top: 3px;
+      line-height: 1.32;
 
       .status-dot {
         width: 6px;
@@ -109,7 +118,7 @@
         gap: 6px;
 
         .icon {
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
         }
       }
 
@@ -161,7 +170,7 @@
 
         .box-icon {
           font-size: 15px;
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
           flex-shrink: 0;
         }
 
@@ -205,7 +214,7 @@
 
         .arrow-text {
           background: rgba(24, 144, 255, 0.08);
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
           padding: 1px 6px;
           border-radius: 3px;
           font-weight: 500;
@@ -215,7 +224,7 @@
 
         .arrow-icon {
           font-size: 10px;
-          color: var(--primary-color, #1890ff);
+          color: var(--primary-color-text, #1890ff);
         }
       }
     }
@@ -290,7 +299,7 @@
 
           &:hover:not(:disabled),
           &:focus-visible:not(:disabled) {
-            color: var(--primary-color, #1890ff);
+            color: var(--primary-color-text, #1890ff);
             background: rgba(24, 144, 255, 0.1);
             outline: none;
           }
@@ -315,7 +324,7 @@
 
       .footer-icon {
         font-size: 12px;
-        color: var(--primary-color, #1890ff);
+        color: var(--primary-color-text, #1890ff);
         margin-top: 2px;
         flex-shrink: 0;
       }

@@ -1,6 +1,10 @@
-import { computed, h, reactive, ref, type VNodeChild } from 'vue';
+import { computed, reactive, ref, type VNodeChild } from 'vue';
 import type { DeployProjectSource } from '@/api/deploy';
 import { getBranch, getBranches, getProject, getProjects, type GitLabBranch, type GitLabProject } from '@/api/gitlab';
+import {
+  YUYAN_SELECT_DROPDOWN_CLASS,
+  renderTwoLineSelectOption as renderGlobalTwoLineSelectOption,
+} from '@/utils/selectOptions';
 import {
   BRANCH_CACHE_TTL_MS,
   BRANCH_SEARCH_DEBOUNCE_MS,
@@ -21,7 +25,7 @@ const OPS_PROJECT_TOPIC = 'yuyan-ops';
 const DEFAULT_PROJECTS_TTL_MS = 10 * 60 * 1000;
 
 /** 项目下拉浮层样式类名 */
-export const PROJECT_SELECT_DROPDOWN_CLASS = 'project-select-dropdown';
+export const PROJECT_SELECT_DROPDOWN_CLASS = YUYAN_SELECT_DROPDOWN_CLASS;
 
 /** 项目下拉展示信息 */
 export interface ProjectSelectMeta {
@@ -73,11 +77,10 @@ const isOpsProject = (project: GitLabProject): boolean => {
  * @returns 项目选项节点
  */
 export const renderProjectSelectOptionLabel = (meta: ProjectSelectMeta): VNodeChild => {
-  const description = String(meta.description || '').trim();
-  return h('div', { class: 'project-select-option' }, [
-    h('div', { class: 'project-select-option__title' }, meta.title),
-    description ? h('div', { class: 'project-select-option__description' }, description) : null,
-  ]);
+  return renderGlobalTwoLineSelectOption({
+    title: meta.title,
+    description: meta.description,
+  });
 };
 
 /**
@@ -85,12 +88,8 @@ export const renderProjectSelectOptionLabel = (meta: ProjectSelectMeta): VNodeCh
  * @param meta 选项展示信息
  * @returns 选项节点
  */
-export const renderTwoLineSelectOption = (meta: { title: string; description?: string }): VNodeChild => {
-  const description = String(meta.description || '').trim();
-  return h('div', { class: 'project-select-option' }, [
-    h('div', { class: 'project-select-option__title' }, meta.title),
-    description ? h('div', { class: 'project-select-option__description' }, description) : null,
-  ]);
+export const renderTwoLineSelectOption = (meta: { title: string; description?: string; badge?: string }): VNodeChild => {
+  return renderGlobalTwoLineSelectOption(meta);
 };
 
 /**

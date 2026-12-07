@@ -2,6 +2,7 @@ import {
   AppstoreOutlined,
   ProjectOutlined,
   CloudServerOutlined,
+  DeploymentUnitOutlined,
 } from '@ant-design/icons-vue';
 
 /**
@@ -12,6 +13,7 @@ export const MENU_ICON_MAP: Record<string, any> = {
   ProjectList: ProjectOutlined,
   OpsProjectList: ProjectOutlined,
   DeployCenter: CloudServerOutlined,
+  DeployPipeline: DeploymentUnitOutlined,
   NginxDeploy: CloudServerOutlined,
 };
 

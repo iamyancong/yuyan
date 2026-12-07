@@ -192,8 +192,8 @@ export const nginxInstanceFormSchema = {
               title: '实例类型',
               required: true,
               enum: [
-                { label: '接入已有 Nginx（不安装）', value: 'external' },
-                { label: '平台托管 Nginx（需初始化）', value: 'managed' },
+                { label: '接入已有 Nginx', description: '不执行安装，直接接管服务器现有 Nginx 配置与站点', value: 'external' },
+                { label: '平台托管 Nginx', description: '需初始化安装，由雨燕全生命周期隔离托管', value: 'managed' },
               ],
               'x-decorator': 'FormItem',
               'x-component': 'Select',

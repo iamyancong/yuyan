@@ -110,7 +110,7 @@
     }
 
     &:hover {
-      color: var(--primary-color, #7c3aed) !important;
+      color: var(--primary-color-text, #7c3aed) !important;
       transform: translateY(-1px) scale(1.08) !important;
       background: linear-gradient(145deg, rgb(235 240 255 / 98%) 0%, rgb(218 230 255 / 90%) 100%) !important;
       border-color: rgb(124 58 237 / 40%) !important;
@@ -155,10 +155,10 @@
 
 :deep(.ant-btn-link),
 :deep(.ant-btn-text) {
-  color: var(--primary-color);
+  color: var(--primary-color-text);
 
   &:hover {
-    color: var(--primary-color-hover);
+    color: var(--primary-color-text-hover);
     opacity: 0.8;
   }
 }

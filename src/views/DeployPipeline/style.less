@@ -1,0 +1,815 @@
+/* ==========================================================================
+   独立「发布编排」沉浸式 C4D 玻璃拟态工作台布局样式
+   ========================================================================== */
+
+.deploy-pipeline-workspace {
+  --pipeline-workspace-gap: 10px;
+  --pipeline-canvas-reserve: clamp(120px, 30%, 260px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--pipeline-workspace-gap);
+  height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
+  overflow: clip;
+}
+
+.pipeline-inline-error {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  border-radius: 11px;
+  font-size: 12px;
+  background: rgba(255, 77, 79, 0.08);
+  border: 1px solid rgba(255, 77, 79, 0.24);
+  color: var(--text-color);
+
+  &__main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .error-icon {
+    color: var(--red-text);
+    font-size: 14px;
+    flex-shrink: 0;
+  }
+
+  .error-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  &__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+}
+
+/* 顶部 C4D 玻璃指挥栏 */
+.deploy-pipeline-workspace .pipeline-topbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  min-height: 58px;
+  padding: 9px 12px 9px 12px;
+  border-radius: 16px;
+  background:
+    radial-gradient(circle at 4% 12%, color-mix(in srgb, var(--primary-color) 14%, transparent), transparent 34%),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.9) 0%, rgba(246, 248, 255, 0.8) 100%);
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 14%, rgba(203, 213, 225, 0.72));
+  box-shadow:
+    0 10px 26px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  flex-wrap: wrap;
+}
+
+html[data-theme='dark'] .deploy-pipeline-workspace .pipeline-topbar {
+  background:
+    radial-gradient(circle at 4% 12%, color-mix(in srgb, var(--primary-color) 26%, transparent), transparent 36%),
+    linear-gradient(135deg, rgba(26, 31, 50, 0.88) 0%, rgba(18, 22, 36, 0.9) 100%);
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.deploy-pipeline-workspace .pipeline-topbar__left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.deploy-pipeline-workspace .pipeline-topbar__right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.deploy-pipeline-workspace .pipeline-topbar__readonly {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin: 0;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-color-secondary);
+  background: color-mix(in srgb, var(--text-color-secondary) 10%, transparent);
+  cursor: help;
+}
+
+.deploy-pipeline-workspace .pipeline-topbar__orb {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-size: 17px;
+  color: var(--primary-color-text);
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--primary-color) 22%, rgba(255, 255, 255, 0.94)),
+    color-mix(in srgb, var(--primary-color) 10%, rgba(255, 255, 255, 0.72))
+  );
+  border: 1px solid color-mix(in srgb, var(--primary-color) 28%, rgba(255, 255, 255, 0.65));
+  box-shadow:
+    0 5px 14px color-mix(in srgb, var(--primary-color) 20%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+html[data-theme='dark'] .deploy-pipeline-workspace .pipeline-topbar__orb {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--primary-color) 34%, rgba(255, 255, 255, 0.12)),
+    rgba(15, 23, 42, 0.72)
+  );
+  border-color: color-mix(in srgb, var(--primary-color) 42%, rgba(255, 255, 255, 0.14));
+}
+
+/* 运维态：标题（即切换器）+ 阶段链 + 描述副标，两层信息压在 38px 视觉高度内 */
+.deploy-pipeline-workspace .pipeline-heading {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.deploy-pipeline-workspace .pipeline-heading__title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.deploy-pipeline-workspace .pipeline-heading__switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(560px, 100%);
+  height: 26px;
+  padding: 0 6px;
+  margin-left: -6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-color);
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+
+  &:hover,
+  &:focus-visible {
+    outline: none;
+    background: color-mix(in srgb, var(--primary-color) 7%, transparent);
+    border-color: color-mix(in srgb, var(--primary-color) 18%, transparent);
+
+    .pipeline-heading__chevron {
+      color: var(--primary-color-text);
+    }
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-heading__title {
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-color);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  &.is-empty {
+    color: var(--text-color-secondary);
+    font-weight: 500;
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-heading__chevron {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--text-color-secondary);
+  transition: transform 0.18s ease, color 0.16s ease;
+
+  &.is-open {
+    transform: rotate(180deg);
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-heading__chain {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  cursor: default;
+
+  .chain-chip {
+    height: 20px;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-color-secondary);
+    background: color-mix(in srgb, var(--text-color-secondary) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--text-color-secondary) 12%, transparent);
+
+    &.is-source {
+      color: var(--primary-color-text);
+      background: color-mix(in srgb, var(--primary-color) 9%, transparent);
+      border-color: color-mix(in srgb, var(--primary-color) 20%, transparent);
+    }
+
+    &.is-terminal:not(.is-source) {
+      color: var(--green-text);
+      background: rgba(16, 185, 129, 0.09);
+      border-color: rgba(16, 185, 129, 0.22);
+    }
+  }
+
+  .chain-sep {
+    font-size: 12px;
+    color: var(--text-color-secondary);
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-heading__desc {
+  min-width: 0;
+  max-width: 760px;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
+
+  &.is-muted {
+    opacity: 0.7;
+  }
+}
+
+/* 右侧操作区：主操作 + 图标工具组 + 新建 + 更多 */
+.deploy-pipeline-workspace .pipeline-topbar__sync-btn {
+  .sync-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    background: rgba(0, 0, 0, 0.22);
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-topbar__icon-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text-color-secondary) 6%, transparent);
+  border: 1px solid var(--border-color-split);
+
+  .icon-btn {
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
+
+    &:hover:not(:disabled) {
+      color: var(--primary-color-text);
+      background: var(--bg-color-container);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-topbar__create-btn .btn-caret {
+  margin-left: 4px;
+  font-size: 10px;
+}
+
+.deploy-pipeline-workspace .pipeline-topbar__more-btn {
+  width: 32px;
+  padding: 0;
+}
+
+/* 链路切换器弹层（挂载于 body） */
+.pipeline-switcher-popover {
+  .ant-popover-inner {
+    padding: 8px;
+    border-radius: 12px;
+  }
+}
+
+.pipeline-switcher {
+  width: min(460px, 86vw);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pipeline-switcher__list {
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pipeline-switcher__item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 30px 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-color);
+
+  &:hover {
+    background: color-mix(in srgb, var(--primary-color) 6%, transparent);
+  }
+
+  &.is-active {
+    background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+
+    .pipeline-switcher__item-name {
+      color: var(--primary-color-text);
+    }
+  }
+}
+
+.pipeline-switcher__item-name {
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  word-break: break-all;
+}
+
+.pipeline-switcher__item-meta {
+  max-width: 100%;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  .flow {
+    font-weight: 600;
+  }
+}
+
+.pipeline-switcher__item-check {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--primary-color-text);
+}
+
+.pipeline-switcher__empty {
+  padding: 16px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-color-secondary);
+}
+
+.pipeline-desc-tooltip {
+  max-width: 520px;
+}
+
+/* 新建下拉 */
+.pipeline-create-dropdown {
+  .ant-dropdown-menu {
+    min-width: 300px;
+    padding: 6px;
+  }
+
+  .create-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 2px 0;
+  }
+
+  .create-item__icon {
+    margin-top: 3px;
+    font-size: 14px;
+    color: var(--text-color-secondary);
+  }
+
+  .create-item.is-recommended .create-item__icon,
+  .create-item.is-recommended .create-item__title {
+    color: var(--primary-color-text);
+  }
+
+  .create-item__title {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+
+  .create-item__badge {
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--primary-color-text);
+    background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  }
+
+  .create-item__desc {
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-color-secondary);
+  }
+}
+
+.more-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pipeline-delete-confirm__name {
+  margin: 0 0 6px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.pipeline-delete-confirm__hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-color-secondary);
+}
+
+/* 编排态：无边框双层文档标题头（与左侧品牌 34px 视觉重心齐平） */
+.deploy-pipeline-workspace .pipeline-doc-header {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.deploy-pipeline-workspace .pipeline-doc-header__title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.deploy-pipeline-workspace .pipeline-doc-title-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(520px, 42vw);
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px 0 6px;
+  margin-left: -6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-color);
+  cursor: text;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+
+  &:hover {
+    background: color-mix(in srgb, var(--primary-color) 7%, transparent);
+    border-color: color-mix(in srgb, var(--primary-color) 18%, transparent);
+
+    .pipeline-doc-title-icon {
+      opacity: 1;
+      color: var(--primary-color-text);
+    }
+  }
+
+  &.is-empty .pipeline-doc-title-text {
+    color: var(--text-color-secondary);
+    font-style: italic;
+    font-weight: 500;
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-doc-title-text {
+  font-size: 14.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-color);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deploy-pipeline-workspace .pipeline-doc-title-icon {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-color-secondary);
+  opacity: 0.48;
+  transition: opacity 0.16s ease, color 0.16s ease;
+}
+
+/* 同格 Grid 自适应宽度行内编辑器：打多少字撑多宽，彻底消除截断 */
+.deploy-pipeline-workspace .pipeline-doc-title-editor {
+  display: inline-grid;
+  align-items: center;
+  min-width: 180px;
+  max-width: min(540px, 44vw);
+  margin-left: -6px;
+}
+
+.deploy-pipeline-workspace .pipeline-doc-title-sizer,
+.deploy-pipeline-workspace .pipeline-doc-title-input {
+  grid-area: 1 / 1;
+  font-family: inherit;
+  font-size: 14.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  padding: 2px 9px;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.deploy-pipeline-workspace .pipeline-doc-title-sizer {
+  visibility: hidden;
+  white-space: pre;
+  pointer-events: none;
+  padding-right: 18px;
+}
+
+.deploy-pipeline-workspace .pipeline-doc-title-input {
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--primary-color) 55%, transparent);
+  background: color-mix(in srgb, var(--bg-color-container) 92%, transparent);
+  color: var(--text-color);
+  outline: none;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--primary-color) 14%, transparent);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+
+  &::placeholder {
+    color: var(--text-color-tertiary);
+    font-weight: 400;
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-doc-header__sub {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deploy-pipeline-workspace .pipeline-mode-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary-color-text);
+  background: color-mix(in srgb, var(--primary-color) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 18%, transparent);
+}
+
+.deploy-pipeline-workspace .pipeline-dirty-indicator {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber-text);
+
+  .dirty-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warning-color, #f59e0b);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--warning-color, #f59e0b) 55%, transparent);
+  }
+}
+
+/* 扣除顶部操作栏和提示条后，画布与矩阵共享剩余高度。 */
+.pipeline-workspace-panes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pipeline-workspace-gap);
+  flex: 1;
+  min-height: 0;
+}
+
+.pipeline-workspace-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+}
+
+/* 底部可拖拽调节高度的玻璃拟态矩阵停靠坞 */
+.deploy-pipeline-workspace .pipeline-matrix-dock {
+  flex-shrink: 1;
+  min-height: min-content;
+  max-height: calc(100% - var(--pipeline-canvas-reserve) - var(--pipeline-workspace-gap));
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.92) 0%, rgba(248, 250, 255, 0.86) 100%);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 12%, rgba(203, 213, 225, 0.72));
+  box-shadow:
+    0 12px 30px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  overflow: hidden;
+
+  &.is-resizing {
+    user-select: none;
+  }
+
+  &.is-collapsed {
+    height: auto;
+    max-height: none;
+  }
+}
+
+html[data-theme='dark'] .deploy-pipeline-workspace .pipeline-matrix-dock {
+  background: linear-gradient(160deg, rgba(25, 30, 48, 0.9) 0%, rgba(17, 21, 35, 0.94) 100%);
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.deploy-pipeline-workspace .pipeline-matrix-dock__resizer {
+  height: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  flex-shrink: 0;
+
+  .resizer-pill {
+    width: 44px;
+    height: 4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--primary-color) 24%, var(--border-color));
+    transition: background-color 0.18s ease, width 0.18s ease;
+  }
+
+  &:hover .resizer-pill {
+    width: 68px;
+    background: var(--primary-color);
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-matrix-dock__header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 14px 8px;
+  border-bottom: 1px solid var(--border-color-split);
+  user-select: none;
+}
+
+.deploy-pipeline-workspace .dock-header__left,
+.deploy-pipeline-workspace .dock-header__right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.deploy-pipeline-workspace .dock-header__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--text-color);
+
+  .anticon {
+    color: var(--primary-color-text);
+  }
+}
+
+.deploy-pipeline-workspace .dock-header__summary {
+  font-size: 12px;
+  color: var(--text-color-secondary);
+
+  strong {
+    color: var(--text-color);
+  }
+
+  .is-pending {
+    color: var(--primary-color-text);
+  }
+
+  .is-aligned {
+    color: var(--green-text);
+  }
+}
+
+.deploy-pipeline-workspace .dock-header__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color-split);
+  background: color-mix(in srgb, var(--bg-color-container) 78%, transparent);
+  color: var(--text-color-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.16s ease;
+
+  &:hover {
+    color: var(--primary-color-text);
+    border-color: color-mix(in srgb, var(--primary-color) 42%, transparent);
+    background: var(--primary-color-lighter);
+  }
+}
+
+.deploy-pipeline-workspace .pipeline-matrix-dock__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+@media (max-height: 600px) {
+  .deploy-pipeline-workspace {
+    --pipeline-workspace-gap: 6px;
+    --pipeline-canvas-reserve: min(120px, 24%);
+  }
+
+  .deploy-pipeline-workspace .pipeline-topbar {
+    padding-block: 4px;
+    row-gap: 6px;
+  }
+
+  .deploy-pipeline-workspace .pipeline-matrix-dock__header {
+    padding-block: 0 4px;
+  }
+
+  .deploy-pipeline-workspace .pipeline-matrix-dock__body {
+    padding-block: 4px 6px;
+    gap: 6px;
+  }
+}

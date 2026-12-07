@@ -35,6 +35,8 @@ import {
 } from './cleanupPreviewPolicy';
 import DeployLogLegend from '../DeployLogLegend/index.vue';
 import SshFailureGuideCard from '../SshFailureGuideCard/index.vue';
+import PipelineStageStepper, { type StepperStageItem } from './components/PipelineStageStepper.vue';
+import { getTargetDeployPipelines, type TargetPromotionContext } from '@/api/deployPipeline';
 import type { SshFailureAction } from '../../sshFailureGuide';
 
 defineOptions({ name: 'PublishConfirmModal' });
@@ -50,7 +52,39 @@ const emit = defineEmits<{
   (e: 'view-record', target: DeployTarget): void;
   (e: 'ssh-action', action: SshFailureAction): void;
   (e: 'reload-progress'): void;
+  (e: 'promote-downstream', ctx: TargetPromotionContext): void;
 }>();
+
+/** 当前目标命中的下游编排上下文（用于顶部阶段管线条与发布成功后一键同步 UAT） */
+const targetPromotionContexts = ref<TargetPromotionContext[]>([]);
+const primaryPromotionCtx = computed(() => targetPromotionContexts.value[0] || null);
+const stepperStages = computed<StepperStageItem[]>(() => {
+  const ctx = primaryPromotionCtx.value;
+  if (!ctx) return [];
+  const currentIdx = ctx.stageIndex;
+  const finishedCurrent = Boolean(props.started && !props.running && !props.stopped && props.percent >= 100);
+  return ctx.stages.map((st, idx) => ({
+    id: st.id,
+    envLabel: st.envLabel,
+    serverName: st.serverName,
+    status: idx < currentIdx ? 'finish' : idx === currentIdx ? (finishedCurrent ? 'finish' : 'process') : 'wait',
+    spinning: idx === currentIdx && Boolean(props.running),
+    subtext: idx === currentIdx ? (finishedCurrent ? '已完成' : props.running ? '发布中' : '当前') : idx === currentIdx + 1 ? '待同步' : undefined,
+  }));
+});
+
+const loadTargetPromotionContexts = async () => {
+  const target = props.target;
+  if (!props.open || !target?.id || target.projectType === 'backend') {
+    targetPromotionContexts.value = [];
+    return;
+  }
+  try {
+    targetPromotionContexts.value = await getTargetDeployPipelines(target.id);
+  } catch {
+    targetPromotionContexts.value = [];
+  }
+};
 
 /** 排队 / 等待目录锁时的原因横幅（#61） */
 const waitingBanner = computed(() => {
@@ -412,6 +446,11 @@ watch(
 watch(
   () => [props.open, props.target?.id],
   ([open]) => {
+    if (open) {
+      void loadTargetPromotionContexts();
+    } else {
+      targetPromotionContexts.value = [];
+    }
     if (open && !props.started) {
       forceInstallDependencies.value = false;
       extraCleanupNames.value = [];
@@ -465,6 +504,11 @@ watch(
     </template>
 
     <section class="publish-workbench" :class="{ 'is-started': started }">
+      <PipelineStageStepper
+        v-if="primaryPromotionCtx"
+        :pipeline-name="primaryPromotionCtx.pipelineName"
+        :stages="stepperStages"
+      />
 
       <div v-if="isSubscriberMode" class="publish-subscriber-banner">
         <span class="publish-subscriber-banner__icon">
@@ -769,9 +813,18 @@ watch(
             <YButton :type="hasValidVisitUrl ? 'default' : 'primary'" @click="handleViewRecord">
               查看发布记录
             </YButton>
-            <YButton v-if="hasValidVisitUrl" type="primary" @click="openSite">
+            <YButton v-if="hasValidVisitUrl" :type="primaryPromotionCtx ? 'default' : 'primary'" @click="openSite">
               <template #icon><ExportOutlined /></template>
               打开站点
+            </YButton>
+            <YButton
+              v-if="primaryPromotionCtx"
+              type="primary"
+              :disabled="centralUnavailable || resultUnconfirmed"
+              @click="emit('promote-downstream', primaryPromotionCtx)"
+            >
+              <template #icon><RocketOutlined /></template>
+              同步到 {{ primaryPromotionCtx.toStage.envLabel }} →
             </YButton>
             <YButton :disabled="centralUnavailable || resultUnconfirmed" @click="handleRepublish">
               <template #icon><SyncOutlined /></template>

@@ -7,7 +7,7 @@
 import { getRequestTeamId, runRequestContext } from './request-context.mjs';
 
 /** 允许广播的部署变更域。 */
-export const DEPLOY_CHANGE_DOMAINS = Object.freeze(['runtime', 'targets', 'records', 'backend-status']);
+export const DEPLOY_CHANGE_DOMAINS = Object.freeze(['runtime', 'targets', 'records', 'backend-status', 'pipelines']);
 
 const VALID_DOMAINS = new Set(DEPLOY_CHANGE_DOMAINS);
 

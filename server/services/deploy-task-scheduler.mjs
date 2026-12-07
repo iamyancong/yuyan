@@ -31,6 +31,7 @@ export const DEFAULT_QUEUE_WAIT_TIMEOUT_MS = Math.max(
 
 /** 不涉及 Git 克隆与本地编译的轻量级远程操作集合（绕过全局构建/发布排队队列，仅受单目标互斥锁保护） */
 export const LIGHTWEIGHT_DEPLOY_ACTIONS = new Set([
+  'promoteSync',
   'rollback',
   'undoRollback',
   'start',
@@ -78,6 +79,8 @@ export class DeployQueueFullError extends Error {
 /** 部署任务动作的中文名（用于冲突提示） */
 export const DEPLOY_ACTION_LABELS = Object.freeze({
   deploy: '发布',
+  promoteSync: '产物同步',
+  promoteRebuild: '编排重建',
   rollback: '回滚',
   undoRollback: '撤销回滚',
   start: '启动服务',

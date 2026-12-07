@@ -46,7 +46,7 @@
 
 .settings-header__eyebrow {
   margin-bottom: 2px;
-  color: var(--primary-color);
+  color: var(--primary-color-text);
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.11em;
@@ -88,7 +88,7 @@
   }
 
   &:hover {
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     background: rgba(255, 255, 255, 0.65);
     border-color: rgba(255, 255, 255, 0.8);
     transform: rotate(90deg) scale(1.06);
@@ -178,7 +178,7 @@
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 
     &:hover {
-      color: var(--primary-color-hover);
+      color: var(--primary-color-text-hover);
       border-color: var(--primary-color-light);
       background: rgba(255, 255, 255, 0.085);
       box-shadow: 0 12px 26px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.1);
@@ -186,7 +186,7 @@
   }
 
   .choice-card--active {
-    color: var(--primary-color-hover);
+    color: var(--primary-color-text-hover);
     background:
       radial-gradient(circle at 100% 0%, var(--primary-color-light), transparent 54%),
       linear-gradient(145deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.055));
@@ -292,7 +292,7 @@
   align-items: center;
   height: 24px;
   padding: 0 10px;
-  color: var(--primary-color);
+  color: var(--primary-color-text);
   font-size: 11px;
   font-weight: 800;
   background: var(--primary-color-lighter);
@@ -449,7 +449,7 @@
   transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 
   &:hover {
-    color: var(--primary-color);
+    color: var(--primary-color-text);
     border-color: var(--primary-color-light);
     transform: translateY(-1px);
     box-shadow: 0 10px 22px var(--primary-color-lighter), inset 0 1px 0 rgba(255, 255, 255, 0.82);
@@ -457,7 +457,7 @@
 }
 
 .choice-card--active {
-  color: var(--primary-color);
+  color: var(--primary-color-text);
   background:
     linear-gradient(145deg, var(--primary-color-lighter), rgba(255, 255, 255, 0.56)),
     rgba(255, 255, 255, 0.6);
@@ -722,7 +722,7 @@
     inset 0 -1px 2px rgba(0, 0, 0, 0.4);
 
   &:hover {
-    color: var(--primary-color-hover);
+    color: var(--primary-color-text-hover);
     background: rgba(255, 255, 255, 0.08);
     border-color: rgba(255, 255, 255, 0.2);
     box-shadow: 
@@ -842,7 +842,7 @@
     &-icon {
       margin-top: 2px;
       font-size: 12px;
-      color: var(--primary-color);
+      color: var(--primary-color-text);
       flex-shrink: 0;
     }
   }
@@ -857,7 +857,7 @@
   border-radius: 6px;
 
   &--granted {
-    color: #10b981;
+    color: var(--green-text);
     background: rgba(16, 185, 129, 0.1);
   }
 
@@ -867,7 +867,7 @@
   }
 
   &--default {
-    color: #f59e0b;
+    color: var(--amber-text);
     background: rgba(245, 158, 11, 0.1);
   }
 

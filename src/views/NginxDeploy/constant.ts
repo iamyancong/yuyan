@@ -8,9 +8,9 @@ export const TEST_ENV_NAME = '测试';
 export const DEFAULT_PROJECT_SOURCE: DeployProjectSource = 'gitlab';
 
 /** 部署项目来源选项 */
-export const PROJECT_SOURCE_OPTIONS: Array<{ label: string; value: DeployProjectSource }> = [
-  { label: 'yuyan 平台微应用', value: 'ops' },
-  { label: 'GitLab 仓库', value: 'gitlab' },
+export const PROJECT_SOURCE_OPTIONS: Array<{ label: string; description: string; value: DeployProjectSource }> = [
+  { label: 'yuyan 平台微应用', description: '由雨燕脚手架创建或纳管的平台微应用', value: 'ops' },
+  { label: 'GitLab 仓库', description: '直接搜索并关联任意 GitLab 代码仓库', value: 'gitlab' },
 ];
 
 /** 默认安装命令 */
@@ -68,9 +68,18 @@ export const DEFAULT_PRESERVE_SUB_DIRS = '';
 export const DEFAULT_UPLOAD_STRATEGY: DeployUploadStrategy = 'overlayKeepAssets';
 
 /** 静态资源上传策略选项 */
-export const UPLOAD_STRATEGY_OPTIONS: Array<{ label: string; value: DeployUploadStrategy }> = [
-  { label: '覆盖上传并保留旧资源（默认推荐）', value: 'overlayKeepAssets' },
-  { label: '清空后替换（仅清理雨燕已知项）', value: 'cleanReplace' },
+export const UPLOAD_STRATEGY_OPTIONS: Array<{ label: string; description: string; badge?: string; value: DeployUploadStrategy }> = [
+  {
+    label: '覆盖上传并保留旧资源',
+    description: '先传新文件、最后换入口页，适合微应用与多应用共用目录',
+    badge: '默认推荐',
+    value: 'overlayKeepAssets',
+  },
+  {
+    label: '清空后替换',
+    description: '仅清理雨燕此前发布过的已知项，不误删外部未知文件',
+    value: 'cleanReplace',
+  },
 ];
 
 /** 静态资源上传策略展示文案 */
@@ -102,8 +111,11 @@ export const getDeployRecordAction = (record?: Pick<DeployRecord, 'action' | 'br
  * @param record 发布记录
  * @returns 操作类型文案
  */
-export const getDeployRecordActionLabel = (record?: Pick<DeployRecord, 'action' | 'branch'> | null): string => {
+export const getDeployRecordActionLabel = (record?: Pick<DeployRecord, 'action' | 'branch' | 'promotionMode'> | null): string => {
   const action = getDeployRecordAction(record);
+  if (action === 'promote') {
+    return record?.promotionMode === 'rebuildCommit' ? '编排重建' : '编排同步';
+  }
   if (action === 'rollback') return '回滚';
   if (action === 'undoRollback') return '撤销回滚';
   return '发布';
@@ -115,6 +127,8 @@ export const getDeployRecordActionLabel = (record?: Pick<DeployRecord, 'action' 
  * @returns 操作类型文案
  */
 export const getDeployProgressActionLabel = (action?: DeployProgressSnapshot['action'] | null): string => {
+  if (action === 'promoteSync') return '产物同步';
+  if (action === 'promoteRebuild') return '编排重建';
   if (action === 'rollback') return '回滚';
   if (action === 'undoRollback') return '撤销回滚';
   if (action === 'openapi') return '生成 OpenAPI';
@@ -210,6 +224,7 @@ export const getDeployRecordStatusColor = (status?: DeployRecord['status'] | nul
 export const DEPLOY_PROGRESS_STAGE_LABEL_MAP: Record<string, string> = {
   queued: '排队等待',
   validate: '参数校验',
+  'extract-artifact': '提取源产物',
   clone: '拉取代码',
   'waiting-build-slot': '等待构建资源',
   'waiting-deploy-lock': '等待目录锁',
@@ -393,7 +408,6 @@ export const serverColumns: YTableColumn[] = [
 /** 部署目标表格列 */
 export const targetColumns: YTableColumn[] = [
   { field: 'projectName', title: '项目名称', minWidth: 280, fixed: 'left', showOverflow: false, slots: { default: 'projectName' } },
-  { field: 'projectType', title: '类型', width: 80, align: 'center', formatter: ({ cellValue }) => cellValue === 'backend' ? '后端' : '前端' },
   { field: 'defaultBranch', title: '分支', minWidth: 200, align: 'center', showOverflow: false, slots: { default: 'defaultBranch' } },
   { field: 'remark', title: '备注', minWidth: 140 },
   {
@@ -411,6 +425,7 @@ export const targetColumns: YTableColumn[] = [
   { field: 'nginxServerName', title: 'server_name', minWidth: 120, formatter: ({ row }) => (row.nginxSiteManaged ? row.nginxServerName || '_' : '-') },
   { field: 'nginxConfPath', title: 'Nginx 配置文件', minWidth: 220 },
   { field: 'uploadStrategy', title: '上传策略', minWidth: 130, formatter: ({ cellValue }) => UPLOAD_STRATEGY_LABEL_MAP[cellValue as DeployUploadStrategy] || UPLOAD_STRATEGY_LABEL_MAP.overlayKeepAssets },
+  { field: 'projectType', title: '类型', width: 80, align: 'center', formatter: ({ cellValue }) => cellValue === 'backend' ? '后端' : '前端' },
   { field: 'preserveSubDirs', title: '保留子目录', minWidth: 90, formatter: ({ cellValue }) => String(cellValue || '自动识别') },
   // { field: 'envName', title: '环境', width: 90, align: 'center' },
 ];
@@ -582,8 +597,8 @@ export const serverFormSchema = {
               title: '认证方式',
               required: true,
               enum: [
-                { label: '密码', value: 'password' },
-                { label: 'SSH Key', value: 'privateKey' },
+                { label: '密码认证', description: '使用 SSH 账号密码登录目标服务器', value: 'password' },
+                { label: 'SSH Key', description: '使用私钥（可选口令）免密安全登录', value: 'privateKey' },
               ],
               'x-decorator': 'FormItem',
               'x-component': 'Select',
@@ -699,8 +714,8 @@ export const targetFormSchema = {
               title: '项目类型',
               required: true,
               enum: [
-                { label: '前端项目', value: 'frontend' },
-                { label: '后端项目', value: 'backend' },
+                { label: '前端项目', description: '构建静态资源并发布至 Nginx 站点目录', value: 'frontend' },
+                { label: '后端项目', description: '构建 Java Jar 产物并托管运行服务进程', value: 'backend' },
               ],
               'x-decorator': 'FormItem',
               'x-component': 'Select',
@@ -782,10 +797,10 @@ export const targetFormSchema = {
               title: '本机构建 Java 版本',
               required: true,
               enum: [
-                { label: 'Java 8 (1.8)', value: '8' },
-                { label: 'Java 11', value: '11' },
-                { label: 'Java 17', value: '17' },
-                { label: 'Java 21', value: '21' },
+                { label: 'Java 8', description: 'JDK 1.8 LTS · 传统 Spring Boot 2.x 常用', value: '8' },
+                { label: 'Java 11', description: 'JDK 11 LTS', value: '11' },
+                { label: 'Java 17', description: 'JDK 17 LTS · Spring Boot 3.x 基线', value: '17' },
+                { label: 'Java 21', description: 'JDK 21 LTS · 虚拟线程与新特性支持', value: '21' },
               ],
               'x-decorator': 'FormItem',
               'x-component': 'Select',
@@ -803,8 +818,8 @@ export const targetFormSchema = {
               title: '服务角色',
               required: true,
               enum: [
-                { label: '业务服务', value: 'application' },
-                { label: 'Gateway 网关', value: 'gateway' },
+                { label: '业务服务', description: '常规微服务与后台业务接口服务', value: 'application' },
+                { label: 'Gateway 网关', description: '统一 API 路由转发与入口网关服务', value: 'gateway' },
               ],
               'x-decorator': 'FormItem',
               'x-component': 'Select',
@@ -879,8 +894,8 @@ export const targetFormSchema = {
               title: '进程管理',
               required: true,
               enum: [
-                { label: 'PID 脚本', value: 'pid' },
-                { label: 'systemd（自动回退 PID）', value: 'systemd' },
+                { label: 'PID 脚本', description: '通过轻量启停脚本与 PID 文件托管进程', value: 'pid' },
+                { label: 'systemd 托管', description: '优先使用 systemd 服务单元，不可用时自动回退 PID', value: 'systemd' },
               ],
               'x-decorator': 'FormItem',
               'x-component': 'Select',

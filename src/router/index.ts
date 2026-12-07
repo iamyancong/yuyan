@@ -4,6 +4,7 @@ const loadBasicLayout = () => import('@/layouts/BasicLayout/index.vue');
 const loadScaffold = () => import('@/views/ProjectList/Scaffold/index.vue');
 const loadOpsProjects = () => import('@/views/OpsProjects/index.vue');
 const loadNginxDeploy = () => import('@/views/NginxDeploy/index.vue');
+const loadDeployPipeline = () => import('@/views/DeployPipeline/index.vue');
 const loadProjectList = () => import('@/views/ProjectList/index.vue');
 
 export const routes: RouteRecordRaw[] = [
@@ -29,6 +30,12 @@ export const routes: RouteRecordRaw[] = [
         name: 'DeployCenter',
         component: loadNginxDeploy,
         meta: { title: '部署中心' },
+      },
+      {
+        path: '/pipelines',
+        name: 'DeployPipeline',
+        component: loadDeployPipeline,
+        meta: { title: '发布编排' },
       },
       {
         path: '/nginx-deploy',

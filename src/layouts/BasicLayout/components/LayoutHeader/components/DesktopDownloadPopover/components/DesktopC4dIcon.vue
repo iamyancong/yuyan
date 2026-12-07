@@ -183,8 +183,8 @@ const sizePx = computed(() => (typeof props.size === 'number' ? `${props.size}px
   }
 }
 
-:global(.header-action-btn:hover) .desktop-c4d-icon,
-:global(.desktop-download-tip:hover) .desktop-c4d-icon {
+.header-action-btn:hover .desktop-c4d-icon,
+.desktop-download-tip:hover .desktop-c4d-icon {
   transform: translateY(-2px) scale(1.08) rotate(-1deg);
   filter: drop-shadow(0 4px 10px rgba(124, 58, 237, 0.45));
 

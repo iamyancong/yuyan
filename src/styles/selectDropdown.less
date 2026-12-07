@@ -1,0 +1,172 @@
+/* ==========================================================================
+ * 雨燕全局统一下拉选择（Select）视觉规范
+ * 对齐 Apple / 现代桌面客户端双行卡片式选项风格：
+ * - 大圆角通透浮层容器 + 柔和阴影
+ * - 圆角选项高亮态 + 主题色动态选中态（严禁硬编码主题色阶）
+ * - 支持双行（主标题加粗 + 副标题柔和灰）与单行优雅自适应
+ * - 完整适配亮色模式与 html[data-theme="dark"] 暗黑模式
+ * ========================================================================== */
+
+.ant-select-dropdown:not(.glass-type-select-popup):not(.yuyan-namespace-dropdown):not(.ant-select-tree-dropdown),
+.project-select-dropdown {
+  padding: 6px 0;
+  border: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
+  border-radius: 14px;
+  background: var(--bg-color-container);
+  box-shadow:
+    0 18px 44px rgba(15, 23, 42, 0.12),
+    0 4px 12px rgba(15, 23, 42, 0.05);
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', Arial, sans-serif;
+
+  .rc-virtual-list-holder {
+    padding: 0 6px;
+  }
+
+  .ant-select-item {
+    min-height: 36px;
+    padding: 7px 12px;
+    border-radius: 10px;
+    color: var(--text-color);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+    margin-bottom: 2px;
+    display: flex;
+    align-items: center;
+    transition: background-color 0.16s ease, color 0.16s ease;
+
+    &:last-child {
+      margin-bottom: 0;
+    }
+
+    &:has(.project-select-option.is-two-line),
+    &:has(.project-select-option__description) {
+      min-height: 52px;
+      padding: 8px 12px;
+    }
+  }
+
+  .ant-select-item-option-active:not(.ant-select-item-option-disabled) {
+    background: var(--bg-color-elevated);
+  }
+
+  .ant-select-item-option-selected:not(.ant-select-item-option-disabled) {
+    background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+    color: var(--primary-color-text);
+    font-weight: 600;
+
+    .project-select-option__title {
+      color: var(--primary-color-text);
+    }
+
+    .project-select-option__description {
+      color: color-mix(in srgb, var(--primary-color) 62%, var(--text-color-secondary));
+    }
+  }
+
+  .ant-select-item-option-disabled {
+    opacity: 0.48;
+  }
+
+  .ant-select-item-option-content {
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .project-select-option {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    width: 100%;
+    min-width: 0;
+    line-height: 1.28;
+  }
+
+  .project-select-option__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .project-select-option__title {
+    overflow: hidden;
+    color: var(--text-color);
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .project-select-option__badge {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--primary-color-text);
+    background: color-mix(in srgb, var(--primary-color) 11%, transparent);
+    border: 1px solid color-mix(in srgb, var(--primary-color) 22%, transparent);
+  }
+
+  .project-select-option__description {
+    overflow: hidden;
+    color: color-mix(in srgb, var(--text-color) 50%, transparent);
+    font-size: 12.5px;
+    font-weight: 400;
+    letter-spacing: 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+/* 兼容全局未加特殊 class 的 Select：分页器页数切换等极小下拉保持紧凑 */
+.ant-pagination-options .ant-select-dropdown .ant-select-item {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+/* 暗黑模式浮层层次增强 */
+html[data-theme='dark'] {
+  .ant-select-dropdown:not(.glass-type-select-popup):not(.yuyan-namespace-dropdown):not(.ant-select-tree-dropdown),
+  .project-select-dropdown {
+    border-color: rgba(255, 255, 255, 0.12);
+    background: #1f222d;
+    box-shadow:
+      0 20px 48px rgba(0, 0, 0, 0.52),
+      0 4px 14px rgba(0, 0, 0, 0.34);
+
+    .ant-select-item-option-active:not(.ant-select-item-option-disabled) {
+      background: rgba(255, 255, 255, 0.07);
+    }
+
+    .ant-select-item-option-selected:not(.ant-select-item-option-disabled) {
+      background: color-mix(in srgb, var(--primary-color) 18%, transparent);
+    }
+
+    .project-select-option__description {
+      color: var(--text-color-secondary);
+    }
+  }
+}
+
+/* 统一输入框字体与占位符观感 */
+.project-select .ant-select-selection-item,
+.project-select .ant-select-selection-placeholder,
+.project-select .ant-select-selection-search-input {
+  color: var(--text-color);
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', Arial, sans-serif;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.project-select .ant-select-selection-placeholder {
+  color: var(--text-color-tertiary);
+  font-weight: 400;
+}

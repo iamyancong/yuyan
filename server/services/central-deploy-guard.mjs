@@ -48,7 +48,7 @@ function deny(res, status, code, message) {
 }
 
 /** 根据路由解析需要验证的账号根资源。 */
-function resolveResourceLookup(pathname) {
+export function resolveResourceLookup(pathname) {
   const definitions = [
     { pattern: /^\/servers\/(\d+)/, sql: 'SELECT id, name FROM deploy_servers WHERE id = ? AND team_id = ?', type: 'server' },
     { pattern: /^\/targets\/(\d+)/, sql: 'SELECT id, project_name AS name FROM deploy_targets WHERE id = ? AND team_id = ?', type: 'target' },
@@ -58,6 +58,8 @@ function resolveResourceLookup(pathname) {
     { pattern: /^\/nginx-instances\/(\d+)/, sql: 'SELECT id FROM nginx_instances WHERE id = ? AND team_id = ?', type: 'nginx_instance' },
     { pattern: /^\/java-runtimes\/(\d+)/, sql: 'SELECT id FROM server_java_runtimes WHERE id = ? AND team_id = ?', type: 'java_runtime' },
     { pattern: /^\/openapi-artifacts\/(\d+)/, sql: 'SELECT id FROM openapi_artifacts WHERE id = ? AND team_id = ?', type: 'openapi_artifact' },
+    // 发布编排：/pipelines/:id 及其子路由按团队隔离（suggestions/preview-draft/batches 为非数字段，不会命中）
+    { pattern: /^\/pipelines\/(\d+)(?:\/|$)/, sql: 'SELECT id, name FROM deploy_pipelines WHERE id = ? AND team_id = ?', type: 'pipeline' },
   ];
   for (const definition of definitions) {
     const match = pathname.match(definition.pattern);
@@ -77,6 +79,12 @@ export function getRequiredRoles(method, pathname) {
   ) {
     return ['viewer', 'operator', 'admin'];
   }
+  // 发布编排预检（草稿预览 / 单应用预检 / 批量预检）只读取版本与下游目录清理预览，不落库不执行，全角色开放
+  if (method === 'POST' && /^\/pipelines\/(?:preview-draft|\d+\/(?:preview|batch-preview))$/.test(pathname)) {
+    return ['viewer', 'operator', 'admin'];
+  }
+  // 删除单条编排覆盖规则只是撤销一次路径/同步方式微调，与编辑覆盖同级（运维可操作）；删除整条编排仍需管理员
+  if (method === 'DELETE' && /^\/pipelines\/\d+\/overrides\/\d+$/.test(pathname)) return ['operator', 'admin'];
   if (method === 'DELETE') return ['admin'];
   if (method === 'PUT' && pathname === '/central-backup/settings') return ['admin'];
   if (method === 'POST' && /^\/central-backup\/(?:run|patrol)$/.test(pathname)) return ['operator', 'admin'];
