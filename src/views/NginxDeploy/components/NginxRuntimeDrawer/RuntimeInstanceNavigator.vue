@@ -37,9 +37,9 @@ const emit = defineEmits<{
  */
 const getInstanceStatusLabel = (instance: NginxInstance) => {
   if (instance.instanceType === 'external') {
-    if (instance.status === 'error') return '校验失败';
-    if (instance.status === 'running') return '校验通过';
-    return '已接入';
+    if (instance.status === 'running') return '运行中';
+    if (instance.status === 'stopped') return '未运行';
+    return '待确认';
   }
   return NGINX_RUNTIME_STATUS_LABEL[instance.status || 'unknown'] || '未知';
 };
@@ -50,7 +50,6 @@ const getInstanceStatusLabel = (instance: NginxInstance) => {
  * @returns 标签颜色
  */
 const getInstanceStatusColor = (instance: NginxInstance) => {
-  if (instance.instanceType === 'external') return instance.status === 'error' ? 'error' : 'success';
   return NGINX_RUNTIME_STATUS_COLOR[instance.status || 'unknown'] || 'default';
 };
 
@@ -107,7 +106,7 @@ const getInstancePath = (instance: NginxInstance) => instance.defaultNginxConfPa
 
         <span class="nginx-instance-card__meta">
           <span><CheckCircleOutlined />绑定 {{ instance.targetCount || 0 }} 个目标</span>
-          <span><CodeOutlined />{{ instance.instanceType === 'managed' ? '平台托管' : '安全接入' }}</span>
+          <span v-if="instance.configCheckStatus"><CodeOutlined />{{ instance.configCheckStatus === 'success' ? '配置校验通过' : '配置校验失败' }}</span>
         </span>
 
         <span class="nginx-instance-card__bottom">

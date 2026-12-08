@@ -15,6 +15,8 @@ export interface DeployActionContext {
   centralUnavailable?: boolean;
   /** 目标正在执行任务 */
   targetRunning?: boolean;
+  /** 当前目标没有可信的实时状态 */
+  targetRuntimeUnconfirmed?: boolean;
   /** 另一个部署目标正在保存 */
   formBusy?: boolean;
 }
@@ -54,6 +56,7 @@ export function resolveDeployActionReason(key: string, ctx: DeployActionContext 
     { when: Boolean(roleKey) && !canRoleDo(ctx.role, roleKey as DeployActionKey), reason: NO_PERMISSION_REASON },
     { when: CENTRAL_DEPENDENT.has(key) && Boolean(ctx.centralUnavailable), reason: DISABLED_REASONS.centralUnavailable },
     { when: ['edit', 'syncSite', 'delete', 'nginx'].includes(key) && Boolean(ctx.targetRunning), reason: DISABLED_REASONS.targetRunning },
+    { when: Boolean(ctx.targetRuntimeUnconfirmed), reason: '正在确认部署目标运行状态，请稍后重试' },
     { when: key === 'edit' && Boolean(ctx.formBusy), reason: DISABLED_REASONS.formBusy },
   ]);
 }

@@ -10,6 +10,7 @@ import { createWriteStream } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import path from 'node:path';
+import { withNginxConfigWriteLock } from './deploy-root-lock.mjs';
 import {
   DEPLOY_BACKUP_KEEP_ENTRY,
   DEPLOY_BACKUP_MAX_SIZE_MB,
@@ -2491,52 +2492,59 @@ async function probeNginxBinaryVersion(conn, binary, useSudo) {
  * @param {boolean} useSudo - 是否 sudo
  * @returns {Promise<{ version: string, runningVersion: string, diskVersion: string, versionDetectError: string, upgradePending: boolean }>}
  */
-async function probeExternalInstanceVersion(conn, instance, useSudo) {
+async function probeExternalInstanceVersion(conn, instance, useSudo, explicitBinary = '') {
   const sudo = useSudo ? 'sudo -n ' : '';
-  const binary = extractNginxBinaryFromCommand(instance?.nginxTestCommand || instance?.nginxReloadCommand || '');
+  const binary = explicitBinary || extractNginxBinaryFromCommand(instance?.nginxTestCommand || instance?.nginxReloadCommand || '') || '';
   const workDir = String(instance?.nginxWorkDir || '').replace(/\/+$/, '');
+  const baseHint = workDir || (binary ? binary.replace(/\/sbin\/nginx$/, '').replace(/\/nginx$/, '') : '');
   let runningVersion = '';
   let diskVersion = '';
   let versionDetectError = '';
-  const baseHint = workDir || (binary ? binary.replace(/\/sbin\/nginx$/, '').replace(/\/nginx$/, '') : '');
-  if (baseHint) {
-    const safeBase = String(baseHint).replace(/"/g, '');
+  let masterPid = 0;
+  let probeStatus = 'unknown';
+  let runningBinaryReplaced = false;
+  if (baseHint || binary.startsWith('/')) {
     const findScript = [
+      '[ -d /proc ] || exit 2',
+      'expected=""',
+      'if [ -n "$1" ]; then expected=$(readlink -f -- "$1" 2>/dev/null || true); fi',
       'for d in /proc/[0-9]*; do',
-      '  pid=${d#/proc/};',
       '  cmd=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null || true);',
-      '  case "$cmd" in',
-      '    *"nginx: master process"*)',
-      `      case "$cmd" in *"${safeBase}"*|*"${safeBase}/"*) echo "$pid"; exit 0;; esac;;`,
-      '  esac;',
+      '  case "$cmd" in *"nginx: master process"*) ;; *) continue;; esac;',
+      '  actual=$(readlink -- "$d/exe" 2>/dev/null || true);',
+      '  if [ -n "$expected" ] && { [ "$actual" = "$expected" ] || [ "$actual" = "$expected (deleted)" ]; }; then',
+      '    echo "${d#/proc/}"; if [ -x "$1" ] && ! [ "$d/exe" -ef "$1" ]; then echo replaced; fi; exit 0;',
+      '  fi;',
+      '  if [ -n "$2" ]; then case "$cmd" in *"$2/"*|*"$2 "*) echo "${d#/proc/}"; exit 0;; esac; fi;',
       'done;',
       'exit 1',
-    ].join(' ');
-    const found = await execSsh(conn, `${sudo}sh -c ${shellQuote(findScript)}`, {
-      label: '查找已有 Nginx master',
+    ].join('\n');
+    const expectedBinary = binary.startsWith('/') ? binary : '';
+    const found = await execSsh(conn, `${sudo}sh -c ${shellQuote(findScript)} sh ${shellQuote(expectedBinary)} ${shellQuote(baseHint)}`, {
+      label: '只读探测 Nginx master',
       allowFailure: true,
     });
-    const pid = String(found.stdout || '').trim().split(/\s+/)[0] || '';
+    const [pid, binaryState] = String(found.stdout || '').trim().split(/\s+/);
     if (found.code === 0 && /^\d+$/.test(pid)) {
-      const exeScript = `exe=$(readlink /proc/${pid}/exe 2>/dev/null || echo /proc/${pid}/exe); "$exe" -v`;
-      const exeProbe = await execSsh(conn, `${sudo}sh -c ${shellQuote(exeScript)}`, {
+      masterPid = Number(pid);
+      probeStatus = 'running';
+      runningBinaryReplaced = binaryState === 'replaced';
+      const exeProbe = await execSsh(conn, `${sudo}${shellQuote(`/proc/${pid}/exe`)} -v`, {
         label: '读取运行中 Nginx 版本',
         allowFailure: true,
       });
       runningVersion = parseNginxVersionOutput(`${exeProbe.stderr || ''}\n${exeProbe.stdout || ''}`).version || '';
+    } else if (found.code === 1) {
+      probeStatus = useSudo ? 'stopped' : 'unknown';
+    } else {
+      versionDetectError = '无法读取 Nginx master 进程';
     }
   }
-  if (binary) {
-    diskVersion = (await probeNginxBinaryVersion(conn, binary, useSudo)).version;
-  } else if (!runningVersion) {
-    versionDetectError = '无法从校验命令安全提取 Nginx 二进制路径';
-  }
-  if (!runningVersion && !diskVersion && !versionDetectError) {
-    versionDetectError = '执行 nginx -v 失败或无输出';
-  }
+  if (binary) diskVersion = (await probeNginxBinaryVersion(conn, binary, useSudo)).version;
+  if (!runningVersion && !diskVersion && !versionDetectError) versionDetectError = '无法取得 Nginx 版本';
   const version = runningVersion || diskVersion;
-  const upgradePending = Boolean(runningVersion && diskVersion && runningVersion !== diskVersion);
-  return { version, runningVersion, diskVersion, versionDetectError, upgradePending };
+  const upgradePending = runningBinaryReplaced || Boolean(runningVersion && diskVersion && runningVersion !== diskVersion);
+  return { version, runningVersion, diskVersion, versionDetectError, upgradePending, masterPid, probeStatus };
 }
 
 /**
@@ -2568,110 +2576,42 @@ export async function getNginxInstanceStatus(instanceId) {
   const { instance, server } = await getNginxInstanceContext(instanceId);
   const manifests = await listAvailableManifests();
   const manifest = manifests[0] || null;
-  const effectiveUseSudo = Boolean(instance.useSudo || server.useSudo);
-  const effectiveInstance = { ...instance, useSudo: effectiveUseSudo };
-  const config = resolveRuntimeConfig(effectiveInstance);
-
-  if (instance.instanceType !== 'managed') {
-    return withSsh(server, async (conn) => {
-      const probed = await probeExternalInstanceVersion(conn, effectiveInstance, effectiveUseSudo);
-      if (probed.version) {
-        await updateNginxInstanceState(instance.id, { runtimeVersion: probed.version });
-      }
-      const running = Boolean(probed.runningVersion) || instance.status === 'running';
-      return createRuntimeStatusResponse({
-        instance: { ...instance, runtimeVersion: probed.version || instance.runtimeVersion || '' },
-        initialized: true,
-        running,
-        status: running ? 'running' : (instance.status || 'unknown'),
-        statusOutput: instance.statusOutput || '',
-        platform: '',
-        manifest,
-        manifests,
-        config,
-        runningVersion: probed.runningVersion,
-        diskVersion: probed.diskVersion,
-        upgradePending: probed.upgradePending,
-        versionDetectError: probed.versionDetectError,
-      });
-    });
-  }
+  const useSudo = instance.useSudo ?? server.useSudo;
+  const config = resolveRuntimeConfig({ ...instance, useSudo });
+  const managed = instance.instanceType === 'managed';
 
   return withSsh(server, async (conn) => {
-    const platformResult = await execSsh(conn, 'uname -s && uname -m', {
-      label: '检查服务器系统架构',
-      allowFailure: true,
-    });
-    const fileResult = await execSsh(
-      conn,
-      [
-        `[ -x ${shellQuote(config.nginxPath)} ] && echo nginx=1 || echo nginx=0`,
-        `[ -x ${shellQuote(config.scriptPath)} ] && echo script=1 || echo script=0`,
-        `[ -f ${shellQuote(config.mainConfPath)} ] && echo conf=1 || echo conf=0`,
-      ].join(' && '),
-      { label: '检查托管 Nginx 文件', allowFailure: true }
-    );
-    const fileText = fileResult.stdout || '';
-    const initialized = fileText.includes('nginx=1') && fileText.includes('script=1') && fileText.includes('conf=1');
-    let scriptRefreshed = false;
-    if (initialized) {
-      const ensured = await ensureManagedScriptCurrent(conn, server, config);
-      scriptRefreshed = ensured.refreshed;
-    }
-    const statusResult = await execRuntimeScript(conn, effectiveInstance, 'status').catch((error) => ({
-      stdout: '',
-      stderr: error instanceof Error ? error.message : String(error),
-      code: 1,
-    }));
-    const combined = `${statusResult.stdout || ''}${statusResult.stderr || ''}`;
-    const parsed = parseRuntimeScriptStatusOutput(combined);
-    const needsSudo = parsed.needsSudo || statusResult.code === 4;
-    // 新脚本成功时会输出 running: <pid>；兼容旧脚本/测试桩仅返回 exit 0 的情况。
-    // needs_sudo 时若已解析到 pid，仍视为「在跑但缺权限」，绝不能标 stopped。
-    const running =
-      parsed.running ||
-      (statusResult.code === 0 && !parsed.stopped && !needsSudo && !/\bstopped\b/.test(combined));
-    let status = 'stopped';
-    if (!initialized) status = 'uninitialized';
-    else if (needsSudo) status = running ? 'error' : 'error';
-    else status = running ? 'running' : 'stopped';
-    if (parsed.pidRepaired) {
-      await appendNginxRuntimeCentralAudit('nginx_pid_auto_repaired', {
-        resourceType: 'nginx_instance',
-        resourceId: Number(instance.id),
-        result: 'repaired',
-        pid: parsed.pid,
-        pidPath: parsed.pidPath,
+    const sudo = useSudo ? 'sudo -n ' : '';
+    const [platformResult, files] = managed ? await Promise.all([
+      execSsh(conn, 'uname -s && uname -m', { label: '检查服务器系统架构', allowFailure: true }),
+      execSsh(conn, `${sudo}test -x ${shellQuote(config.nginxPath)} && ${sudo}test -x ${shellQuote(config.scriptPath)} && ${sudo}test -f ${shellQuote(config.mainConfPath)}`,
+        { label: '检查托管 Nginx 文件', allowFailure: true }),
+    ]) : [null, null];
+    const initialized = !managed || files?.code === 0;
+    const probe = await probeExternalInstanceVersion(conn, instance, useSudo, managed ? config.nginxPath : '');
+    const running = probe.probeStatus === 'running';
+    const status = initialized ? probe.probeStatus : 'uninitialized';
+    let statusOutput = running ? `Nginx master PID ${probe.masterPid}` : status === 'stopped'
+      ? '未检测到 Nginx master 进程' : '尚未确认 Nginx 进程状态';
+    if (managed && initialized) {
+      const script = await execSsh(conn, `${sudo}sed -n '1,40p' ${shellQuote(config.scriptPath)}`, {
+        label: '只读检查 Nginx 管理脚本版本', allowFailure: true,
       });
+      if (script.code === 0 && script.stdout?.trim() && parseRemoteScriptVersion(script.stdout) < YUYAN_NGINX_SCRIPT_VERSION) {
+        statusOutput += '\nNginx 管理脚本可更新';
+      }
     }
-    const runtimeVersion = parsed.runningVersion || parsed.diskVersion || instance.runtimeVersion || '';
-    await updateNginxInstanceState(instance.id, {
-      status: needsSudo ? 'error' : status,
-      statusOutput: combined.trim(),
-      runtimeVersion: runtimeVersion || null,
-    });
     return createRuntimeStatusResponse({
-      instance: {
-        ...instance,
-        status,
-        statusOutput: combined.trim(),
-        runtimeVersion,
-      },
+      instance: { ...instance, status, runtimeVersion: probe.version || instance.runtimeVersion || '' },
       initialized,
       running,
-      status: needsSudo ? 'error' : status,
-      statusOutput: `${combined.trim()}${needsSudo ? '\n需要免密 sudo 才能识别/信号 root 进程' : ''}`,
-      platform: platformResult.stdout.trim().replace(/\s+/g, ' '),
+      status,
+      statusOutput,
+      platform: platformResult?.stdout?.trim().replace(/\s+/g, ' ') || '',
       manifest,
       manifests,
       config,
-      runningVersion: parsed.runningVersion,
-      diskVersion: parsed.diskVersion || runtimeVersion,
-      upgradePending: parsed.upgradePending,
-      pidRepaired: parsed.pidRepaired,
-      masterPid: parsed.pid,
-      versionDetectError: parsed.running || parsed.diskVersion ? '' : '未能从运行进程或磁盘二进制探测到版本',
-      scriptRefreshed,
+      ...probe,
     });
   });
 }
@@ -2832,6 +2772,7 @@ export async function initializeNginxInstanceRuntime(instanceId, payload = {}, e
     const effectiveInstance = {
       ...instance,
       ...safePayload,
+      useSudo: safePayload.useSudo ?? instance.useSudo ?? server.useSudo,
       baseRoot: effectiveBaseRoot,
       nginxRoot: safePayload.nginxRoot || (safePayload.baseRoot ? derivedPaths.installRoot : instance.nginxRoot),
       htmlRoot: safePayload.htmlRoot || (safePayload.baseRoot ? derivedPaths.webRoot : instance.htmlRoot),
@@ -2844,7 +2785,7 @@ export async function initializeNginxInstanceRuntime(instanceId, payload = {}, e
     let activeInstance = effectiveInstance;
     let capturedMainConfigContent = '';
 
-    await withSsh(activeServer, async (conn) => {
+    await withNginxConfigWriteLock(activeServer, () => withSsh(activeServer, async (conn) => {
       // ── 阶段 1：校验平台 ──
       emit.stage?.('validate', 5, '校验服务器平台', '');
       const platform = await assertRemotePlatform(conn);
@@ -2911,11 +2852,6 @@ export async function initializeNginxInstanceRuntime(instanceId, payload = {}, e
         }
       }
 
-      // 预检全部通过，即将开始上传解压与覆盖写入，此时持久化更新数据库实例配置
-      if (Object.keys(safePayload).length > 0) {
-        activeInstance = await updateNginxInstance(instanceId, safePayload);
-      }
-
       // ── 阶段 3：选择运行时变体 ──
       emit.stage?.('select', 15, '选择运行时变体', '');
       const registry = await readRuntimeRegistry();
@@ -2926,78 +2862,150 @@ export async function initializeNginxInstanceRuntime(instanceId, payload = {}, e
       emit.stage?.('validate', 20, '校验运行时包', `${variant.id}`);
       const manifest = await validateVariantPackage(variant);
       const { packagePath } = resolveVariantPaths(variant);
-      const remotePackagePath = `/tmp/yuyan-nginx-runtime-${manifest.sha256.slice(0, 12)}.tar.gz`;
-      emit.log?.('success', `运行时包校验通过：nginx ${manifest.version} ${variant.id}`, 'validate');
+      const uniqueId = crypto.randomUUID();
+      const remotePackagePath = `/tmp/yuyan-nginx-runtime-${uniqueId}.tar.gz`;
+      const stagingDir = `/tmp/yuyan-nginx-staging-${uniqueId}`;
+      const archiveStage = [
+        'set -eu',
+        'stage="$1"; archive="$2"; root="$3"',
+        'mkdir -m 700 -- "$stage"',
+        'mkdir -- "$stage/payload" "$stage/original"',
+        'tar -xzf "$archive" -C "$stage/payload"',
+        'find "$stage/payload" -type d -print > "$stage/directories"',
+        'find "$stage/payload" -type f -print > "$stage/files"',
+        'while IFS= read -r file; do',
+        '  relative=${file#"$stage/payload/"}',
+        '  if [ -e "$root/$relative" ] || [ -L "$root/$relative" ]; then',
+        '    [ -f "$root/$relative" ] && [ ! -L "$root/$relative" ]',
+        '    mkdir -p -- "$(dirname -- "$stage/original/$relative")"',
+        '    cp -p -- "$root/$relative" "$stage/original/$relative"',
+        '  fi',
+        'done < "$stage/files"',
+        'touch -- "$stage/prepared"',
+        'while IFS= read -r directory; do',
+        '  [ "$directory" = "$stage/payload" ] || mkdir -p -- "$root/${directory#"$stage/payload/"}"',
+        'done < "$stage/directories"',
+        'while IFS= read -r file; do',
+        '  relative=${file#"$stage/payload/"}',
+        '  mkdir -p -- "$(dirname -- "$root/$relative")"',
+        '  cp -p -- "$file" "$root/$relative"',
+        'done < "$stage/files"',
+      ].join('\n');
+      const restoreArchive = [
+        'set -eu',
+        'stage="$1"; root="$2"',
+        '[ -f "$stage/prepared" ] || exit 0',
+        'while IFS= read -r file; do',
+        '  relative=${file#"$stage/payload/"}',
+        '  if [ -f "$stage/original/$relative" ]; then',
+        '    cp -p -- "$stage/original/$relative" "$root/$relative"',
+        '  else',
+        '    rm -f -- "$root/$relative"',
+        '  fi',
+        'done < "$stage/files"',
+      ].join('\n');
+      const restoreFile = async (filePath, write, label) => {
+        if (!write || write.skipped) return;
+        const command = write.backupPath
+          ? `${sudo}cp -p -- ${shellQuote(write.backupPath)} ${shellQuote(filePath)}`
+          : `${sudo}rm -f -- ${shellQuote(filePath)}`;
+        await execSsh(conn, command, { label });
+      };
 
+      let configWrite;
+      let scriptWrite;
+      let runtimeAction = '';
+      let preserveStaging = false;
       try {
-        // ── 阶段 5：上传 ──
         emit.stage?.('upload', 30, '上传运行时包', remotePackagePath);
         await uploadFile(conn, packagePath, remotePackagePath);
-
-        // ── 阶段 6：解压 ──
-        emit.stage?.('unpack', 50, '解压运行时包', config.installRoot);
-        await execSsh(
-          conn,
-          [
-            `${config.useSudo ? 'sudo -n ' : ''}mkdir -p ${shellQuote(config.installRoot)} ${shellQuote(config.sitesDir)} ${shellQuote(config.webRoot)}`,
-            `${config.useSudo ? 'sudo -n ' : ''}tar -xzf ${shellQuote(remotePackagePath)} -C ${shellQuote(config.installRoot)}`,
-            `${config.useSudo ? 'sudo -n ' : ''}mkdir -p ${shellQuote(config.installRoot)}/logs ${shellQuote(config.installRoot)}/run ${shellQuote(config.installRoot)}/client_body_temp ${shellQuote(config.installRoot)}/proxy_temp`,
-            `${config.useSudo ? 'sudo -n ' : ''}chmod +x ${shellQuote(config.nginxPath)}`,
-          ].join(' && '),
-          { label: '解压托管 Nginx 运行时' }
-        );
-      } finally {
-        await execSsh(conn, `rm -f ${shellQuote(remotePackagePath)}`, {
-          label: '清理托管 Nginx 运行时包',
-          allowFailure: true,
-        }).catch(() => {});
-      }
-
-      // ── 阶段 7：配置 ──
-      emit.stage?.('configure', 70, '生成 Nginx 主配置和管理脚本', config.mainConfPath);
-      await execSsh(conn, `${config.useSudo ? 'sudo -n ' : ''}mkdir -p ${shellQuote(config.sitesDir)} ${shellQuote(config.webRoot)}`, {
-        label: '创建托管 Nginx 目录',
-      });
-      await writeRemoteTextWithBackup(conn, { ...activeServer, useSudo: config.useSudo }, config.mainConfPath, mainConfigContent);
-      await installManagedScriptAndLogRotateCron(conn, activeServer, config, emit);
-
-      // ── 阶段 8：校验配置 ──
-      emit.stage?.('test', 85, '校验 Nginx 配置', config.scriptPath);
-      const testResult = await execRuntimeScript(conn, activeInstance, 'test');
-      emit.log?.('success', `${testResult.stderr || testResult.stdout}`.trim() || 'nginx -t 校验通过', 'test');
-
-      // ── 阶段 9：启动 ──
-      emit.stage?.('start', 95, '启动托管 Nginx', config.scriptPath);
-      const statusResult = await execRuntimeScript(conn, activeInstance, 'status');
-      const action = statusResult.code === 0 ? 'reload' : 'start';
-      const startResult = await execRuntimeScript(conn, activeInstance, action);
-      emit.log?.('success', `${startResult.stdout || startResult.stderr}`.trim() || `托管 Nginx 已${action === 'reload' ? '重载' : '启动'}`, 'start');
-
-      // ── 更新 DB 状态（包含变体信息）──
-      await updateNginxInstanceState(activeInstance.id, {
-        runtimeVersion: manifest.version,
-        packageSha256: manifest.sha256,
-        packageVariant: variant.id,
-        status: 'running',
-        initializedAt: new Date().toISOString(),
-      });
-    });
-
-    if (capturedMainConfigContent) {
-      try {
-        await upsertNginxConfigSnapshot({
-          serverId: activeServer.id,
-          instanceId: activeInstance.id,
-          targetId: null,
-          filePath: config.mainConfPath,
-          content: capturedMainConfigContent,
-          source: 'init',
-          operator: getRequestContext()?.accountId || '',
+        emit.stage?.('unpack', 50, '暂存并安装运行时包', config.installRoot);
+        await execSsh(conn, `${sudo}sh -c ${shellQuote(archiveStage)} sh ${shellQuote(stagingDir)} ${shellQuote(remotePackagePath)} ${shellQuote(config.installRoot)}`, {
+          label: '暂存并安装托管 Nginx 运行时',
         });
-      } catch (snapshotError) {
-        console.warn('[nginx-config-snapshot] 初始化托管 Nginx 后写入中央快照失败:', snapshotError?.message || snapshotError);
+        await execSsh(conn, `${sudo}mkdir -p -- ${shellQuote(config.sitesDir)} ${shellQuote(config.webRoot)} ${shellQuote(config.logsDir)} ${shellQuote(path.posix.dirname(config.pidPath))}`, {
+          label: '创建托管 Nginx 目录',
+        });
+        emit.stage?.('configure', 70, '生成 Nginx 主配置和管理脚本', config.mainConfPath);
+        const effectiveServer = { ...activeServer, useSudo: config.useSudo };
+        configWrite = await writeRemoteTextWithBackup(conn, effectiveServer, config.mainConfPath, mainConfigContent);
+        scriptWrite = await writeRemoteTextWithBackup(conn, effectiveServer, config.scriptPath, renderRuntimeScript());
+        await execSsh(conn, `${sudo}chmod +x ${shellQuote(config.scriptPath)}`, { label: '设置管理脚本权限' });
+
+        emit.stage?.('test', 85, '校验 Nginx 配置', config.scriptPath);
+        const testResult = await execRuntimeScript(conn, activeInstance, 'test');
+        emit.log?.('success', `${testResult.stderr || testResult.stdout}`.trim() || 'nginx -t 校验通过', 'test');
+
+        emit.stage?.('start', 95, '启动托管 Nginx', config.scriptPath);
+        const statusResult = await execRuntimeScript(conn, activeInstance, 'status');
+        runtimeAction = statusResult.code === 0 ? 'reload' : 'start';
+        const startResult = await execRuntimeScript(conn, activeInstance, runtimeAction);
+        emit.log?.('success', `${startResult.stdout || startResult.stderr}`.trim() || '托管 Nginx 已应用配置', 'start');
+
+        if (Object.keys(safePayload).length) activeInstance = await updateNginxInstance(instanceId, safePayload);
+        await updateNginxInstanceState(instanceId, {
+          runtimeVersion: manifest.version,
+          packageSha256: manifest.sha256,
+          packageVariant: variant.id,
+          status: 'running',
+          initializedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        const rollbackErrors = [];
+        const recover = async (operation) => {
+          try { await operation(); } catch (failure) { rollbackErrors.push(failure?.message || String(failure)); }
+        };
+        if (runtimeAction === 'start') {
+          await recover(() => execRuntimeScript(conn, effectiveInstance, 'stop'));
+        }
+        await recover(() => restoreFile(config.mainConfPath, configWrite, '恢复托管 Nginx 主配置'));
+        await recover(() => restoreFile(config.scriptPath, scriptWrite, '恢复托管 Nginx 管理脚本'));
+        await recover(() => execSsh(conn, `${sudo}sh -c ${shellQuote(restoreArchive)} sh ${shellQuote(stagingDir)} ${shellQuote(config.installRoot)}`,
+          { label: '恢复托管 Nginx 运行时文件' }));
+        if (runtimeAction === 'reload' && !rollbackErrors.length) {
+          await recover(() => execRuntimeScript(conn, { ...instance, useSudo: config.useSudo }, 'reload'));
+        }
+        if (activeInstance !== effectiveInstance) {
+          await recover(() => updateNginxInstance(instanceId, instance));
+        }
+        if (rollbackErrors.length) {
+          preserveStaging = true;
+          throw Object.assign(new Error(`${error.message}；恢复未完成，暂存目录 ${stagingDir}：${rollbackErrors.join('；')}`, { cause: error }), {
+            code: 'NGINX_INITIALIZATION_RECOVERY_FAILED',
+          });
+        }
+        throw error;
+      } finally {
+        await execSsh(conn, `rm -f -- ${shellQuote(remotePackagePath)}`, {
+          label: '清理托管 Nginx 运行时包', allowFailure: true,
+        }).catch(() => {});
+        if (!preserveStaging) {
+          await execSsh(conn, `${sudo}rm -rf -- ${shellQuote(stagingDir)}`, {
+            label: '清理 Nginx 初始化暂存目录', allowFailure: true,
+          }).catch(() => {});
+        }
       }
-    }
+
+      await installManagedScriptAndLogRotateCron(conn, activeServer, config, emit).catch((error) => {
+        emit.log?.('warn', `Nginx 已初始化，定时任务需补配：${error.message}`, 'configure');
+      });
+
+      if (capturedMainConfigContent) {
+        try {
+          await upsertNginxConfigSnapshot({
+            serverId: activeServer.id,
+            instanceId: activeInstance.id,
+            targetId: null,
+            filePath: config.mainConfPath,
+            content: capturedMainConfigContent,
+            source: 'init',
+            operator: getRequestContext()?.accountId || '',
+          });
+        } catch (snapshotError) {
+          console.warn('[nginx-config-snapshot] 初始化托管 Nginx 后写入中央快照失败:', snapshotError?.message || snapshotError);
+        }
+      }
+    }));
 
     emit.stage?.('finish', 100, '初始化完成', config.installRoot);
     return getNginxInstanceStatus(activeInstance.id);
@@ -3028,10 +3036,10 @@ export async function refreshNginxInstanceScript(instanceId, emit = {}) {
 
   acquireNginxInstanceLock(instanceId, '更新管理脚本与定时任务');
   try {
-    const effectiveUseSudo = Boolean(instance.useSudo || server.useSudo);
+    const effectiveUseSudo = Boolean(instance.useSudo ?? server.useSudo);
     const effectiveInstance = { ...instance, useSudo: effectiveUseSudo };
     const config = resolveRuntimeConfig(effectiveInstance);
-    const result = await withSsh(server, async (conn) => {
+    const result = await withNginxConfigWriteLock(server, () => withSsh(server, async (conn) => {
       const sudo = config.useSudo ? 'sudo -n ' : '';
       const checkCmd = `${sudo}test -d ${shellQuote(config.installRoot)} && ${sudo}test -x ${shellQuote(config.nginxPath)}`;
       const checkResult = await execSsh(conn, checkCmd, {
@@ -3045,7 +3053,7 @@ export async function refreshNginxInstanceScript(instanceId, emit = {}) {
       }
 
       return installManagedScriptAndLogRotateCron(conn, server, config, emit);
-    });
+    }));
 
     return {
       script: result.script,
@@ -3068,11 +3076,17 @@ export async function refreshNginxInstanceScript(instanceId, emit = {}) {
  * @returns {Promise<Object>} 操作结果
  */
 export async function runNginxRuntimeAction(serverId, action) {
+  if (action === 'status') {
+    const status = await getNginxRuntimeStatus(serverId);
+    return { success: true, action, output: status.statusOutput, status };
+  }
+  const instance = await getManagedNginxInstanceByServerId(serverId);
+  if (instance) return runNginxInstanceAction(instance.id, action);
   const server = await getServerWithCredential(serverId);
   if (!server) throw new Error('服务器不存在');
   const runtime = await getNginxRuntimeByServerId(serverId);
   if (!runtime) throw new Error('当前服务器尚未初始化托管 Nginx');
-  return withSsh(server, async (conn) => {
+  return withNginxConfigWriteLock(server, () => withSsh(server, async (conn) => {
     const result = await execRuntimeScript(conn, runtime, action);
     const status = action === 'stop' && result.code === 0 ? 'stopped' : action === 'start' || action === 'reload' ? 'running' : result.code === 0 ? 'running' : 'error';
     await updateNginxRuntimeState(serverId, {
@@ -3085,7 +3099,7 @@ export async function runNginxRuntimeAction(serverId, action) {
       output: `${result.stdout || ''}${result.stderr || ''}`.trim(),
       status: await getNginxRuntimeStatus(serverId),
     };
-  });
+  }));
 }
 
 /**
@@ -3095,6 +3109,10 @@ export async function runNginxRuntimeAction(serverId, action) {
  * @returns {Promise<Object>} 操作结果
  */
 export async function runNginxInstanceAction(instanceId, action) {
+  if (action === 'status') {
+    const status = await getNginxInstanceStatus(instanceId);
+    return { success: true, action, output: status.statusOutput, status };
+  }
   const shouldLock = ['start', 'stop', 'reload', 'upgrade'].includes(action);
   const actionLabels = {
     start: '启动',
@@ -3107,16 +3125,24 @@ export async function runNginxInstanceAction(instanceId, action) {
   }
   try {
     const { instance, server } = await getNginxInstanceContext(instanceId);
-    const effectiveUseSudo = Boolean(instance.useSudo || server.useSudo);
+    const effectiveUseSudo = Boolean(instance.useSudo ?? server.useSudo);
     const effectiveInstance = { ...instance, useSudo: effectiveUseSudo };
-    return await withSsh(server, async (conn) => {
-      if (instance.instanceType === 'managed' && ['reload', 'start', 'stop', 'status', 'upgrade', 'test'].includes(action)) {
+    return await withNginxConfigWriteLock(server, () => withSsh(server, async (conn) => {
+      if (instance.instanceType === 'managed' && ['reload', 'start', 'stop', 'upgrade'].includes(action)) {
         const config = resolveRuntimeConfig(effectiveInstance);
         await ensureManagedScriptCurrent(conn, server, config);
       }
-      const result = instance.instanceType === 'managed'
-        ? await execRuntimeScript(conn, effectiveInstance, action)
-        : await execExternalInstanceAction(conn, effectiveInstance, action);
+      let result;
+      try {
+        result = instance.instanceType === 'managed'
+          ? await execRuntimeScript(conn, effectiveInstance, action)
+          : await execExternalInstanceAction(conn, effectiveInstance, action);
+      } catch (error) {
+        if (action === 'test') {
+          await updateNginxInstanceState(instance.id, { configCheckStatus: 'failed' }).catch(() => {});
+        }
+        throw error;
+      }
       const status =
         action === 'stop' && result.code === 0
           ? 'stopped'
@@ -3134,7 +3160,7 @@ export async function runNginxInstanceAction(instanceId, action) {
         });
       }
       await updateNginxInstanceState(instance.id, {
-        status,
+        ...(action === 'test' ? { configCheckStatus: result.code === 0 ? 'success' : 'failed' } : { status }),
         statusOutput: `${result.stdout || ''}${result.stderr || ''}`.trim(),
       });
       return {
@@ -3143,7 +3169,7 @@ export async function runNginxInstanceAction(instanceId, action) {
         output: `${result.stdout || ''}${result.stderr || ''}`.trim(),
         status: await getNginxInstanceStatus(instance.id),
       };
-    });
+    }));
   } finally {
     if (shouldLock) {
       releaseNginxInstanceLock(instanceId);
@@ -3722,7 +3748,7 @@ export async function syncTargetNginxSite(targetId, options = {}) {
     throw new Error('只有托管 Nginx 实例支持同步站点配置；已有实例请直接通过“Nginx 配置”在线编辑');
   }
 
-  const effectiveUseSudo = Boolean(instance?.useSudo || server?.useSudo);
+  const effectiveUseSudo = Boolean(instance?.useSudo ?? server?.useSudo);
   const effectiveInstance = { ...instance, useSudo: effectiveUseSudo };
   const effectiveServer = { ...server, useSudo: effectiveUseSudo };
   const sudo = effectiveUseSudo ? 'sudo -n ' : '';
@@ -3738,7 +3764,7 @@ export async function syncTargetNginxSite(targetId, options = {}) {
     }
   }
 
-  return withSsh(effectiveServer, async (conn) => {
+  return withNginxConfigWriteLock(server, () => withSsh(effectiveServer, async (conn) => {
     if (isManagedMainConfPath(sitePath, config)) {
       await execSsh(conn, `${sudo}mkdir -p ${shellQuote(target.deployRoot)}`, {
         label: '创建主应用部署目录',
@@ -3856,5 +3882,5 @@ export async function syncTargetNginxSite(targetId, options = {}) {
       }
       throw error;
     }
-  });
+  }));
 }

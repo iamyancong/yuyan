@@ -29,6 +29,7 @@ interface UseNginxDeployActionsParams {
   syncTargetSite?: (target: DeployTarget) => Promise<void>;
   deleteTarget?: (target: DeployTarget) => Promise<void>;
   getTargetRuntimeSnapshot?: (target: Pick<DeployTarget, 'id'>) => DeployProgressSnapshot | undefined;
+  confirmedRuntimeTargetIds?: Readonly<Ref<ReadonlySet<number>>>;
   openRecordLogs?: (record: DeployRecord) => Promise<void>;
   openRollbackConfirm?: (record: DeployRecord, action: 'rollback' | 'undoRollback') => void;
   runRollback?: (record: DeployRecord) => Promise<void>;
@@ -90,6 +91,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
   const isTargetRunning = (target: DeployTarget) => Boolean(getTargetRuntimeSnapshot(target)?.running);
 
   const userRole = params?.userRole ?? context?.userRole;
+  const confirmedRuntimeTargetIds = params?.confirmedRuntimeTargetIds ?? context?.confirmedRuntimeTargetIds;
 
   /**
    * 生成行操作的禁用原因函数（无权限 > 中心不可用 > 目标运行中），空串表示可用。
@@ -99,6 +101,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
    */
   /** 仅依赖目标运行态的操作 key；发布历史与服务器操作不应读取 targetRuntimeSnapshots，避免订阅无关轮询刷新 */
   const TARGET_RUNTIME_DEPENDENT_KEYS = new Set(['edit', 'syncSite', 'delete', 'nginx']);
+  const TARGET_RUNTIME_REQUIRED_KEYS = new Set(['deploy', 'edit', 'syncSite', 'delete', 'startService', 'stopService', 'restartService']);
 
   const reasonFn =
     (reasonKey: string) =>
@@ -107,6 +110,8 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
         role: userRole?.value,
         centralUnavailable: Boolean(params?.centralUnavailable?.value),
         targetRunning: row && TARGET_RUNTIME_DEPENDENT_KEYS.has(reasonKey) ? isTargetRunning(row) : false,
+        targetRuntimeUnconfirmed: Boolean(row && confirmedRuntimeTargetIds && TARGET_RUNTIME_REQUIRED_KEYS.has(reasonKey) &&
+          !confirmedRuntimeTargetIds.value.has(row.id)),
       });
 
   const serverActionConfig = computed<YTableActionConfig>(() => ({
@@ -168,7 +173,12 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
         text: '删除',
         type: 'link',
         isConfirm: true,
-        confirmProps: { title: '确认删除该服务器配置？', okText: '删除', cancelText: '取消' },
+        confirmProps: {
+          title: '确认删除该服务器配置？',
+          content: '将删除服务器登记信息、Nginx 实例和中央快照。仍被部署目标、编排或中央灾备引用的服务器会阻止删除。',
+          okText: '删除',
+          cancelText: '取消',
+        },
         clickFn: async ({ row }) => {
           await deleteServer?.(row);
         },
@@ -354,7 +364,7 @@ export function useNginxDeployActions(params?: UseNginxDeployActionsParams) {
         isConfirm: true,
         confirmProps: {
           title: '确认删除该部署目标？',
-          content: '删除后该目标的发布配置将被移除且无法恢复，请确认没有进行中的发布任务。',
+          content: '此操作会清除该目标的配置、发布历史、日志及已登记的版本，无法恢复。',
           okText: '删除',
           cancelText: '取消',
         },

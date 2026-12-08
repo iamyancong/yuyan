@@ -34,9 +34,9 @@ import deployRoutes from './routes/deploy.mjs';
 import healthRoutes from './routes/health.mjs';
 import agentRoutes from './routes/agent.mjs';
 import authV2Routes from './routes/auth-v2.mjs';
-import { appendCentralAudit, authorizeCentralV2, listLinkedGitlabHosts, verifyGitlabCredential } from './services/central-identity-service.mjs';
+import { appendCentralAudit, authorizeCentralV2, buildAccountId, listLinkedGitlabHosts, verifyGitlabCredential } from './services/central-identity-service.mjs';
 import { guardCentralDeployRequest } from './services/central-deploy-guard.mjs';
-import { getRequestContext, useSharedDeployWorkspace } from './services/request-context.mjs';
+import { getRequestContext, runRequestContext, useSharedDeployWorkspace } from './services/request-context.mjs';
 import { closeDeployDb, getDeployDb, migrateCentralDeployWorkspace } from './services/deploy-store.mjs';
 import { closeAgentDb, getAgentDb } from './services/agent-store.mjs';
 import { timingSafeTokenEqual } from './services/agent-security.mjs';
@@ -103,7 +103,8 @@ async function authorizeWebGitlabRequest(req, res, next) {
     } else {
       req.webGitlabUser = cached.user;
     }
-    next();
+    const userId = buildAccountId(credential.gitlabHost, req.webGitlabUser.id);
+    runRequestContext({ ...getRequestContext(), userId, accountId: userId, client: 'web' }, next);
   } catch (error) {
     res.status(Number(error?.status) || 401).json({
       success: false,

@@ -161,7 +161,7 @@ router.get('/operations/:id', async (req, res) => {
   try { res.json({ success: true, data: await getCentralOperation(req.params.id) }); } catch (error) { sendArtifactError(res, error); }
 });
 router.post('/operations/:id/cancel', async (req, res) => {
-  try { res.json({ success: true, data: await cancelCentralOperation(req.params.id) }); } catch (error) { sendArtifactError(res, error); }
+  try { res.json({ success: true, data: await cancelCentralOperation(req.params.id, req) }); } catch (error) { sendArtifactError(res, error); }
 });
 
 router.get('/jdks', handleListJdks);

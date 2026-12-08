@@ -42,6 +42,8 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
 
   let target = null;
   let blockDeploy = false;
+  let announceRemoteTask;
+  let interceptTargetLookup;
   let failDeploy = false;
   const calls = [];
   const mockServer = http.createServer(async (request, response) => {
@@ -65,6 +67,7 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
       return;
     }
     if (request.method === 'GET' && url.pathname === '/deploy-api/v2/targets') {
+      await interceptTargetLookup?.();
       response.end(JSON.stringify({ success: true, data: target ? [target] : [] }));
       return;
     }
@@ -114,18 +117,23 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
     if (request.method === 'POST' && url.pathname === '/deploy-api/v2/targets/11/deploy') {
       const body = await readJsonBody(request);
       assert.equal(body.gitlabToken, 'runtime-only-token');
+      assert.equal(body.requireNewTask, true);
       if (failDeploy) {
         response.statusCode = 400;
         response.end(JSON.stringify({ success: false, error: '模拟构建失败' }));
         return;
       }
       if (blockDeploy) {
-        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        response.setHeader('Content-Type', 'application/x-ndjson');
+        response.flushHeaders();
+        announceRemoteTask = () => response.write(JSON.stringify({ type: 'stage', stage: 'build', percent: 40, taskId: 51 }) + '\n');
+        return;
       }
       response.end(JSON.stringify({ success: true, data: { recordId: 88, health: 'ok' } }));
       return;
     }
     if (request.method === 'POST' && url.pathname === '/deploy-api/v2/targets/11/deploy/stop') {
+      assert.equal((await readJsonBody(request)).taskId, 51);
       response.end(JSON.stringify({ success: true, data: { stopped: true } }));
       return;
     }
@@ -263,15 +271,45 @@ test('模拟领域接口跑通配置、发布、回滚、服务控制、OpenAPI�
     const expired = await waitForOperation(store.getAgentOperation, tamperedOperation.id, ['expired']);
     assert.equal(expired.error.code, 'approval_payload_changed');
 
+    const earlyOperation = await commands.executeAgentTool('yuyan_deploy_target', 'codex', {
+      workspacePath: repoDir, targetId: 11, idempotencyKey: 'deploy-cancel-before-submit',
+    });
+    const lookupStarted = Promise.withResolvers();
+    const releaseLookup = Promise.withResolvers();
+    interceptTargetLookup = async () => {
+      if (store.getAgentOperation(earlyOperation.id)?.status !== 'running') return;
+      lookupStarted.resolve();
+      await releaseLookup.promise;
+    };
+    const deployRequests = () => calls.filter((item) => item === 'POST /deploy-api/v2/targets/11/deploy').length;
+    const previousCount = deployRequests();
+    commands.approveAgentOperation(earlyOperation.id, 'test-user');
+    try {
+      await lookupStarted.promise;
+      assert.equal((await commands.cancelAgentOperation(earlyOperation.id)).status, 'cancelled');
+    } finally {
+      interceptTargetLookup = undefined;
+      releaseLookup.resolve();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(deployRequests(), previousCount);
+
     blockDeploy = true;
     const cancelledOperation = await commands.executeAgentTool('yuyan_deploy_target', 'codex', {
       workspacePath: repoDir, targetId: 11, idempotencyKey: 'deploy-cancel-0001',
     });
     commands.approveAgentOperation(cancelledOperation.id, 'test-user');
-    await waitForOperation(store.getAgentOperation, cancelledOperation.id, ['running']);
-    await commands.cancelAgentOperation(cancelledOperation.id);
+    await waitForOperation((id) => {
+      const operation = store.getAgentOperation(id);
+      return announceRemoteTask ? operation : null;
+    }, cancelledOperation.id, ['running']);
+    assert.equal(store.getAgentOperation(cancelledOperation.id).result?.deployTaskId, undefined);
+    const stopping = commands.cancelAgentOperation(cancelledOperation.id);
+    assert.equal(store.getAgentOperation(cancelledOperation.id).status, 'running');
+    announceRemoteTask();
+    await stopping;
     assert.equal((await waitForOperation(store.getAgentOperation, cancelledOperation.id)).status, 'cancelled');
-    assert.ok(calls.includes('POST /deploy-api/targets/11/deploy/stop'));
+    assert.ok(calls.includes('POST /deploy-api/v2/targets/11/deploy/stop'));
 
     blockDeploy = false;
     store.updateAgentApprovalPolicy({ autoApproveGrantedProjects: true });

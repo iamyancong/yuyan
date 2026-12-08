@@ -4,8 +4,10 @@
  */
 
 import fs from 'node:fs/promises';
+import { randomInt } from 'node:crypto';
 import path from 'node:path';
 import { Client } from 'ssh2';
+import { getDeployLeaseGuard, getDeployLeaseSignal } from './deploy-lease-heartbeat.mjs';
 import {
   describeSshFailure,
   formatHostKeyFingerprint,
@@ -169,10 +171,23 @@ export function connectSsh(server, options = {}) {
  * @returns {Promise<*>} 任务结果
  */
 export async function withSsh(server, task, options = {}) {
+  const lease = getDeployLeaseGuard();
+  const leaseSignal = lease?.signal;
   const conn = await connectSsh(server, options);
+  const closeOnLeaseLoss = () => {
+    try {
+      if (typeof conn.destroy === 'function') conn.destroy();
+      else conn.end();
+    } catch {}
+  };
   try {
-    return await task(conn);
+    leaseSignal?.addEventListener('abort', closeOnLeaseLoss, { once: true });
+    lease?.assertCurrent();
+    const result = await task(conn);
+    lease?.assertCurrent();
+    return result;
   } finally {
+    leaseSignal?.removeEventListener('abort', closeOnLeaseLoss);
     conn.end();
   }
 }
@@ -214,6 +229,9 @@ export async function probeServerConnection(server, options = {}) {
  */
 export function execSsh(conn, command, options = {}) {
   return new Promise((resolve, reject) => {
+    const lease = getDeployLeaseGuard();
+    const leaseSignal = lease?.signal;
+    const signal = leaseSignal && options.signal ? AbortSignal.any([leaseSignal, options.signal]) : leaseSignal || options.signal;
     /** 创建与 Web AbortSignal 语义一致的取消错误。 */
     const createAbortError = () => {
       const error = new Error(`${options.label || '远程命令'}已取消`);
@@ -222,8 +240,8 @@ export function execSsh(conn, command, options = {}) {
       return error;
     };
 
-    if (options.signal?.aborted) {
-      reject(createAbortError());
+    if (signal?.aborted) {
+      reject(leaseSignal?.reason || createAbortError());
       return;
     }
 
@@ -243,7 +261,7 @@ export function execSsh(conn, command, options = {}) {
 
       /** 清理外部取消监听。 */
       const clearAbortListener = () => {
-        options.signal?.removeEventListener('abort', handleAbort);
+        signal?.removeEventListener('abort', handleAbort);
       };
 
       /** 清理远程命令定时器。 */
@@ -267,6 +285,8 @@ export function execSsh(conn, command, options = {}) {
        * @param {number} code - 退出码
        */
       const finishWithCode = (code) => {
+        if (settled) return;
+        try { lease?.assertCurrent(); } catch (error) { finishWithError(error); return; }
         if (settled) return;
         settled = true;
         clearCommandTimeout();
@@ -293,7 +313,7 @@ export function execSsh(conn, command, options = {}) {
 
       /** 收到外部取消信号后关闭 SSH channel。 */
       function handleAbort() {
-        finishWithError(createAbortError());
+        finishWithError(leaseSignal?.reason || createAbortError());
         closeStream();
       }
 
@@ -317,8 +337,8 @@ export function execSsh(conn, command, options = {}) {
         }, timeoutMs);
       }
 
-      options.signal?.addEventListener('abort', handleAbort, { once: true });
-      if (options.signal?.aborted) {
+      signal?.addEventListener('abort', handleAbort, { once: true });
+      if (signal?.aborted) {
         handleAbort();
         return;
       }
@@ -494,6 +514,7 @@ export function streamSshCommand(conn, command, output, options = {}) {
  */
 export function getSftp(conn) {
   return new Promise((resolve, reject) => {
+    getDeployLeaseSignal();
     conn.sftp((error, sftp) => {
       if (error) reject(error);
       else resolve(sftp);
@@ -703,14 +724,14 @@ function normalizeLineEndings(text) {
  * @param {string} options.prefix - 字面量文件名前缀
  * @param {number} [options.keep=10] - 保留数量（默认 10）
  * @param {boolean} [options.useSudo=false] - 是否使用 sudo
- * @param {boolean} [options.timestampSuffixOnly=false] - 只清理「前缀 + 14 位数字时间戳」的文件，外部命名的备份（如 .bak.old）不计数也不删除
+ * @param {boolean} [options.timestampSuffixOnly=false] - 只清理平台的 14 位旧时间戳和 23 位新编号备份
  * @returns {string} 远程执行的 shell 命令
  */
 export function buildPruneByCountCommand({ dir, prefix, keep = 10, useSudo = false, timestampSuffixOnly = false }) {
   const parsedKeep = Number(keep);
   const keepCount = Number.isInteger(parsedKeep) && parsedKeep >= 1 ? parsedKeep : 10;
   const suffixGuard = timestampSuffixOnly
-    ? 'suffix="${name#"$prefix"}"; case "$suffix" in (*[!0-9]*|"") continue;; esac; [ "${#suffix}" -eq 14 ] || continue;'
+    ? 'suffix="${name#"$prefix"}"; case "$suffix" in (*[!0-9]*|"") continue;; esac; case "${#suffix}" in (14|23) ;; (*) continue;; esac;'
     : '';
   const script = [
     'if [ -d "$1" ]; then',
@@ -792,8 +813,8 @@ export async function writeRemoteTextWithBackup(conn, server, filePath, content)
     shouldBackup = true;
   }
 
-  // 2. 原文件存在且需要备份：先 cp 备份到同目录 <文件>.bak.<YYYYMMDDHHmmss>
-  const timestamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+  // 2. 保留历史时间戳前缀，增加毫秒和随机后缀，避免短时间内连续保存覆盖备份。
+  const timestamp = new Date().toISOString().replace(/[-:.TZ]/g, '') + String(randomInt(1_000_000)).padStart(6, '0');
   const backupCandidate = `${filePath}.bak.${timestamp}`;
   let backupPath = '';
 
@@ -805,7 +826,9 @@ export async function writeRemoteTextWithBackup(conn, server, filePath, content)
     if (backupResult.code === 0) {
       backupPath = backupCandidate;
     } else {
-      console.warn(`[writeRemoteTextWithBackup] 备份远程文件 ${filePath} 失败: ${backupResult.stderr || backupResult.stdout || `退出码 ${backupResult.code}`}`);
+      throw Object.assign(new Error(`无法备份原 Nginx 配置：${backupResult.stderr || backupResult.stdout || `退出码 ${backupResult.code}`}`), {
+        code: 'NGINX_CONFIG_BACKUP_FAILED',
+      });
     }
   }
 
@@ -813,6 +836,7 @@ export async function writeRemoteTextWithBackup(conn, server, filePath, content)
   const tempPath = `/tmp/yuyan-nginx-conf-${timestamp}-${Math.random().toString(16).slice(2)}.tmp`;
   try {
     const sftp = await getSftp(conn);
+    getDeployLeaseSignal();
     await new Promise((resolve, reject) => {
       sftp.writeFile(tempPath, content, 'utf8', (error) => {
         if (error) reject(error);
@@ -820,9 +844,24 @@ export async function writeRemoteTextWithBackup(conn, server, filePath, content)
       });
     });
 
-    await execSsh(conn, `${sudo}cp ${shellQuote(tempPath)} ${shellQuote(filePath)}`, {
-      label: `写入 ${filePath}`,
-    });
+    try {
+      await execSsh(conn, `${sudo}cp ${shellQuote(tempPath)} ${shellQuote(filePath)}`, {
+        label: `写入 ${filePath}`,
+      });
+    } catch (error) {
+      const recover = backupPath
+        ? `${sudo}cp ${shellQuote(backupPath)} ${shellQuote(filePath)}`
+        : `${sudo}rm -f ${shellQuote(filePath)}`;
+      try {
+        await execSsh(conn, recover, { label: `恢复 ${filePath}` });
+      } catch (recoveryError) {
+        const backupHint = backupPath ? `，原文件备份位于 ${backupPath}` : '';
+        throw Object.assign(new Error(`${error.message}；文件恢复失败${backupHint}：${recoveryError.message}`, { cause: error }), {
+          code: 'NGINX_CONFIG_RECOVERY_FAILED',
+        });
+      }
+      throw error;
+    }
   } finally {
     await execSsh(conn, `rm -f ${shellQuote(tempPath)}`, {
       label: `清理临时配置 ${tempPath}`,
@@ -892,6 +931,7 @@ export async function uploadDirectory(conn, localDir, remoteDir, onFile, options
         continue;
       }
       if (!entry.isFile()) continue;
+      getDeployLeaseSignal();
       await new Promise((resolve, reject) => {
         sftp.fastPut(localPath, remotePath, (error) => {
           if (error) reject(error);
@@ -931,6 +971,7 @@ export function orderUploadEntries(entries, deferFileNames = new Set()) {
 export async function uploadFile(conn, localPath, remotePath) {
   const sftp = await getSftp(conn);
   await ensureRemoteDir(conn, path.posix.dirname(remotePath));
+  getDeployLeaseSignal();
   await new Promise((resolve, reject) => {
     sftp.fastPut(localPath, remotePath, (error) => {
       if (error) reject(error);

@@ -3,10 +3,12 @@ import message from 'ant-design-vue/es/message';
 import {
   getDeployRecord,
   listDeployRecords,
+  listDeployServers,
   listDeployTargets,
   type DeployRecord,
   type DeployRecordQuery,
   type DeployTarget,
+  type DeployServer,
 } from '@/api/deploy';
 import type { DeployProjectContext, RecordProjectOption, RefreshActiveTabOptions } from '../types';
 import { createBranchOptions, createRecordServerOptions, createRecordTargetOptions, getErrorMessage } from '../utils';
@@ -54,6 +56,7 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
   const recordLogLoading = ref(false);
   const records = shallowRef<DeployRecord[]>([]);
   const recordTargets = shallowRef<DeployTarget[]>([]);
+  const recordServers = shallowRef<DeployServer[]>([]);
   const recordServerFilter = ref<number | undefined>();
   const recordTargetFilter = ref<string | undefined>();
   const recordProjectFilter = recordTargetFilter;
@@ -62,6 +65,7 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
   const recordLogOpen = ref(false);
   const activeRecord = ref<DeployRecord | null>(null);
   let recordRefreshSequence = 0;
+  let recordLogSequence = 0;
   let applyContextDefaults = true;
   let operatorDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -91,14 +95,13 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
     showTotal: (total: number, range: [number, number]) => `第 ${range[0]}-${range[1]} 条，共 ${total} 条`,
   });
 
-  const recordServerOptions = computed(() => createRecordServerOptions(filteredTargets.value));
+  const recordServerOptions = computed(() => createRecordServerOptions([
+    ...recordServers.value.map((server) => ({ serverId: server.id, serverName: server.name, serverHost: server.host })),
+    ...filteredTargets.value,
+  ]));
 
   const recordTargetOptions = computed<RecordProjectOption[]>(() =>
-    createRecordTargetOptions(
-      recordServerFilter.value
-        ? filteredTargets.value.filter((target) => Number(target.serverId || 0) === Number(recordServerFilter.value))
-        : filteredTargets.value
-    )
+    createRecordTargetOptions(filteredTargets.value)
   );
 
   const recordProjectOptions = recordTargetOptions;
@@ -129,11 +132,8 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
    */
   const findContextTarget = (targetList: DeployTarget[]) => {
     if (!hasProjectContext.value) return undefined;
-    return targetList.find((target) => {
-      if (project.projectId && Number(target.projectId || 0) === Number(project.projectId)) return true;
-      if (project.projectPath && target.projectPath === project.projectPath) return true;
-      return Boolean(project.projectName && target.projectName === project.projectName);
-    });
+    return targetList.find((target) => Boolean(project.projectId && target.projectId === project.projectId)) ??
+      targetList.find((target) => Boolean(project.projectPath && target.projectPath === project.projectPath));
   };
 
   /**
@@ -144,8 +144,11 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
     const current = Number(recordServerFilter.value || 0);
     if (current && recordServerOptions.value.some((option) => option.value === current)) return;
     const contextTarget = applyContextDefaults ? findContextTarget(targetList) : undefined;
-    recordServerFilter.value = contextTarget?.serverId || undefined;
-    recordPagination.current = 1;
+    const next = contextTarget?.serverId || undefined;
+    if (recordServerFilter.value !== next) {
+      recordServerFilter.value = next;
+      recordPagination.current = 1;
+    }
   };
 
   /** 确保发布历史存在明确的项目筛选项 */
@@ -158,8 +161,10 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
     const contextTarget = applyContextDefaults ? findContextTarget(serverTargets) : undefined;
     const contextValue = contextTarget ? `target:${contextTarget.id}` : undefined;
     const contextOption = recordTargetOptions.value.find((option) => option.value === contextValue);
-    recordTargetFilter.value = contextOption?.value;
-    recordPagination.current = 1;
+    if (recordTargetFilter.value !== contextOption?.value) {
+      recordTargetFilter.value = contextOption?.value;
+      recordPagination.current = 1;
+    }
   };
 
   /** 确保发布历史分支筛选仍然有效 */
@@ -179,7 +184,7 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
     const selected = recordTargetOptions.value.find((option) => option.value === recordTargetFilter.value);
     const query: DeployRecordQuery = {};
     if (selected?.targetId) query.targetId = selected.targetId;
-    if (!selected?.targetId && recordServerFilter.value) query.serverId = recordServerFilter.value;
+    if (recordServerFilter.value) query.serverId = recordServerFilter.value;
     if (projectType.value === 'frontend' || projectType.value === 'backend') query.projectType = projectType.value;
     if (recordBranchFilter.value) query.branch = recordBranchFilter.value;
     if (recordOperatorFilter.value?.trim()) query.operator = recordOperatorFilter.value.trim();
@@ -195,9 +200,13 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
   const refreshRecordProjectOptions = async (options: RefreshActiveTabOptions = {}, sequence = recordRefreshSequence) => {
     const shouldReloadTargets = Boolean(options.reloadRecordTargets) || !recordTargets.value.length;
     if (shouldReloadTargets) {
-      const targetList = await listDeployTargets(undefined, options.signal);
+      const [targetList, serverList] = await Promise.all([
+        listDeployTargets(undefined, options.signal),
+        listDeployServers(options.signal).catch(() => undefined),
+      ]);
       if (options.signal?.aborted || sequence !== recordRefreshSequence) return;
       recordTargets.value = targetList;
+      if (serverList) recordServers.value = serverList;
     }
     ensureRecordServerFilter(filteredTargets.value);
     ensureRecordTargetFilter();
@@ -230,10 +239,10 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
       const target = targetMap.get(item.targetId);
       return {
         ...item,
-        projectDescription: item.projectDescription || target?.projectDescription || '',
-        serverId: item.serverId || target?.serverId || 0,
-        serverName: item.serverName || target?.serverName || '',
-        serverHost: item.serverHost || target?.serverHost || '',
+        projectDescription: item.projectDescription ?? target?.projectDescription ?? '',
+        serverId: item.serverId ?? target?.serverId ?? 0,
+        serverName: item.serverName ?? target?.serverName ?? '',
+        serverHost: item.serverHost ?? target?.serverHost ?? '',
       };
     });
     recordPagination.current = recordList.page;
@@ -247,15 +256,19 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
    */
   const openRecordLogs = async (record: DeployRecord) => {
     if (!ensureLoggedIn()) return;
+    const sequence = ++recordLogSequence;
     activeRecord.value = record;
     recordLogOpen.value = true;
     recordLogLoading.value = true;
     try {
-      activeRecord.value = await getDeployRecord(record.id, authState.value.token || '', authState.value.host || '');
+      const detail = await getDeployRecord(record.id, authState.value.token || '', authState.value.host || '');
+      if (sequence === recordLogSequence && recordLogOpen.value && activeRecord.value?.id === record.id) {
+        activeRecord.value = detail;
+      }
     } catch (error: any) {
-      message.error(getErrorMessage(error));
+      if (sequence === recordLogSequence && recordLogOpen.value) message.error(getErrorMessage(error));
     } finally {
-      recordLogLoading.value = false;
+      if (sequence === recordLogSequence) recordLogLoading.value = false;
     }
   };
 
@@ -319,8 +332,10 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
   const clearRecordData = () => {
     cancelOperatorDebounce();
     recordRefreshSequence += 1;
+    recordLogSequence += 1;
     records.value = [];
     recordTargets.value = [];
+    recordServers.value = [];
     recordServerFilter.value = undefined;
     recordTargetFilter.value = undefined;
     recordBranchFilter.value = undefined;
@@ -333,7 +348,17 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
     applyContextDefaults = true;
   };
 
-  onScopeDispose(cancelOperatorDebounce);
+  onScopeDispose(() => {
+    recordLogSequence += 1;
+    cancelOperatorDebounce();
+  });
+
+  watch(recordLogOpen, (open) => {
+    if (!open) {
+      recordLogSequence += 1;
+      recordLogLoading.value = false;
+    }
+  }, { flush: 'sync' });
 
   watch(projectType, () => {
     cancelOperatorDebounce();
@@ -346,6 +371,10 @@ export function useNginxDeployRecords(params?: UseNginxDeployRecordsParams) {
     recordPagination.current = 1;
     recordPagination.total = 0;
   });
+
+  watch([() => project?.projectId, () => project?.projectPath], () => {
+    clearRecordData();
+  }, { flush: 'sync' });
 
   return {
     recordLogLoading,

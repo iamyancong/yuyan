@@ -91,6 +91,13 @@ const serverLabel = computed(() => {
 
 const serverOptions = computed(() => createServerSelectOptions(props.servers, { includePort: true }));
 
+const lastBackupLocation = computed(() => {
+  const destination = status.value?.lastSuccessDestination;
+  if (!destination) return status.value?.last?.fileName ? '历史备份未记录保存位置' : '-';
+  const server = destination.serverName || destination.serverHost || `服务器 #${destination.serverId}`;
+  return `${server} · ${destination.remoteDir}`;
+});
+
 const patrolCertRows = computed(() => {
   const list = status.value?.patrol?.certs || [];
   const now = Date.now();
@@ -112,7 +119,7 @@ const patrolCertRows = computed(() => {
   >
     <template #extra>
       <a-space>
-        <YButton size="small" :loading="loading" @click="loadStatus">
+        <YButton size="small" :loading="loading" @click="loadStatus()">
           <template #icon><ReloadOutlined /></template>
           刷新
         </YButton>
@@ -186,6 +193,10 @@ const patrolCertRows = computed(() => {
             </a-descriptions-item>
             <a-descriptions-item label="最近成功文件" :span="2">
               <code>{{ status?.last?.fileName || '-' }}</code>
+            </a-descriptions-item>
+            <a-descriptions-item label="最近成功位置" :span="2">
+              {{ lastBackupLocation }}
+              <a-tag v-if="status?.lastSuccessDestination?.hashVerified === false" color="warning">仅验证文件大小</a-tag>
             </a-descriptions-item>
             <a-descriptions-item label="文件大小">
               {{ status?.last?.fileSize ? formatBackupSize(status.last.fileSize) : '-' }}
@@ -286,7 +297,7 @@ const patrolCertRows = computed(() => {
               </div>
               <div class="patrol-stat">
                 <span class="stat-label">巡检服务器</span>
-                <span class="stat-value">{{ status.patrol.servers }} 台</span>
+                <span class="stat-value">{{ status.patrol.scannedServers ?? status.patrol.servers }} / {{ status.patrol.servers }} 台</span>
               </div>
               <div class="patrol-stat">
                 <span class="stat-label">检查文件</span>
@@ -299,7 +310,7 @@ const patrolCertRows = computed(() => {
             </div>
 
             <div v-if="status.patrol.failures?.length" class="patrol-block">
-              <div class="block-title">失败服务器（{{ status.patrol.failures.length }}）</div>
+              <div class="block-title">失败服务器（{{ status.patrol.failedServers ?? status.patrol.failures.length }}）</div>
               <div v-for="fail in status.patrol.failures" :key="fail.serverId" class="patrol-failure-item">
                 <a-tag color="error">{{ fail.serverName || `服务器 #${fail.serverId}` }}</a-tag>
                 <span class="failure-reason">{{ fail.error }}</span>
@@ -307,9 +318,9 @@ const patrolCertRows = computed(() => {
             </div>
 
             <div v-if="status.patrol.filesSkipped?.length" class="patrol-block">
-              <div class="block-title">跳过文件（{{ status.patrol.filesSkipped.length }}）</div>
-              <div v-for="skip in status.patrol.filesSkipped" :key="skip.path" class="patrol-skip-item">
-                <code>{{ skip.path }}</code>
+              <div class="block-title">跳过文件和目录（{{ status.patrol.skippedFiles ?? status.patrol.filesSkipped.length }}）</div>
+              <div v-for="(skip, index) in status.patrol.filesSkipped" :key="`${skip.serverId || ''}:${skip.path}:${index}`" class="patrol-skip-item">
+                <code>{{ skip.path || `服务器 #${skip.serverId}` }}</code>
                 <a-tag>{{ skip.reason }}</a-tag>
               </div>
             </div>

@@ -1,10 +1,12 @@
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onScopeDispose, reactive, ref, watch } from 'vue';
 import message from 'ant-design-vue/es/message';
 import { copyToClipboard } from '@yss-ui/utils';
+import { isRecoverableReadError } from '@/utils/centralReadRecovery';
 import {
   getCentralBackupStatus,
-  runCentralBackup,
-  runNginxConfigPatrol,
+  startCentralBackup,
+  startNginxConfigPatrol,
+  type NginxConfigPatrolSummary,
   updateCentralBackupSettings,
   type CentralBackupStatus,
 } from '@/api/deploy';
@@ -39,29 +41,90 @@ export function useCentralBackup(props: { open: boolean; userRole?: string; isSy
   const permissions = computed(() => resolveCentralBackupPermissions(props.userRole, props.isSystemAdmin));
   const dirValidation = computed(() => validateBackupRemoteDirClient(form.remoteDir));
 
+  let requestSequence = 0;
+  let drawerSequence = 0;
+  let loadedSettingsKey = '';
+  let pollingTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingBackup: { id: string; since: number } | null = null;
+  let pendingPatrol: { id: string; since: number } | null = null;
+
+  const readFormKey = () => JSON.stringify([form.serverId || null, form.remoteDir, form.enabled]);
   const syncFormFromStatus = (data: CentralBackupStatus) => {
     form.serverId = data.settings.serverId;
     form.remoteDir = data.settings.remoteDir || DEFAULT_BACKUP_REMOTE_DIR;
     form.enabled = Boolean(data.settings.enabled);
+    loadedSettingsKey = readFormKey();
   };
 
-  /** 拉取中央灾备最新状态 */
-  const loadStatus = async () => {
-    loading.value = true;
-    try {
-      const data = await getCentralBackupStatus();
-      status.value = data;
-      syncFormFromStatus(data);
-    } catch (error: any) {
-      message.error(error?.response?.data?.error || error?.message || '获取中央灾备状态失败');
-    } finally {
-      loading.value = false;
+  const reportPatrolOutcome = (summary: NginxConfigPatrolSummary) => {
+    const detail = `已检查 ${summary.filesChecked} 份文件，更新 ${summary.filesUpdated} 份快照`;
+    const errors = summary.failedServers ?? summary.failures.length;
+    const skipped = summary.skippedFiles ?? summary.filesSkipped.length;
+    if (!summary.filesChecked) message.warning(`巡检未检查到可读配置，失败服务器 ${errors} 台，跳过 ${skipped} 项`);
+    else if (errors || skipped) message.warning(`${detail}，失败服务器 ${errors} 台，跳过 ${skipped} 项`);
+    else message.success(`巡检完成，${detail}`);
+  };
+
+  const reconcilePending = (data: CentralBackupStatus) => {
+    if (pendingBackup && !data.running) {
+      const matches = pendingBackup.id && pendingBackup.id === data.last.runId;
+      if (matches && data.last.status !== 'running') {
+        pendingBackup = null;
+        runningBackup.value = false;
+        if (data.last.status === 'success') message.success(`中央库备份成功：${data.last.fileName}`);
+        else if (data.last.status === 'failed') message.error(data.last.error || '中央库备份失败');
+      } else if (Date.now() - pendingBackup.since > 30_000) {
+        pendingBackup = null;
+        runningBackup.value = false;
+        message.warning('未取得本次备份的结果，请查看最近备份记录');
+      }
+    }
+    if (pendingPatrol && !data.patrolRunning) {
+      const matches = pendingPatrol.id && pendingPatrol.id === data.patrol?.runId;
+      if (matches && data.patrol) {
+        pendingPatrol = null;
+        runningPatrol.value = false;
+        reportPatrolOutcome(data.patrol);
+      } else if (Date.now() - pendingPatrol.since > 30_000) {
+        pendingPatrol = null;
+        runningPatrol.value = false;
+        message.warning('未取得本次巡检的结果，请查看最近巡检记录');
+      }
     }
   };
 
-  /** 保存中央备份配置（系统管理员或中央 admin 角色） */
+  const scheduleStatus = () => {
+    clearTimeout(pollingTimer);
+    if (props.open && (pendingBackup || pendingPatrol || status.value?.running || status.value?.patrolRunning)) {
+      pollingTimer = setTimeout(() => { void loadStatus(true); }, 2500);
+    }
+  };
+
+  /** 拉取中央灾备状态，保留尚未保存的编辑值。 */
+  const loadStatus = async (silent = false) => {
+    const sequence = ++requestSequence;
+    if (!silent) loading.value = true;
+    try {
+      const data = await getCentralBackupStatus();
+      if (!props.open || sequence !== requestSequence) return;
+      if (!loadedSettingsKey || readFormKey() === loadedSettingsKey) syncFormFromStatus(data);
+      status.value = data;
+      reconcilePending(data);
+    } catch (error: any) {
+      if (!silent && sequence === requestSequence && props.open) {
+        message.error(error?.response?.data?.error || error?.message || '获取中央灾备状态失败');
+      }
+    } finally {
+      if (sequence === requestSequence) {
+        loading.value = false;
+        scheduleStatus();
+      }
+    }
+  };
+
+  /** 保存中央备份配置。 */
   const handleSaveSettings = async () => {
-    if (!permissions.value.canEditSettings) return;
+    if (!permissions.value.canEditSettings || saving.value) return;
     if (!dirValidation.value.valid) {
       message.warning(dirValidation.value.error);
       return;
@@ -70,55 +133,76 @@ export function useCentralBackup(props: { open: boolean; userRole?: string; isSy
       message.warning('启用定时备份前请先选择备份服务器');
       return;
     }
+    const submitted = readFormKey();
+    const session = drawerSequence;
     saving.value = true;
     try {
       const updated = await updateCentralBackupSettings({
-        serverId: form.serverId,
+        serverId: form.serverId || null,
         remoteDir: dirValidation.value.normalized,
         enabled: form.enabled,
       });
+      if (session !== drawerSequence) return;
+      requestSequence += 1;
+      if (readFormKey() === submitted) syncFormFromStatus(updated);
+      else loadedSettingsKey = JSON.stringify([updated.settings.serverId, updated.settings.remoteDir, updated.settings.enabled]);
       status.value = updated;
-      syncFormFromStatus(updated);
       message.success('中央备份配置已保存');
     } catch (error: any) {
-      message.error(error?.response?.data?.error || error?.message || '保存中央备份配置失败');
+      if (session === drawerSequence) message.error(error?.response?.data?.error || error?.message || '保存中央备份配置失败');
     } finally {
-      saving.value = false;
+      if (session === drawerSequence) {
+        saving.value = false;
+        loading.value = false;
+        scheduleStatus();
+      }
     }
   };
 
-  /** 手动触发一次中央库异地备份 */
+  /** 手动启动中央库异地备份并观察后台结果。 */
   const handleRunBackup = async () => {
-    if (!permissions.value.canTriggerBackup || runningBackup.value) return;
+    if (!permissions.value.canTriggerBackup || runningBackup.value || status.value?.running) return;
+    const session = drawerSequence;
     runningBackup.value = true;
     try {
-      const res = await runCentralBackup();
-      message.success(`中央库备份成功：${res.fileName}`);
-      if (res.warnings?.length) {
-        message.warning(res.warnings[0]);
-      }
+      const { runId } = await startCentralBackup();
+      if (session !== drawerSequence) return;
+      pendingBackup = { id: runId, since: Date.now() };
+      message.info('已启动中央库备份');
     } catch (error: any) {
-      const errMsg = error?.response?.data?.error || error?.message || '触发中央库备份失败';
-      message.error(errMsg);
-    } finally {
-      runningBackup.value = false;
-      await loadStatus();
+      if (session !== drawerSequence) return;
+      if (isRecoverableReadError(error)) {
+        pendingBackup = { id: '', since: Date.now() };
+        message.warning('备份请求的结果待确认，正在查询中央状态');
+      } else {
+        runningBackup.value = false;
+        message.error(error?.response?.data?.error || error?.message || '启动中央库备份失败');
+      }
     }
+    await loadStatus();
   };
 
-  /** 手动触发一次 Nginx 配置巡检 */
+  /** 手动启动 Nginx 配置巡检并观察后台结果。 */
   const handleRunPatrol = async () => {
-    if (!permissions.value.canTriggerPatrol || runningPatrol.value) return;
+    if (!permissions.value.canTriggerPatrol || runningPatrol.value || status.value?.patrolRunning) return;
+    const session = drawerSequence;
     runningPatrol.value = true;
     try {
-      const summary = await runNginxConfigPatrol();
-      message.success(`配置巡检完成：检查 ${summary.filesChecked} 份文件，更新 ${summary.filesUpdated} 份快照`);
+      const { runId } = await startNginxConfigPatrol();
+      if (session !== drawerSequence) return;
+      pendingPatrol = { id: runId, since: Date.now() };
+      message.info('已启动 Nginx 配置巡检');
     } catch (error: any) {
-      message.error(error?.response?.data?.error || error?.message || 'Nginx 配置巡检失败');
-    } finally {
-      runningPatrol.value = false;
-      await loadStatus();
+      if (session !== drawerSequence) return;
+      if (isRecoverableReadError(error)) {
+        pendingPatrol = { id: '', since: Date.now() };
+        message.warning('巡检请求的结果待确认，正在查询中央状态');
+      } else {
+        runningPatrol.value = false;
+        message.error(error?.response?.data?.error || error?.message || '启动 Nginx 配置巡检失败');
+      }
     }
+    await loadStatus();
   };
 
   /** 复制完整 SHA-256 摘要 */
@@ -135,15 +219,24 @@ export function useCentralBackup(props: { open: boolean; userRole?: string; isSy
     }
   };
 
-  watch(
-    () => props.open,
-    (isOpen) => {
-      if (isOpen) {
-        void loadStatus();
-      }
-    },
-    { immediate: true }
-  );
+  const clearStatusPolling = () => {
+    drawerSequence += 1;
+    requestSequence += 1;
+    clearTimeout(pollingTimer);
+    pendingBackup = null;
+    pendingPatrol = null;
+    runningBackup.value = false;
+    runningPatrol.value = false;
+    loading.value = false;
+    saving.value = false;
+    status.value = null;
+    loadedSettingsKey = '';
+  };
+  watch(() => props.open, (isOpen) => {
+    if (isOpen) void loadStatus();
+    else clearStatusPolling();
+  }, { immediate: true, flush: 'sync' });
+  onScopeDispose(clearStatusPolling);
 
   return {
     loading,

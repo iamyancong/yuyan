@@ -1156,7 +1156,7 @@ export async function ensureDownstreamManagedTarget({
     projectDescription: sourceTarget.projectDescription || '',
     projectPath: sourceTarget.projectPath,
     repositoryUrl: sourceTarget.repositoryUrl,
-    defaultBranch: sourceTarget.defaultBranch || 'dev',
+    defaultBranch: sourceTarget.defaultBranch || '',
     envName: toStage.envLabel || 'UAT',
     applicationKind: sourceTarget.applicationKind === 'main' ? 'main' : 'micro',
     serverId: Number(toStage.serverId),

@@ -194,9 +194,14 @@ test('calcStep2Diagnostic: Hero Checklist 流程状态机诊断', () => {
   assert.equal(diag3.state, 'unlinked_targets');
   assert.equal(diag3.tagColor, 'error');
 
+  assert.equal(calcStep2Diagnostic(readyServers, []).state, 'no_targets');
+  assert.equal(calcStep2Diagnostic(readyServers, [
+    { id: 1, serverId: 2, projectType: 'frontend', nginxInstanceId: 101 } as RuntimeAwareDeployTarget,
+  ]).state, 'unlinked_targets');
+
   // 4. 全部就绪
   const targetsAllReady: RuntimeAwareDeployTarget[] = [
-    { id: 1, projectType: 'frontend', nginxInstanceId: 101 } as unknown as RuntimeAwareDeployTarget,
+    { id: 1, serverId: 1, projectType: 'frontend', nginxInstanceId: 101 } as unknown as RuntimeAwareDeployTarget,
     { id: 2, projectType: 'backend', nginxInstanceId: 0 } as unknown as RuntimeAwareDeployTarget, // 后端目标不需关联 Nginx
   ];
   const diag4 = calcStep2Diagnostic(readyServers, targetsAllReady);

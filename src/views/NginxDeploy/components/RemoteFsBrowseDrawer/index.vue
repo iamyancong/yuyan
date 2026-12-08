@@ -32,6 +32,7 @@ const {
   loading, showHidden, filterKeyword, sortField, sortAsc, roots,
   currentPath, pathInput, isAtRoot, truncated, tableEntries, selectedEntry,
   selectedEntries, selectedPathSet, dirCount, fileCount, breadcrumbs,
+  offset, nextOffset, totalEntries, changePage,
   toggleSort, fetchDirectory, navigateUp, drillDown, handleRowClick,
   handleRowDblClick, selectAllEntries, clearSelection, setSelectedEntries,
   copyPath, copyMultiplePaths, useCurrentPath,
@@ -142,6 +143,12 @@ const handleShellKeyDown = (event: KeyboardEvent) => {
         @select-all="selectAllEntries"
         @clear-selection="clearSelection"
       />
+
+      <a-space v-if="offset > 0 || nextOffset !== null" class="remote-fs-pagination">
+        <a-button size="small" :disabled="loading || offset === 0" @click="changePage(-1)">上一页</a-button>
+        <span>{{ offset + 1 }} / {{ totalEntries }} 项</span>
+        <a-button size="small" :disabled="loading || nextOffset === null" @click="changePage(1)">下一页</a-button>
+      </a-space>
 
       <RemoteFsExecPanel
         v-if="execPanelVisible"

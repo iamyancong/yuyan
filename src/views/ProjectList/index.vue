@@ -61,7 +61,7 @@ const handleOpenNginxDeploy = (record: GitLabProject) => {
       projectName: record.name,
       projectPath: record.path_with_namespace,
       repositoryUrl: record.http_url_to_repo,
-      defaultBranch: record.default_branch || 'dev',
+      defaultBranch: record.default_branch || '',
     },
   });
 };

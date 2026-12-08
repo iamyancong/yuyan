@@ -375,7 +375,13 @@ test('planBackupRetention & planBackupDirectoryCleanup: 7份日备 + 跨年3个�
 
   // 验证目录清理：sha256 跟随删除、孤儿 sha256 删除、超过 24h 的 tmp 删除，非规则文件绝不删除
   const entries = [
-    ...files.map((filename) => ({ filename, attrs: { isDirectory: () => false, mtime: now.getTime() / 1000 } })),
+    ...files.flatMap((filename) => [
+      { filename, attrs: { isDirectory: () => false, mtime: now.getTime() / 1000 } },
+      ...(filename.endsWith('.sqlite.gz') && !filename.startsWith('yuyan-deploy-20260116') ? [
+        { filename: `${filename}.sha256`, attrs: { isDirectory: () => false } },
+      ] : []),
+    ]),
+    { filename: 'yuyan-deploy-20260116-023000.sqlite.gz', attrs: { isDirectory: () => false } },
     { filename: 'yuyan-deploy-20260115-023000.sqlite.gz.sha256', attrs: { isDirectory: () => false } },
     { filename: 'yuyan-deploy-20260108-023000.sqlite.gz.sha256', attrs: { isDirectory: () => false } },
     { filename: 'yuyan-deploy-20250901-023000.sqlite.gz.sha256', attrs: { isDirectory: () => false } }, // 孤儿 sha256
@@ -388,6 +394,8 @@ test('planBackupRetention & planBackupDirectoryCleanup: 7份日备 + 跨年3个�
   assert.ok(dirPlan.remove.includes('yuyan-deploy-20250901-023000.sqlite.gz.sha256'));
   assert.ok(dirPlan.remove.includes('yuyan-deploy-20260113-023000.sqlite.gz.tmp-abcdef012345'));
   assert.ok(!dirPlan.remove.includes('yuyan-deploy-20260115-023000.sqlite.gz.sha256'));
+  assert.ok(dirPlan.keep.includes('yuyan-deploy-20260109-023000.sqlite.gz'), '缺少校验文件的新备份不挤掉完整备份');
+  assert.ok(!dirPlan.remove.includes('yuyan-deploy-20260116-023000.sqlite.gz'), '未配对的备份保留用于检查');
   assert.ok(!dirPlan.remove.includes('yuyan-deploy-20260115-020000.sqlite.gz.tmp-123456abcdef'));
   assert.ok(!dirPlan.remove.includes('wangyancong-20251105'));
   assert.ok(!dirPlan.remove.includes('yuyan-deploy-20251105.tar'));

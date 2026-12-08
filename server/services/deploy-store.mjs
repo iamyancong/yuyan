@@ -14,6 +14,7 @@ import { normalizeBackendConfig, normalizeBackendServiceName, normalizeHealthChe
 import { getRequestContext, getRequestTeamId, SHARED_DEPLOY_WORKSPACE_ID } from './request-context.mjs';
 import { isSshConnectionError, normalizeHostKeyFingerprint, SSH_CONNECTION_STATUS_CODES } from './ssh-errors.mjs';
 import { setSshConnectionHooks } from './ssh-service.mjs';
+import { getDeployLeaseSignal } from './deploy-lease-heartbeat.mjs';
 import { normalizeDeployRootPath } from './deploy-cleanup-policy.mjs';
 import { backupPathBelongsToDeployRoot, normalizeHashedAssetDirsInput } from './deploy-state-layout.mjs';
 import { parseErrorSummary, serializeErrorSummary, summarizeFailedRecordLogs } from './deploy-error-summary.mjs';
@@ -773,6 +774,7 @@ function mapNginxInstance(row) {
     statusOutput: row.status_output || '',
     initializedAt: row.initialized_at || '',
     targetCount: Number(row.target_count || 0),
+    configCheckStatus: row.config_check_status || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -927,7 +929,7 @@ function mapTarget(row) {
     projectDescription: row.project_description || '',
     projectPath: row.project_path,
     repositoryUrl: row.repository_url,
-    defaultBranch: row.default_branch || 'dev',
+    defaultBranch: row.default_branch || '',
     envName: row.env_name,
     serverId: row.server_id,
     serverName: row.deploy_server_name || '',
@@ -958,8 +960,8 @@ function mapTarget(row) {
     visitUrl: row.visit_url || '',
     remark: row.remark || '',
     createdBy: row.created_by || '',
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: row.target_created_at,
+    updatedAt: row.target_updated_at,
     projectType: row.project_type || 'frontend',
     jdkId: Number(row.jdk_id || 0),
     stopCommand: row.stop_command || '',
@@ -1020,19 +1022,20 @@ function mapRecord(row, options = {}) {
   if (!row) return null;
   const includeLogs = options.includeLogs !== false;
   const action = resolveRecordAction(row);
+  const target = parseJson(row.target_snapshot_json, null) || row;
   return {
     id: row.id,
     teamId: row.team_id || 'legacy-team',
     targetId: row.target_id,
     projectId: row.project_id,
     projectName: row.project_name,
-    projectDescription: row.project_description || '',
-    projectType: row.project_type || 'frontend',
-    projectPath: row.project_path || '',
-    repositoryUrl: row.repository_url || '',
-    serverId: Number(row.server_id || 0),
-    serverName: row.server_name || '',
-    serverHost: row.server_host || '',
+    projectDescription: target.project_description || '',
+    projectType: target.project_type || 'frontend',
+    projectPath: target.project_path || '',
+    repositoryUrl: target.repository_url || '',
+    serverId: Number(target.server_id || 0),
+    serverName: target.server_name || '',
+    serverHost: target.server_host || '',
     envName: row.env_name,
     branch: row.branch,
     commitSha: row.commit_sha || '',
@@ -1689,6 +1692,8 @@ function applyDisasterRecoverySchemaMigration(db) {
     ['last_error', 'TEXT'],
     ['last_duration_ms', 'INTEGER'],
     ['last_success_at', 'TEXT'],
+    ['last_success_destination_json', 'TEXT'],
+    ['last_run_id', 'TEXT'],
     ['last_patrol_json', 'TEXT'],
     ['last_operator', 'TEXT'],
     ['updated_by', 'TEXT'],
@@ -1709,6 +1714,7 @@ function applyDisasterRecoverySchemaMigration(db) {
     ['instance_id', 'INTEGER'],
     ['target_id', 'INTEGER'],
     ['cert_info_json', 'TEXT'],
+    ['revision', 'INTEGER NOT NULL DEFAULT 0'],
     ['team_id', "TEXT NOT NULL DEFAULT 'legacy-team'"],
     ['updated_by', 'TEXT'],
   ];
@@ -1982,8 +1988,12 @@ function applySharedDeployWorkspaceMigration(db) {
  */
 async function reconcileInterruptedDeployExecutions(db) {
   const interruptedAt = now();
+  const hasTargetLeases = hasTable(db, 'central_target_locks');
+  const withoutLiveLease = (targetId) => hasTargetLeases
+    ? ` AND NOT EXISTS (SELECT 1 FROM central_target_locks lease WHERE lease.target_id = ${targetId} AND lease.expires_at > '${interruptedAt}')`
+    : '';
   const runningRecords = db
-    .prepare("SELECT id, logs, log_path FROM deploy_records WHERE status = 'running'")
+    .prepare(`SELECT id, logs, log_path FROM deploy_records WHERE status = 'running'${withoutLiveLease('deploy_records.target_id')}`)
     .all();
 
   for (const row of runningRecords) {
@@ -2015,17 +2025,17 @@ async function reconcileInterruptedDeployExecutions(db) {
   db.prepare(
     `UPDATE deploy_tasks
      SET status = 'interrupted', error = ?, heartbeat_at = ?, finished_at = ?
-     WHERE status IN ('queued', 'running')`
+     WHERE status IN ('queued', 'running')${withoutLiveLease('deploy_tasks.target_id')}`
   ).run(DEPLOY_INTERRUPTED_LOG_MESSAGE, interruptedAt, interruptedAt);
 
-  if (hasTable(db, 'central_target_locks')) {
-    db.prepare('DELETE FROM central_target_locks').run();
+  if (hasTargetLeases) {
+    db.prepare('DELETE FROM central_target_locks WHERE expires_at <= ?').run(interruptedAt);
   }
 
   db.prepare(
     `UPDATE backend_target_configs
      SET service_status = 'unknown', last_status_output = ?, last_status_at = ?, updated_at = ?
-     WHERE service_status IN ('deploying', 'starting', 'stopping')`
+     WHERE service_status IN ('deploying', 'starting', 'stopping')${withoutLiveLease('backend_target_configs.target_id')}`
   ).run(DEPLOY_INTERRUPTED_LOG_MESSAGE, interruptedAt, interruptedAt);
 
   if (hasTable(db, 'artifact_jobs')) {
@@ -2034,7 +2044,7 @@ async function reconcileInterruptedDeployExecutions(db) {
         `UPDATE central_agent_operations
          SET status = 'failed', error_json = ?, updated_at = ?
          WHERE id IN (
-           SELECT operation_id FROM artifact_jobs WHERE status IN ('queued', 'running')
+           SELECT operation_id FROM artifact_jobs WHERE status IN ('queued', 'running')${withoutLiveLease('artifact_jobs.target_id')}
          ) AND status IN ('queued', 'running')`
       ).run(CENTRAL_DEPLOY_INTERRUPTED_ERROR, interruptedAt);
     }
@@ -2042,7 +2052,7 @@ async function reconcileInterruptedDeployExecutions(db) {
     db.prepare(
       `UPDATE artifact_jobs
        SET status = 'failed', error_json = ?, updated_at = ?
-       WHERE status IN ('queued', 'running')`
+       WHERE status IN ('queued', 'running')${withoutLiveLease('artifact_jobs.target_id')}`
     ).run(CENTRAL_DEPLOY_INTERRUPTED_ERROR, interruptedAt);
   }
 
@@ -2166,7 +2176,7 @@ export async function getDeployDb() {
       project_description TEXT,
       project_path TEXT NOT NULL,
       repository_url TEXT NOT NULL,
-      default_branch TEXT NOT NULL DEFAULT 'dev',
+      default_branch TEXT NOT NULL DEFAULT '',
       env_name TEXT NOT NULL,
       application_kind TEXT NOT NULL DEFAULT '',
       server_id INTEGER NOT NULL,
@@ -2380,6 +2390,9 @@ export async function getDeployDb() {
   if (!nginxInstanceColumns.includes('runtime_fingerprint')) {
     dbInstance.exec('ALTER TABLE nginx_instances ADD COLUMN runtime_fingerprint TEXT');
   }
+  if (!nginxInstanceColumns.includes('config_check_status')) {
+    dbInstance.exec("ALTER TABLE nginx_instances ADD COLUMN config_check_status TEXT NOT NULL DEFAULT ''");
+  }
   migrateLegacyNginxInstances(dbInstance);
   const recordColumns = getTableColumns(dbInstance, 'deploy_records');
   if (!recordColumns.includes('log_path')) {
@@ -2406,6 +2419,9 @@ export async function getDeployDb() {
   }
   if (!recordColumns.includes('backup_record_id')) {
     dbInstance.exec('ALTER TABLE deploy_records ADD COLUMN backup_record_id INTEGER');
+  }
+  if (!recordColumns.includes('target_snapshot_json')) {
+    dbInstance.exec('ALTER TABLE deploy_records ADD COLUMN target_snapshot_json TEXT');
   }
   if (!recordColumns.includes('error_summary')) {
     // #43 P2-2：失败根因（精简 JSON），发布记录列表直接展示
@@ -2632,14 +2648,14 @@ function getDuplicateTarget(db, payload, excludeId = 0) {
 
 /**
  * 校验前端部署目标的部署根目录是否已被同服务器下的其他前端目标占用。
- * 规范化后 deployRoot 相同的（不分项目、不分环境）一律拒绝。
+ * 同一路径一律拒绝，配置保存也会拒绝新增父子目录关系。
  * @param {DatabaseSync} db - 数据库实例
  * @param {Object} payload - 部署目标参数
  * @param {number} [excludeId=0] - 排除的目标 ID
  * @returns {void}
  * @throws {Error} 若已被占用抛出 409 冲突错误
  */
-function assertFrontendDeployRootAvailable(db, payload, excludeId = 0) {
+function assertFrontendDeployRootAvailable(db, payload, excludeId = 0, requireIndependentRoot = false) {
   if (payload.projectType === 'backend') return;
   const teamId = getRequestTeamId();
   const serverId = Number(payload.serverId);
@@ -2653,11 +2669,11 @@ function assertFrontendDeployRootAvailable(db, payload, excludeId = 0) {
 
   const sql = `
     SELECT id, project_name, deploy_root
-    FROM deploy_targets
-    WHERE team_id = ?
-      AND server_id = ?
-      AND (project_type != 'backend' OR project_type IS NULL)
-      ${excludeId ? 'AND id != ?' : ''}
+    FROM deploy_targets t
+    WHERE t.team_id = ? AND (t.project_type != 'backend' OR t.project_type IS NULL)
+      AND t.server_id IN (SELECT candidate.id FROM deploy_servers candidate JOIN deploy_servers selected ON selected.id = ?
+        WHERE LOWER(candidate.host) = LOWER(selected.host) AND candidate.port = selected.port)
+      ${excludeId ? 'AND t.id != ?' : ''}
   `;
   const queryParams = [teamId, serverId];
   if (excludeId) queryParams.push(Number(excludeId));
@@ -2670,7 +2686,9 @@ function assertFrontendDeployRootAvailable(db, payload, excludeId = 0) {
     } catch {
       rowNormalized = String(row.deploy_root || '').trim();
     }
-    if (rowNormalized === targetNormalized) {
+    const nested = requireIndependentRoot && rowNormalized &&
+      (rowNormalized.startsWith(`${targetNormalized}/`) || targetNormalized.startsWith(`${rowNormalized}/`));
+    if (rowNormalized === targetNormalized || nested) {
       const error = new Error(`当前服务器的部署根目录 ${targetNormalized} 已被项目「${row.project_name}」占用，请更换独立的部署根目录`);
       error.code = 'deploy_root_occupied';
       error.status = 409;
@@ -2680,6 +2698,23 @@ function assertFrontendDeployRootAvailable(db, payload, excludeId = 0) {
       };
       throw error;
     }
+  }
+  const backendRoots = db.prepare(`SELECT t.project_name, t.deploy_root
+    FROM deploy_targets t
+    JOIN deploy_servers candidate ON candidate.id = t.server_id
+    JOIN deploy_servers selected ON selected.id = ?
+    WHERE t.team_id = ? AND t.project_type = 'backend' AND t.id != ?
+      AND LOWER(candidate.host) = LOWER(selected.host) AND candidate.port = selected.port`)
+    .all(serverId, teamId, Number(excludeId));
+  const backendConflict = backendRoots.find((row) => {
+    const root = path.posix.normalize(row.deploy_root || '').replace(/\/+$/, '');
+    return root === targetNormalized || root.startsWith(`${targetNormalized}/`) || targetNormalized.startsWith(`${root}/`);
+  });
+  if (backendConflict) {
+    throw Object.assign(new Error(`部署目录与后端目标「${backendConflict.project_name}」冲突，请使用独立目录`), {
+      status: 409,
+      code: 'backend_deploy_root_conflict',
+    });
   }
 }
 
@@ -3383,6 +3418,7 @@ export async function updateNginxInstanceState(id, payload = {}) {
          package_variant = COALESCE(?, package_variant),
          status = COALESCE(?, status),
          status_output = COALESCE(?, status_output),
+         config_check_status = COALESCE(?, config_check_status),
          initialized_at = COALESCE(?, initialized_at),
          updated_at = ?
      WHERE id = ?`
@@ -3392,6 +3428,7 @@ export async function updateNginxInstanceState(id, payload = {}) {
     payload.packageVariant ?? null,
     payload.status ?? null,
     payload.statusOutput ?? null,
+    payload.configCheckStatus ?? null,
     payload.initializedAt ?? null,
     now(),
     Number(id)
@@ -3530,43 +3567,58 @@ export async function updateNginxRuntimeState(serverId, payload = {}) {
 /**
  * 删除服务器
  * @param {number} id - 服务器 ID
- * @param {{requireEmpty?: boolean}} options 安全删除选项
+ * @param {{requireEmpty?: boolean, cleanupNginx?: boolean}} options 安全删除选项
  * @returns {Promise<Object>} 删除结果
  */
 export async function deleteServer(id, options = {}) {
   const db = await getDeployDb();
   const serverId = Number(id);
   const teamId = getRequestTeamId();
-  const ownedServer = db.prepare('SELECT id FROM deploy_servers WHERE id = ? AND team_id = ?').get(serverId, teamId);
-  if (!ownedServer) return { deletedServers: 0, deletedTargets: 0, deletedInstances: 0, deletedRuntimes: 0, deletedRecords: 0 };
-  const targets = db.prepare('SELECT id FROM deploy_targets WHERE server_id = ?').all(serverId);
-  if (options.requireEmpty && targets.length) {
-    throw new Error(`服务器仍被 ${targets.length} 个部署目标引用，请先逐个删除目标`);
-  }
-  if (hasTable(db, 'deploy_pipeline_stages')) {
-    const boundPipelines = db
-      .prepare(
-        `SELECT DISTINCT p.name
-         FROM deploy_pipeline_stages s
-         INNER JOIN deploy_pipelines p ON p.id = s.pipeline_id
-         WHERE s.server_id = ? AND s.team_id = ?`
-      )
-      .all(serverId, teamId);
-    if (boundPipelines.length > 0) {
-      const names = boundPipelines.map((row) => `「${row.name}」`).join('、');
-      throw new Error(`该服务器正被发布编排 ${names} 引用，请先在「发布编排」中解除绑定或删除编排后再删除`);
-    }
-  }
-  const recordRows = db
-    .prepare(
-      `SELECT r.log_path
-       FROM deploy_records r
-       INNER JOIN deploy_targets t ON t.id = r.target_id
-       WHERE t.server_id = ?`
-    )
-    .all(serverId);
-  db.exec('BEGIN');
+  db.exec('BEGIN IMMEDIATE');
   try {
+    const ownedServer = db.prepare('SELECT id FROM deploy_servers WHERE id = ? AND team_id = ?').get(serverId, teamId);
+    if (!ownedServer) {
+      db.exec('COMMIT');
+      return { deletedServers: 0, deletedTargets: 0, deletedInstances: 0, deletedRuntimes: 0, deletedRecords: 0 };
+    }
+    const targets = db.prepare('SELECT id FROM deploy_targets WHERE server_id = ?').all(serverId);
+    if (options.requireEmpty && targets.length) {
+      throw Object.assign(new Error(`服务器仍被 ${targets.length} 个部署目标引用，请先迁移或删除这些目标`), { status: 409 });
+    }
+    if (options.requireEmpty) {
+      const instance = db.prepare('SELECT id FROM nginx_instances WHERE server_id = ? LIMIT 1').get(serverId);
+      const runtime = db.prepare('SELECT id FROM nginx_runtimes WHERE server_id = ? LIMIT 1').get(serverId);
+      const snapshot = db.prepare('SELECT id FROM nginx_config_snapshots WHERE server_id = ? LIMIT 1').get(serverId);
+      const backup = db.prepare('SELECT id FROM central_backup_settings WHERE server_id = ? LIMIT 1').get(serverId);
+      if (backup) {
+        throw Object.assign(new Error('服务器仍被中央灾备引用，请先在中央灾备中改绑或取消选择'), { status: 409 });
+      }
+      if ((instance || runtime || snapshot) && !options.cleanupNginx) {
+        throw Object.assign(new Error('服务器仍有 Nginx 实例或中央快照，需要明确确认清理'), { status: 409 });
+      }
+    }
+    if (hasTable(db, 'deploy_pipeline_stages')) {
+      const boundPipelines = db
+        .prepare(
+          `SELECT DISTINCT p.name
+           FROM deploy_pipeline_stages s
+           INNER JOIN deploy_pipelines p ON p.id = s.pipeline_id
+           WHERE s.server_id = ? AND s.team_id = ?`
+        )
+        .all(serverId, teamId);
+      if (boundPipelines.length > 0) {
+        const names = boundPipelines.map((row) => `「${row.name}」`).join('、');
+        throw new Error(`该服务器正被发布编排 ${names} 引用，请先在「发布编排」中解除绑定或删除编排后再删除`);
+      }
+    }
+    const recordRows = db
+      .prepare(
+        `SELECT r.log_path
+         FROM deploy_records r
+         INNER JOIN deploy_targets t ON t.id = r.target_id
+         WHERE t.server_id = ?`
+      )
+      .all(serverId);
     let deletedRecords = 0;
     for (const target of targets) {
       const recordResult = db.prepare('DELETE FROM deploy_records WHERE target_id = ?').run(Number(target.id));
@@ -3613,7 +3665,7 @@ export async function listTargets(query = {}) {
   const branch = String(query.branch || query.defaultBranch || '').trim();
   const serverId = Number(query.serverId || 0);
   let sql = `
-    SELECT t.*, b.*, s.name AS deploy_server_name,
+    SELECT t.*, b.*, t.created_at AS target_created_at, t.updated_at AS target_updated_at, s.name AS deploy_server_name,
            s.host AS deploy_server_host,
            e.name AS environment_name,
            e.nacos_server_addr AS environment_nacos_server_addr,
@@ -3634,8 +3686,8 @@ export async function listTargets(query = {}) {
     whereParts.push(`(${conditions.join(' OR ')})`);
   }
   if (projectKeyword) {
-    whereParts.push('(t.project_name LIKE ? OR t.project_path LIKE ? OR t.project_description LIKE ?)');
-    queryParams.push(`%${projectKeyword}%`, `%${projectKeyword}%`, `%${projectKeyword}%`);
+    whereParts.push('(t.project_name LIKE ? OR t.project_path LIKE ? OR t.project_description LIKE ? OR t.remark LIKE ?)');
+    queryParams.push(`%${projectKeyword}%`, `%${projectKeyword}%`, `%${projectKeyword}%`, `%${projectKeyword}%`);
   }
   if (branch) {
     whereParts.push('t.default_branch = ?');
@@ -3707,7 +3759,7 @@ export async function listPhysicalServerTargets(params = {}) {
     return [];
   }
 
-  const serverRows = db.prepare('SELECT id FROM deploy_servers WHERE host = ? AND port = ?').all(host, port);
+  const serverRows = db.prepare('SELECT id FROM deploy_servers WHERE LOWER(host) = LOWER(?) AND port = ?').all(host, port);
   const serverIds = serverRows.map((r) => Number(r.id)).filter(Boolean);
   if (!serverIds.length) return [];
 
@@ -3815,7 +3867,7 @@ export async function getTarget(id) {
   return mapTarget(
     db
       .prepare(
-        `SELECT t.*, b.*, s.name AS deploy_server_name,
+        `SELECT t.*, b.*, t.created_at AS target_created_at, t.updated_at AS target_updated_at, s.name AS deploy_server_name,
                 s.host AS deploy_server_host,
                 e.name AS environment_name,
                 e.nacos_server_addr AS environment_nacos_server_addr,
@@ -3871,7 +3923,7 @@ function validateBackendTargetBeforeWrite(db, payload) {
   const server = db.prepare('SELECT use_sudo, default_backend_root FROM deploy_servers WHERE id = ?').get(Number(payload.serverId)) || {};
   const backendRoot = String(server.default_backend_root || '').trim();
   if (!backendRoot) throw new Error('请先在服务器配置中设置后端项目根目录');
-  validateBackendDeployRoot(payload.deployRoot, backendRoot);
+  payload.deployRoot = validateBackendDeployRoot(payload.deployRoot, backendRoot);
   if (payload.serverJavaRuntimeId) {
     const runtime = db.prepare('SELECT server_id, home_path, java_version, major_version, status FROM server_java_runtimes WHERE id = ?').get(Number(payload.serverJavaRuntimeId));
     if (!runtime || Number(runtime.server_id) !== Number(payload.serverId)) throw new Error('服务器运行 JDK 不属于当前部署服务器');
@@ -3880,6 +3932,39 @@ function validateBackendTargetBeforeWrite(db, payload) {
     payload.runtimeJavaVersion = runtime.java_version || String(runtime.major_version || '');
   }
   normalizeBackendConfig(payload, { useSudo: Boolean(server.use_sudo) });
+}
+
+/** 后端目录有固定的运行文件，同机目标之间须保持目录隔离。 */
+function assertBackendDeployRootAvailable(db, payload, excludeTargetId = 0) {
+  const root = payload.deployRoot;
+  const candidates = db.prepare(`SELECT t.id, t.project_type, t.project_name, t.deploy_root
+    FROM deploy_targets t
+    JOIN deploy_servers candidate ON candidate.id = t.server_id
+    JOIN deploy_servers selected ON selected.id = ?
+    WHERE t.team_id = ? AND t.id != ?
+      AND LOWER(candidate.host) = LOWER(selected.host) AND candidate.port = selected.port`)
+    .all(Number(payload.serverId), getRequestTeamId(), Number(excludeTargetId));
+  const conflict = candidates.find((row) => {
+    const existing = path.posix.normalize(String(row.deploy_root || '')).replace(/\/+$/, '');
+    return existing === root || existing.startsWith(`${root}/`) || root.startsWith(`${existing}/`);
+  });
+  if (conflict) {
+    throw Object.assign(new Error(`后端部署目录与目标「${conflict.project_name}」冲突，请使用独立目录`), {
+      status: 409,
+      code: 'backend_deploy_root_conflict',
+    });
+  }
+}
+
+/** 在修改或删除目标前拒绝仍有活跃任务的配置写入。 */
+function assertTargetHasNoRunningTasks(db, targetId) {
+  const runningTask = db.prepare("SELECT id FROM deploy_tasks WHERE target_id = ? AND status IN ('queued', 'running') LIMIT 1").get(targetId);
+  const artifactJob = hasTable(db, 'artifact_jobs') && db
+    .prepare("SELECT id FROM artifact_jobs WHERE target_id = ? AND status IN ('uploading', 'queued', 'running') AND expires_at > ? LIMIT 1")
+    .get(targetId, now());
+  if (runningTask || artifactJob) {
+    throw Object.assign(new Error('部署目标仍有运行中的任务，请等待任务结束'), { status: 409, code: 'target_locked' });
+  }
 }
 
 /**
@@ -4014,8 +4099,27 @@ function normalizeOptionalRetentionInt(rawValue, { min, max, fallback = null }) 
  * @param {Object} payload - 部署目标参数
  * @returns {Promise<Object>} 创建后的部署目标
  */
-export async function createTarget(payload) {
+export async function createTarget(payload, { requireIndependentRoot = false } = {}) {
   const db = await getDeployDb();
+  const targetId = withTargetConfigTransaction(db, () => insertTarget(db, payload, requireIndependentRoot));
+  return getTarget(targetId);
+}
+
+/** 在同一个写事务中校验目录占用并保存目标配置。 */
+function withTargetConfigTransaction(db, change) {
+  getDeployLeaseSignal();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = change();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function insertTarget(db, payload, requireIndependentRoot) {
   if (!hasServer(db, payload.serverId)) {
     throw new Error('部署服务器不存在，请先新增独立服务器');
   }
@@ -4047,7 +4151,9 @@ export async function createTarget(payload) {
     try {
       safePayload.deployRoot = normalizeDeployRootPath(safePayload.deployRoot);
     } catch {}
-    assertFrontendDeployRootAvailable(db, safePayload, 0);
+    assertFrontendDeployRootAvailable(db, safePayload, 0, requireIndependentRoot);
+  } else {
+    assertBackendDeployRootAvailable(db, safePayload);
   }
   if (!isBackend && getDuplicateListenPortTarget(db, safePayload)) {
     throw new Error(`当前服务器已存在监听端口 ${safePayload.listenPort} 的托管站点，请更换端口`);
@@ -4083,7 +4189,7 @@ export async function createTarget(payload) {
       safePayload.projectDescription || '',
       safePayload.projectPath,
       safePayload.repositoryUrl,
-      safePayload.defaultBranch || 'dev',
+      safePayload.defaultBranch || '',
       safePayload.envName,
       nextApplicationKind,
       Number(safePayload.serverId),
@@ -4120,7 +4226,7 @@ export async function createTarget(payload) {
     );
   const targetId = Number(result.lastInsertRowid);
   upsertBackendTargetConfig(db, targetId, payload);
-  return getTarget(targetId);
+  return targetId;
 }
 
 /**
@@ -4129,11 +4235,23 @@ export async function createTarget(payload) {
  * @param {Object} payload - 更新参数
  * @returns {Promise<Object|null>} 更新后的部署目标
  */
-export async function updateTarget(id, payload) {
+export async function updateTarget(id, payload, { requireIndependentRoot = false } = {}) {
   const db = await getDeployDb();
+  const targetId = withTargetConfigTransaction(db, () => writeTargetConfig(db, id, payload, requireIndependentRoot));
+  return targetId ? getTarget(targetId) : null;
+}
+
+function writeTargetConfig(db, id, payload, requireIndependentRoot) {
   const teamId = getRequestTeamId();
-  const currentTargetRow = db.prepare('SELECT id, build_memory_mb, deploy_root, upload_strategy, backup_keep_count, backup_max_size_mb, backup_ttl_days, hashed_asset_dirs, cleanup_confirmed_fingerprint, cleanup_confirmed_at, cleanup_confirmed_by, cleanup_confirmed_scope, application_kind FROM deploy_targets WHERE id = ? AND team_id = ?').get(Number(id), teamId);
+  const currentTargetRow = db.prepare('SELECT id, updated_at, server_id, project_type, build_memory_mb, deploy_root, upload_strategy, backup_keep_count, backup_max_size_mb, backup_ttl_days, hashed_asset_dirs, cleanup_confirmed_fingerprint, cleanup_confirmed_at, cleanup_confirmed_by, cleanup_confirmed_scope, application_kind FROM deploy_targets WHERE id = ? AND team_id = ?').get(Number(id), teamId);
   if (!currentTargetRow) return null;
+  assertTargetHasNoRunningTasks(db, Number(id));
+  if (typeof payload.expectedUpdatedAt !== 'string' || !payload.expectedUpdatedAt.trim()) {
+    throw Object.assign(new Error('缺少部署目标配置版本，请刷新后重新编辑'), { status: 428, code: 'target_config_version_required' });
+  }
+  if (payload.expectedUpdatedAt !== currentTargetRow.updated_at) {
+    throw Object.assign(new Error('部署目标配置已被修改，请重新打开并核对后保存'), { status: 409, code: 'target_config_changed' });
+  }
   if (!hasServer(db, payload.serverId)) {
     throw new Error('部署服务器不存在，请先新增独立服务器');
   }
@@ -4157,7 +4275,15 @@ export async function updateTarget(id, payload) {
     try {
       safePayload.deployRoot = normalizeDeployRootPath(safePayload.deployRoot);
     } catch {}
-    assertFrontendDeployRootAvailable(db, safePayload, Number(id));
+    if (currentTargetRow.project_type === 'backend' || safePayload.deployRoot !== currentTargetRow.deploy_root ||
+      Number(safePayload.serverId) !== currentTargetRow.server_id) {
+      assertFrontendDeployRootAvailable(db, safePayload, Number(id), requireIndependentRoot);
+    }
+  } else {
+    const previousRoot = path.posix.normalize(currentTargetRow.deploy_root || '').replace(/\/+$/, '');
+    if (currentTargetRow.project_type !== 'backend' || safePayload.deployRoot !== previousRoot || Number(safePayload.serverId) !== currentTargetRow.server_id) {
+      assertBackendDeployRootAvailable(db, safePayload, Number(id));
+    }
   }
   if (!isBackend && getDuplicateListenPortTarget(db, safePayload, Number(id))) {
     throw new Error(`当前服务器已存在监听端口 ${safePayload.listenPort} 的托管站点，请更换端口`);
@@ -4208,7 +4334,8 @@ export async function updateTarget(id, payload) {
       ? normalizeHashedAssetDirsInput(payload.hashedAssetDirs)
       : (currentTargetRow.hashed_asset_dirs || ''));
 
-  db.prepare(
+  const nextUpdatedAt = new Date(Math.max(Date.now(), (Date.parse(currentTargetRow.updated_at) || 0) + 1)).toISOString();
+  const saved = db.prepare(
     `UPDATE deploy_targets
      SET project_id = ?, project_source = ?, project_name = ?, project_description = ?, project_path = ?, repository_url = ?, default_branch = ?, env_name = ?, application_kind = ?,
          server_id = ?, nginx_instance_id = ?, deploy_root = ?, nginx_conf_path = ?, nginx_site_managed = ?, listen_port = ?, server_name = ?,
@@ -4216,7 +4343,7 @@ export async function updateTarget(id, payload) {
          artifact_dir = ?, preserve_sub_dirs = ?, upload_strategy = ?, backup_keep_count = ?, backup_max_size_mb = ?, backup_ttl_days = ?, hashed_asset_dirs = ?, visit_url = ?, remark = ?, updated_at = ?,
          project_type = ?, jdk_id = ?, stop_command = ?, start_command = ?, health_check_url = ?,
          cleanup_confirmed_fingerprint = ?, cleanup_confirmed_at = ?, cleanup_confirmed_by = ?, cleanup_confirmed_scope = ?
-     WHERE id = ? AND team_id = ?`
+     WHERE id = ? AND team_id = ? AND updated_at = ?`
   ).run(
     Number(safePayload.projectId),
     safePayload.projectSource === 'gitlab' ? 'gitlab' : 'ops',
@@ -4224,7 +4351,7 @@ export async function updateTarget(id, payload) {
     safePayload.projectDescription || '',
     safePayload.projectPath,
     safePayload.repositoryUrl,
-    safePayload.defaultBranch || 'dev',
+    safePayload.defaultBranch || '',
     safePayload.envName,
     nextApplicationKind,
     Number(safePayload.serverId),
@@ -4248,7 +4375,7 @@ export async function updateTarget(id, payload) {
     nextHashedAssetDirs,
     safePayload.visitUrl || '',
     safePayload.remark || '',
-    now(),
+    nextUpdatedAt,
     payload.projectType || 'frontend',
     payload.jdkId ? Number(payload.jdkId) : null,
     payload.stopCommand || '',
@@ -4259,10 +4386,14 @@ export async function updateTarget(id, payload) {
     nextConfirmedBy,
     nextConfirmedScope,
     Number(id),
-    teamId
+    teamId,
+    payload.expectedUpdatedAt
   );
+  if (!saved.changes) {
+    throw Object.assign(new Error('部署目标配置已被修改，请重新打开并核对后保存'), { status: 409, code: 'target_config_changed' });
+  }
   upsertBackendTargetConfig(db, Number(id), payload);
-  return getTarget(id);
+  return Number(id);
 }
 
 /**
@@ -4374,20 +4505,16 @@ export async function updateTargetBuildPeakMb(targetId, buildPeakMb, options = {
 /**
  * 删除部署目标
  * @param {number} id - 部署目标 ID
- * @param {{rejectRunning?: boolean}} options 安全删除选项
  * @returns {Promise<Object>} 删除结果
  */
-export async function deleteTarget(id, options = {}) {
+export async function deleteTarget(id) {
   const db = await getDeployDb();
   const targetId = Number(id);
   const teamId = getRequestTeamId();
   if (!db.prepare('SELECT id FROM deploy_targets WHERE id = ? AND team_id = ?').get(targetId, teamId)) {
     return { deletedTargets: 0, deletedRecords: 0 };
   }
-  if (options.rejectRunning) {
-    const runningTask = db.prepare("SELECT id FROM deploy_tasks WHERE target_id = ? AND status IN ('queued', 'running') LIMIT 1").get(targetId);
-    if (runningTask) throw new Error('部署目标仍有运行中的发布或生成任务，无法删除');
-  }
+  assertTargetHasNoRunningTasks(db, targetId);
   if (hasTable(db, 'deploy_pipeline_stages')) {
     const boundPipelines = db
       .prepare(
@@ -4438,13 +4565,17 @@ export async function deleteTarget(id, options = {}) {
 export async function createRecord(payload) {
   const db = await getDeployDb();
   const ts = payload.startedAt || now();
+  const targetSnapshot = db.prepare(`SELECT t.project_description, t.project_path, t.repository_url, t.project_type,
+      t.server_id, s.name AS server_name, s.host AS server_host
+    FROM deploy_targets t LEFT JOIN deploy_servers s ON s.id = t.server_id
+    WHERE t.id = ? AND t.team_id = ?`).get(Number(payload.targetId), getRequestTeamId());
   const result = db
     .prepare(
       `INSERT INTO deploy_records
        (target_id, project_id, project_name, env_name, branch, commit_sha, commit_message, commit_author, status, release_path, backup_path,
         action, source_record_id, restored_record_id, backup_record_id, promotion_pipeline_id, promotion_from_record_id, promotion_from_target_id, promotion_mode,
-        logs, log_path, operator, started_at, finished_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        logs, log_path, operator, started_at, finished_at, created_at, target_snapshot_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       Number(payload.targetId),
@@ -4471,7 +4602,8 @@ export async function createRecord(payload) {
       payload.operator || '',
       ts,
       payload.finishedAt || '',
-      ts
+      ts,
+      targetSnapshot ? JSON.stringify(targetSnapshot) : null
     );
   const recordId = Number(result.lastInsertRowid);
   const logPath = await writeRecordLogs(recordId, payload.logs || []);
@@ -4497,6 +4629,7 @@ export async function updateRecord(id, patch) {
   const commitChanged = patch.commitSha !== undefined && String(patch.commitSha || '') !== String(current.commitSha || '');
   /** #43 P2-2：以 failed 结束且带日志时落库失败根因；状态不是 failed 时清空 */
   const nextStatus = patch.status ?? current.status;
+  if (nextStatus === 'success') getDeployLeaseSignal();
   let nextErrorSummary = current.errorSummary || null;
   if (nextStatus !== 'failed') nextErrorSummary = null;
   else if (patch.logs) nextErrorSummary = summarizeFailedRecordLogs(patch.logs) || nextErrorSummary;
@@ -4834,15 +4967,15 @@ export async function listRecords(query = {}) {
     const projectPath = String(query.projectPath || '').trim();
     const projectName = String(query.projectName || '').trim();
     if (projectId) {
-      conditions.push('r.project_id = ?', 't.project_id = ?');
+      conditions.push('r.project_id = ?', '(r.target_snapshot_json IS NULL AND t.project_id = ?)');
       params.push(projectId, projectId);
     }
     if (projectPath) {
-      conditions.push('t.project_path = ?');
+      conditions.push("COALESCE(json_extract(r.target_snapshot_json, '$.project_path'), t.project_path) = ?");
       params.push(projectPath);
     }
     if (projectName) {
-      conditions.push('r.project_name = ?', 't.project_name = ?');
+      conditions.push('r.project_name = ?', '(r.target_snapshot_json IS NULL AND t.project_name = ?)');
       params.push(projectName, projectName);
     }
     if (conditions.length) {
@@ -4852,13 +4985,13 @@ export async function listRecords(query = {}) {
   }
   const serverId = Number(query.serverId || 0);
   if (serverId) {
-    whereParts.push('t.server_id = ?');
+    whereParts.push("COALESCE(json_extract(r.target_snapshot_json, '$.server_id'), t.server_id) = ?");
     params.push(serverId);
     countNeedsTargetJoin = true;
   }
   const projectType = String(query.projectType || '').trim();
   if (projectType === 'frontend' || projectType === 'backend') {
-    whereParts.push('t.project_type = ?');
+    whereParts.push("COALESCE(json_extract(r.target_snapshot_json, '$.project_type'), t.project_type) = ?");
     params.push(projectType);
     countNeedsTargetJoin = true;
   }
@@ -5595,6 +5728,7 @@ export async function activateBackendRelease(releaseId) {
   const db = await getDeployDb();
   const release = await getBackendRelease(releaseId);
   if (!release) return null;
+  getDeployLeaseSignal();
   db.exec('BEGIN');
   try {
     db.prepare("UPDATE backend_releases SET is_current = 0, status = CASE WHEN status = 'active' THEN 'inactive' ELSE status END WHERE target_id = ?").run(release.targetId);

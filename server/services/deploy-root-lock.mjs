@@ -6,6 +6,72 @@
  */
 
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DEPLOY_LEASE_TTL_MS, getDeployLeaseSignal, keepDeployLeaseAlive } from './deploy-lease-heartbeat.mjs';
+import { execSsh, shellQuote, withSsh } from './ssh-service.mjs';
+
+/** 在首次远程写入前比较前后端运行目录及其祖先的真实目录身份。 */
+export async function assertPhysicalBackendRootIsolation(conn, target, useSudo, signal) {
+  const candidates = await listRootCandidates(target);
+  return assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, signal);
+}
+
+async function listRootCandidates(target, teamId) {
+  const { listPhysicalServerTargets } = await import('./deploy-store.mjs');
+  return (await listPhysicalServerTargets({ serverId: target.serverId })).filter((other) =>
+    other.id !== Number(target.id) && String(other.deployRoot || '').startsWith('/') &&
+    (teamId ? other.teamId === teamId : target.projectType === 'backend' || other.projectType === 'backend'));
+}
+
+/** 在同一服务器的保存流程中串行校验和写入目标配置。 */
+export async function withVerifiedDeployRoot(server, target, teamId, useSudo, save, sshRunner = withSsh) {
+  return withHostWriteLease(server, 'target-config', async () => {
+    const candidates = await listRootCandidates(target, teamId);
+    if (candidates.length) {
+      await sshRunner(server, (conn) => assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo), { persist: false });
+    }
+    getDeployLeaseSignal();
+    return save();
+  });
+}
+
+async function assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, signal) {
+  if (!candidates.length) return;
+  const script = [
+    'physical() { p="$1"; suffix=; while [ ! -d "$p" ] && [ "$p" != / ]; do',
+    '  [ ! -e "$p" ] && [ ! -L "$p" ] || return 1; suffix="/${p##*/}$suffix"; p="${p%/*}"; [ -n "$p" ] || p=/;',
+    'done; real=$(cd -P -- "$p" && pwd -P) || return 1; printf "%s%s" "${real%/}" "$suffix"; }',
+    'fold() { printf "%s" "$1" | LC_ALL=C tr "[:upper:]" "[:lower:]"; }',
+    'ignores_case() { p="$1"; while [ ! -d "$p" ] && [ "$p" != / ]; do p="${p%/*}"; [ -n "$p" ] || p=/; done;',
+    '  [ "$p" != / ] || return 1; name=${p##*/}; alt=$(fold "$name");',
+    '  [ "$alt" != "$name" ] || alt=$(printf "%s" "$name" | LC_ALL=C tr "[:lower:]" "[:upper:]");',
+    '  [ "$alt" != "$name" ] && [ "$p" -ef "${p%/*}/$alt" ]; }',
+    'contains() { base="$1"; item="$2"; while :; do',
+    '  if [ "$base" = "$item" ] || { [ -d "$base" ] && [ -d "$item" ] && [ "$base" -ef "$item" ]; }; then return 0; fi;',
+    '  if [ "$(fold "$base")" = "$(fold "$item")" ] && ignores_case "$item"; then return 0; fi;',
+    '  [ "$item" != / ] || return 1; item="${item%/*}"; [ -n "$item" ] || item=/;',
+    'done; }',
+    'current=$(physical "$1") || exit 2; current=${current:-/}; shift; i=0;',
+    'for item do other=$(physical "$item") || exit 2; other=${other:-/};',
+    '  if contains "$current" "$other" || contains "$other" "$current"; then printf "%s\\n" "$i"; exit 0; fi; i=$((i + 1));',
+    'done; exit 0',
+  ].join('\n');
+  const args = [target.deployRoot, ...candidates.map((other) => other.deployRoot)]
+    .map((root) => normalizeLockRootPath(root));
+  const result = await execSsh(conn, `${useSudo ? 'sudo -n ' : ''}sh -c ${shellQuote(script)} sh ${args.map(shellQuote).join(' ')}`, {
+    label: '检查实际部署目录', signal, timeoutMs: 15_000,
+  });
+  const output = result.stdout.trim();
+  if (!/^\d+$/.test(output)) return;
+  const other = candidates[Number(output)];
+  if (other) {
+    const backendConflict = target.projectType === 'backend' || other.projectType === 'backend';
+    throw Object.assign(new Error('实际部署目录与同服务器的其他目标重叠，请选择独立目录'), {
+      status: 409, code: backendConflict ? 'backend_deploy_root_conflict' : 'deploy_root_occupied',
+      details: { occupiedTargetId: other.id },
+    });
+  }
+}
 
 /** @type {Array<{key: string, serverKey: string, root: string, owner: Object, released: boolean}>} */
 const activeHolders = [];
@@ -78,6 +144,52 @@ export function buildDeployRootLockKey(server, lockRoot) {
     : `server#${Number(server?.serverId ?? server?.id ?? 0)}`;
   const root = normalizeLockRootPath(lockRoot);
   return `${serverKey}|${root}`;
+}
+
+/** 同一物理服务器上的 Nginx 校验、配置切换和故障恢复按顺序执行。 */
+export async function withNginxConfigWriteLock(server, operation) {
+  return withHostWriteLease(server, 'nginx', operation);
+}
+
+async function withHostWriteLease(server, scope, operation) {
+  const key = `${scope}:${buildDeployRootLockKey(server, '/')}`;
+  const release = await acquireDeployRootLock(key);
+  let db;
+  const owner = randomUUID();
+  let heldLease = false;
+  let heartbeat;
+  try {
+    const { getDeployDb } = await import('./deploy-store.mjs');
+    db = await getDeployDb();
+    db.exec(`CREATE TABLE IF NOT EXISTS nginx_write_locks (
+      lock_key TEXT PRIMARY KEY,
+      owner TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    )`);
+    const now = Date.now();
+    const result = db.prepare(`INSERT INTO nginx_write_locks (lock_key, owner, expires_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(lock_key) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+      WHERE nginx_write_locks.expires_at <= ?`)
+      .run(key, owner, now + DEPLOY_LEASE_TTL_MS, now);
+    if (!result.changes) {
+      const nginx = scope === 'nginx';
+      throw Object.assign(new Error(nginx ? '服务器上的 Nginx 正在应用另一项配置，请稍后重试' : '服务器上正在保存另一个部署目标，请稍后重试'),
+        { status: 409, code: nginx ? 'NGINX_INSTANCE_BUSY' : 'target_config_busy' });
+    }
+    heldLease = true;
+    const renew = db.prepare('UPDATE nginx_write_locks SET expires_at = ? WHERE lock_key = ? AND owner = ? AND expires_at > ?');
+    heartbeat = keepDeployLeaseAlive((time) => renew.run(time + DEPLOY_LEASE_TTL_MS, key, owner, time),
+      { expiresAt: now + DEPLOY_LEASE_TTL_MS });
+    return await heartbeat.run(operation);
+  } finally {
+    heartbeat?.stop();
+    if (heldLease) {
+      try { db.prepare('DELETE FROM nginx_write_locks WHERE lock_key = ? AND owner = ?').run(key, owner); }
+      catch (error) { console.warn('[nginx] 无法释放配置写入租约：', error.message); }
+    }
+    release();
+  }
 }
 
 /**

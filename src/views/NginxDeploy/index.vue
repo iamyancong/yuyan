@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import '@yss-ui/components/dist/style.css';
 import { useYssVxeUI } from '@/composables/useYssVxeUI';
 import NginxDeployWorkspace from './components/NginxDeployWorkspace/index.vue';
@@ -54,6 +55,7 @@ const setProjectType = (type: DeployProjectType) => {
 };
 
 const project = useNginxDeployProjectContext();
+const route = useRoute();
 const {
   authState,
   userName,
@@ -154,10 +156,19 @@ const lifecycleState = useNginxDeployLifecycle({
     pipelineState.clearPipelineData,
     recordState.clearRecordData,
     progressState.clearProgressData,
+    openApiState.clearOpenApiData,
+    promotionState.clearPromotionData,
   ],
 });
 
 refreshActiveTabDelegate = lifecycleState.refreshActiveTab;
+
+watch([() => project.projectId, () => project.projectPath], () => {
+  lifecycleState.clearTabCache();
+  if (route.path === '/deploy' && isLoggedIn.value && lifecycleState.activeTabKey.value === 'records') {
+    void refreshActiveTab({ force: true, resetRecordsPage: true });
+  }
+});
 
 const { serverActionConfig, targetActionConfig, recordActionConfig } = useNginxDeployActions({
   centralUnavailable: computed(() => lifecycleState.centralUnavailable.value || progressState.resultUnconfirmed.value),
@@ -179,6 +190,7 @@ const { serverActionConfig, targetActionConfig, recordActionConfig } = useNginxD
   syncTargetSite: targetState.syncTargetSite,
   deleteTarget: targetState.deleteTarget,
   getTargetRuntimeSnapshot: targetState.getTargetRuntimeSnapshot,
+  confirmedRuntimeTargetIds: targetState.confirmedRuntimeTargetIds,
   openRecordLogs: recordState.openRecordLogs,
   openRollbackConfirm: progressState.openRollbackConfirm,
   runRollback: progressState.runRollback,
@@ -222,6 +234,7 @@ provideNginxDeployContext({
   openRemoteFsBrowse: serverState.openRemoteFsBrowse,
 
   targetRuntimeSnapshots: targetState.targetRuntimeSnapshots,
+  confirmedRuntimeTargetIds: targetState.confirmedRuntimeTargetIds,
   setTargetRuntimeSnapshot: targetState.setTargetRuntimeSnapshot,
   clearTargetRuntimeSnapshot: targetState.clearTargetRuntimeSnapshot,
 });

@@ -323,7 +323,7 @@ test('listRemoteBackups / readRemoteBackup: 端到端只读同目录备份，拒
   await assert.rejects(() => readRemoteBackup(conn, { confPath, name: 'nginx.conf.bak.20261112083009' }), (error) => error.statusCode === 404);
 }));
 
-test('buildPruneByCountCommand timestampSuffixOnly: 只清理 .bak.<14 位数字>，外部命名备份不计数不删除', withTmpDir(async (dir) => {
+test('buildPruneByCountCommand timestampSuffixOnly: 兼容两种平台时间戳，外部命名备份不计数不删除', withTmpDir(async (dir) => {
   for (let i = 1; i <= 12; i += 1) {
     fs.writeFileSync(path.join(dir, `nginx.conf.bak.202611120000${String(i).padStart(2, '0')}`), String(i));
   }
@@ -335,7 +335,7 @@ test('buildPruneByCountCommand timestampSuffixOnly: 只清理 .bak.<14 位数字
   const result = await runLocal(command);
   assert.equal(result.code, 0, result.stderr);
   const left = fs.readdirSync(dir).sort();
-  assert.equal(left.filter((n) => /\.bak\.\d{14}$/.test(n)).length, 10);
+  assert.equal(left.filter((n) => /\.bak\.\d{14}(?:\d{9})?$/.test(n)).length, 10);
   assert.equal(left.includes('nginx.conf.bak.20261112000001'), false);
   assert.equal(left.includes('nginx.conf.bak.20261112000002'), false);
   assert.equal(left.includes('nginx.conf.bak.20261112000012'), true);
@@ -374,7 +374,7 @@ test('performNginxConfigSave: nginx -t 失败时还原并返回 stage=test / rol
       assert.equal(error.details.stage, 'test');
       assert.equal(error.details.rolledBack, true);
       assert.match(error.message, /unexpected end of file/);
-      assert.match(error.details.backupPath, /nginx\.conf\.bak\.\d{14}$/);
+      assert.match(error.details.backupPath, /nginx\.conf\.bak\.\d{23}$/);
       return true;
     }
   );
@@ -417,7 +417,7 @@ test('performNginxConfigSave: 回滚本身失败时 rolledBack=false 并带备�
       assert.equal(error.details.stage, 'reload');
       assert.equal(error.details.rolledBack, false);
       assert.match(error.details.rollbackError, /Read-only/);
-      assert.match(error.details.backupPath, /\.bak\.\d{14}$/);
+      assert.match(error.details.backupPath, /\.bak\.\d{23}$/);
       return true;
     }
   );

@@ -47,6 +47,7 @@ import {
 import {
   getCentralBackupStatus,
   runCentralBackup,
+  startCentralBackup,
   updateCentralBackupSettings,
 } from '../services/central-backup-service.mjs';
 import {
@@ -57,6 +58,7 @@ import {
 
 import {
   patrolNginxConfigSnapshots,
+  startNginxConfigPatrol,
 } from '../services/nginx-config-snapshot-service.mjs';
 import { getDeployTaskReconciliation } from '../services/deploy-task-reconciliation.mjs';
 import fs from 'node:fs/promises';
@@ -88,6 +90,7 @@ import {
   resolveNginxPaths,
 } from '../services/deploy-service.mjs';
 import { withSsh } from '../services/ssh-service.mjs';
+import { withVerifiedDeployRoot } from '../services/deploy-root-lock.mjs';
 import { getTestHooks, __setTestHooks, __resetTestHooks } from '../services/test-hooks.mjs';
 
 export { __setTestHooks, __resetTestHooks };
@@ -171,7 +174,7 @@ import {
   updateServerWithVerification,
 } from '../services/server-connection-service.mjs';
 import { getSshFailureEventExtra, isSshConnectionError } from '../services/ssh-errors.mjs';
-import { getRequestContext, getRequestTeamId } from '../services/request-context.mjs';
+import { getRequestContext, getRequestTeamId, isDeployWorkspaceAdmin } from '../services/request-context.mjs';
 import { acquireTargetLease } from '../services/central-deploy-guard.mjs';
 import { getBackendStatusCacheStats, invalidateBackendStatus } from '../services/backend-status-cache.mjs';
 import { getCommitMetaHydrationStats } from '../services/commit-meta-service.mjs';
@@ -258,21 +261,18 @@ async function createDeployTask(targetId, action, body = {}) {
   const startedAt = new Date().toISOString();
   const context = getRequestContext();
   const teamId = getRequestTeamId();
-  const releaseTargetLease = !context?.legacy
-    ? await acquireTargetLease(context, Number(targetId))
-    : null;
+  const controller = new AbortController();
+  const releaseTargetLease = await acquireTargetLease(context, Number(targetId), { onLost: (error) => controller.abort(error) });
   let persistent;
-  try {
-    persistent = await createPersistentDeployTask({ targetId, action, operator, startedAt });
-  } catch (error) {
-    releaseTargetLease?.();
-    throw error;
-  }
-  let targetInfo = null;
+  let targetInfo;
   try {
     targetInfo = await getTarget(Number(targetId));
+    if (!targetInfo) throw Object.assign(new Error('部署目标不存在'), { status: 404 });
+    releaseTargetLease.assertCurrent?.();
+    persistent = await createPersistentDeployTask({ targetId, action, operator, startedAt });
   } catch (error) {
-    console.warn(`[Deploy] 获取部署目标 #${targetId} 信息失败，嵌套互斥将无法识别该任务路径：${error.message || error}`);
+    releaseTargetLease();
+    throw error;
   }
   return {
     targetId: Number(targetId),
@@ -280,11 +280,12 @@ async function createDeployTask(targetId, action, body = {}) {
     deployRoot: targetInfo?.deployRoot,
     projectName: targetInfo?.projectName,
     teamId,
+    actorUserId: context.userId,
     action,
     operator,
     startedAt,
     persistentId: persistent.id,
-    controller: new AbortController(),
+    controller,
     events: [],
     subscribers: new Set(),
     currentStage: 'validate',
@@ -543,7 +544,14 @@ export async function cleanupAndRespondScheduleError(task, error, res) {
 function startDeployTask(task, runner, emit) {
   publishDeployEvent({ teamId: task.teamId, domains: ['runtime'], targetIds: [task.targetId] });
   const bypassQueue = isLightweightDeployAction(task.action);
-  return deployTaskScheduler.scheduleTask(task, runner, {
+  const guardedRunner = task.releaseTargetLease?.run
+    ? () => task.releaseTargetLease.run(async () => {
+        const result = await runner();
+        task.releaseTargetLease.assertCurrent();
+        return result;
+      })
+    : runner;
+  return deployTaskScheduler.scheduleTask(task, guardedRunner, {
     bypassQueue,
     onQueued(queuedTask, position, stats) {
       const etaMinutes = estimateQueueWaitMinutes(position, stats.maxConcurrent);
@@ -1031,7 +1039,10 @@ export async function handleUpdateServer(req, res) {
  */
 export async function handleDeleteServer(req, res) {
   try {
-    const result = await deleteServer(Number(req.params.id), { requireEmpty: String(req.query?.requireEmpty || '') === '1' });
+    const result = await deleteServer(Number(req.params.id), {
+      requireEmpty: true,
+      cleanupNginx: req.query?.cleanupNginx === '1',
+    });
     invalidateDeployRootScanCache(Number(req.params.id));
     res.json({ success: true, data: result });
   } catch (error) {
@@ -1647,12 +1658,28 @@ export async function handleDeployEvents(req, res) {
 /**
  * 创建部署目标
  */
+async function saveWithVerifiedTargetRoot(payload, current, save) {
+  const previousRoot = normalizePosixAbsPath(current?.deployRoot || '');
+  const nextRoot = normalizePosixAbsPath(payload.deployRoot);
+  if (current && previousRoot === nextRoot &&
+    Number(current.serverId) === Number(payload.serverId) && current.projectType === (payload.projectType || 'frontend')) return save();
+  const server = await getServerWithCredential(Number(payload.serverId));
+  if (!server) throw new Error('部署服务器不存在，请先新增独立服务器');
+  const backend = payload.projectType === 'backend';
+  const instance = backend ? null : await getNginxInstance(Number(payload.nginxInstanceId));
+  const useSudo = Boolean(instance?.useSudo ?? server.useSudo);
+  const target = { id: current?.id, projectType: backend ? 'backend' : 'frontend', serverId: server.id, deployRoot: nextRoot };
+  return withVerifiedDeployRoot(server, target, getRequestTeamId(), useSudo, save, getTestHooks()?.withSsh);
+}
+
 export async function handleCreateTarget(req, res) {
   try {
     await validateTargetPayload(req.body);
     const isBackend = req.body.projectType === 'backend';
-    const created = await createTarget({
+    const created = await saveWithVerifiedTargetRoot(req.body, null, () => createTarget({
       ...req.body,
+      managedByPipelineId: null,
+      originTargetId: null,
       projectSource: req.body.projectSource === 'gitlab' ? 'gitlab' : 'ops',
       envName: req.body.envName || '测试',
       installCommand: normalizeCommandText(req.body.installCommand) || (isBackend ? '' : 'pnpm install'),
@@ -1668,7 +1695,7 @@ export async function handleCreateTarget(req, res) {
       serverName: req.body.serverName || '_',
       enableNginxTest: Boolean(req.body.enableNginxTest),
       enableNginxReload: Boolean(req.body.enableNginxReload),
-    });
+    }, { requireIndependentRoot: true }));
     publishDeployEvent({ teamId: getRequestTeamId(), domains: ['targets'], targetIds: [created.id] });
     res.json({
       success: true,
@@ -1683,15 +1710,25 @@ export async function handleCreateTarget(req, res) {
  * 更新部署目标
  */
 export async function handleUpdateTarget(req, res) {
+  let releaseTargetLease;
   try {
     await validateTargetPayload(req.body);
     const targetId = Number(req.params.id);
+    releaseTargetLease = await acquireTargetLease(getRequestContext(), targetId);
+    const current = await getTarget(targetId);
+    if (!current) return sendError(res, new Error('部署目标不存在'), 404);
+    if (!String(req.body.expectedUpdatedAt || '').trim()) {
+      return sendError(res, Object.assign(new Error('缺少部署目标配置版本，请刷新后重新编辑'), { code: 'target_config_version_required' }), 428);
+    }
+    if (req.body.expectedUpdatedAt !== current.updatedAt) {
+      return sendError(res, Object.assign(new Error('部署目标配置已被修改，请重新打开并核对后保存'), { code: 'target_config_changed' }), 409);
+    }
     const prevContext = await getTargetContext(targetId).catch(() => null);
     const isBackend = req.body.projectType === 'backend';
-    const target = await updateTarget(targetId, {
+    const save = () => saveWithVerifiedTargetRoot(req.body, current, () => updateTarget(targetId, {
       ...req.body,
       projectSource: req.body.projectSource === 'gitlab' ? 'gitlab' : 'ops',
-      envName: req.body.envName || '测试',
+      envName: req.body.envName || prevContext?.target?.envName || '测试',
       installCommand: normalizeCommandText(req.body.installCommand) || (isBackend ? '' : 'pnpm install'),
       buildCommand: normalizeCommandText(req.body.buildCommand) || (isBackend ? '' : 'pnpm build'),
       buildMemoryMb:
@@ -1705,7 +1742,8 @@ export async function handleUpdateTarget(req, res) {
       serverName: req.body.serverName || '_',
       enableNginxTest: Boolean(req.body.enableNginxTest),
       enableNginxReload: Boolean(req.body.enableNginxReload),
-    });
+    }, { requireIndependentRoot: true }));
+    const target = await (releaseTargetLease.run ? releaseTargetLease.run(save) : save());
     if (!target) return sendError(res, new Error('部署目标不存在'), 404);
     // 异步维护远端备份状态：修改路径/服务器时标记旧目录退役；修改保留策略时同步 target.json
     if (prevContext?.target && prevContext.target.projectType !== 'backend') {
@@ -1745,6 +1783,8 @@ export async function handleUpdateTarget(req, res) {
     res.json({ success: true, data: target });
   } catch (error) {
     sendError(res, error, 400);
+  } finally {
+    releaseTargetLease?.();
   }
 }
 
@@ -1752,10 +1792,12 @@ export async function handleUpdateTarget(req, res) {
  * 删除部署目标
  */
 export async function handleDeleteTarget(req, res) {
+  let releaseTargetLease;
   try {
     const targetId = Number(req.params.id);
+    releaseTargetLease = await acquireTargetLease(getRequestContext(), targetId);
     const prevContext = await getTargetContext(targetId).catch(() => null);
-    const result = await deleteTarget(targetId, { rejectRunning: String(req.query?.safe || '') === '1' });
+    const result = await deleteTarget(targetId);
     if (result?.deletedTargets > 0 && prevContext?.target && prevContext.target.projectType !== 'backend') {
       scheduleRetireTargetBackupState(prevContext, { reason: 'target-deleted' });
     }
@@ -1764,6 +1806,8 @@ export async function handleDeleteTarget(req, res) {
     res.json({ success: true, data: result });
   } catch (error) {
     sendError(res, error);
+  } finally {
+    releaseTargetLease?.();
   }
 }
 
@@ -2072,7 +2116,7 @@ export async function handleDeployTarget(req, res) {
   const runningTask = deployTasksByTargetId.get(targetId);
   const streamMode = isStreamRequest(req);
   if (runningTask) {
-    if (runningTask.action !== 'deploy') {
+    if (runningTask.action !== 'deploy' || req.body?.requireNewTask === true) {
       sendDeployTargetBusy(res, runningTask, 'deploy');
       return;
     }
@@ -2258,9 +2302,21 @@ export async function handleGetTargetDeployProgress(req, res) {
  */
 export async function handleStopDeployTarget(req, res) {
   const targetId = Number(req.params.id);
+  const context = getRequestContext();
   const task = deployTasksByTargetId.get(targetId);
-  if (!task) {
+  if (!task || task.teamId !== getRequestTeamId()) {
     sendError(res, new Error('该部署目标当前没有运行中的发布任务'), 404);
+    return;
+  }
+  const expectedTaskId = Number(req.body?.taskId);
+  if (!Number.isSafeInteger(expectedTaskId) || expectedTaskId !== task.persistentId) {
+    sendError(res, Object.assign(new Error('正在查看的任务已结束或已切换，请刷新任务状态'), { code: 'target_task_changed' }), 409);
+    return;
+  }
+  const isOwner = Boolean(task.actorUserId && task.actorUserId === context.userId);
+  const isWorkspaceAdmin = isDeployWorkspaceAdmin(context);
+  if (!isOwner && !isWorkspaceAdmin && !(await resolveSystemAdminAccess(req)).isSystemAdmin) {
+    sendError(res, new Error('仅任务发起人、工作区管理员或系统管理员可以停止该任务'), 403);
     return;
   }
   const isQueued = Boolean(task.queued || task.currentStage === 'queued');
@@ -2272,17 +2328,13 @@ export async function handleStopDeployTarget(req, res) {
     sendError(res, new Error('上传产物后不可停止当前发布任务'), 400);
     return;
   }
-  const operator = String(req.body?.operator || '').trim();
-  const role = String(req.body?.role || '').trim();
-  const isOwner = Boolean(operator && task.operator && (operator === task.operator || task.operator === '未知操作人'));
-  const isAdmin = role === 'admin';
-  if (task.operator && task.operator !== '未知操作人' && !isOwner && !isAdmin) {
-    sendError(res, new Error(`无权停止该任务：当前任务由「${task.operator}」发起，仅本人或管理员(admin)可执行强制停止`), 403);
+  if (deployTasksByTargetId.get(targetId) !== task || task.completed) {
+    sendError(res, Object.assign(new Error('正在查看的任务已结束，请刷新任务状态'), { code: 'target_task_changed' }), 409);
     return;
   }
-  const stopReason = !isOwner && isAdmin
-    ? `管理员「${operator || 'admin'}」已强制停止该发布任务`
-    : '用户已停止发布任务';
+  const stopReason = isOwner ? '用户已停止发布任务' : isWorkspaceAdmin
+    ? '工作区管理员已停止发布任务'
+    : '系统管理员已停止发布任务';
   task.controller.abort(new DeployStoppedError(stopReason));
   res.json({ success: true, data: serializeDeployTask(task) });
 }
@@ -3240,7 +3292,15 @@ export async function handleListServerFsEntries(req, res) {
     if (!serverId) throw new Error('无效的服务器 ID');
     const targetPath = req.query.path ? String(req.query.path) : undefined;
     const limit = req.query.limit ? Number(req.query.limit) : undefined;
-    const data = await listRemoteFsDirectory(serverId, targetPath, { limit });
+    const data = await listRemoteFsDirectory(serverId, targetPath, {
+      limit,
+      offset: req.query.offset,
+      keyword: req.query.keyword,
+      includeHidden: req.query.includeHidden !== 'false',
+      directoryOnly: req.query.directoryOnly === 'true',
+      sortField: req.query.sortField,
+      sortAsc: req.query.sortAsc !== 'false',
+    });
     res.json({ success: true, data });
   } catch (error) {
     sendError(res, error, 400);
@@ -3700,6 +3760,13 @@ export async function handleUpdateCentralBackupSettings(req, res) {
 export async function handleRunCentralBackup(req, res) {
   try {
     const operator = resolveGovernanceOperator(req);
+    if (req.query?.background === '1') {
+      const { runId, completion } = startCentralBackup({ trigger: 'manual', operator });
+      void completion.catch((error) => {
+        console.warn('[central-backup] 后台备份结束：', error?.code || 'backup_failed');
+      });
+      return res.status(202).json({ success: true, data: { runId } });
+    }
     const data = await runCentralBackup({ trigger: 'manual', operator });
     res.json({ success: true, data });
   } catch (error) {
@@ -3710,8 +3777,15 @@ export async function handleRunCentralBackup(req, res) {
 /**
  * 手动触发一次纳管 Nginx 配置与证书到期巡检。
  */
-export async function handleRunNginxConfigPatrol(_req, res) {
+export async function handleRunNginxConfigPatrol(req, res) {
   try {
+    if (req.query?.background === '1') {
+      const { runId, completion } = startNginxConfigPatrol();
+      void completion.catch(() => {
+        console.warn('[central-backup] 后台巡检未能写入摘要');
+      });
+      return res.status(202).json({ success: true, data: { runId } });
+    }
     const data = await patrolNginxConfigSnapshots();
     res.json({ success: true, data });
   } catch (error) {

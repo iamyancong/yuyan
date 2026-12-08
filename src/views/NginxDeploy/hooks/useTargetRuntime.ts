@@ -1,4 +1,4 @@
-import { onActivated, onDeactivated, onMounted, onUnmounted, ref, type Ref } from 'vue';
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowRef, type Ref } from 'vue';
 import message from 'ant-design-vue/es/message';
 import { getAgentReconnectDelay } from '@/api/agentStream';
 import {
@@ -43,6 +43,7 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
   const targetRuntimeSnapshots = ref<Record<number, DeployProgressSnapshot>>({});
   /** 是否正在加载运行态快照。 */
   const targetRuntimeLoading = ref(false);
+  const confirmedRuntimeTargetIds = shallowRef<ReadonlySet<number>>(new Set());
 
   let runtimeRefreshSequence = 0;
   let targetRuntimeTimer: number | null = null;
@@ -77,6 +78,10 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
   /** 将快照数组过滤为当前可见目标的运行态字典（内容未变时跳过赋值，避免整表无效重算）。 */
   const applySnapshotList = (items: DeployProgressSnapshot[], targetList: DeployTarget[] = targets.value) => {
     const visibleTargetIds = new Set(targetList.map((target) => target.id));
+    const confirmed = confirmedRuntimeTargetIds.value;
+    if (confirmed.size !== visibleTargetIds.size || [...visibleTargetIds].some((id) => !confirmed.has(id))) {
+      confirmedRuntimeTargetIds.value = visibleTargetIds;
+    }
     const nextMap = items.reduce<Record<number, DeployProgressSnapshot>>((snapshotMap, snapshot) => {
       if (snapshot.running && visibleTargetIds.has(snapshot.targetId)) {
         snapshotMap[snapshot.targetId] = snapshot;
@@ -154,7 +159,9 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
         sseReconnectAttempt = 0;
         clearScheduledRefresh();
       },
-      onEvent: handleSseEvent,
+      onEvent: (event, eventName) => {
+        if (sseAbortController === controller) handleSseEvent(event, eventName);
+      },
     }).catch((error) => {
       if (sseAbortController === controller) {
         sseAbortController = null;
@@ -162,6 +169,7 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
       const wasConnected = sseConnected;
       sseConnected = false;
       if (controller.signal.aborted || !runtimePollingEnabled || isPageHidden()) return;
+      if (wasConnected) confirmedRuntimeTargetIds.value = new Set();
       if (isTargetRuntimeSseUnsupported(error)) {
         sseSupported = false;
         scheduleNextRefresh();
@@ -184,6 +192,7 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
   /** 页面可见性变化时暂停请求或立即补同步。 */
   const handleVisibilityChange = () => {
     if (isPageHidden()) {
+      confirmedRuntimeTargetIds.value = new Set();
       clearScheduledRefresh();
       stopSseStream();
       cancelPendingRequests();
@@ -215,6 +224,9 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
   /** 写入部署目标运行态快照。 */
   const setTargetRuntimeSnapshot = (snapshot: DeployProgressSnapshot) => {
     if (!snapshot.running) return;
+    if (!confirmedRuntimeTargetIds.value.has(snapshot.targetId)) {
+      confirmedRuntimeTargetIds.value = new Set([...confirmedRuntimeTargetIds.value, snapshot.targetId]);
+    }
     targetRuntimeSnapshots.value = {
       ...targetRuntimeSnapshots.value,
       [snapshot.targetId]: snapshot,
@@ -316,16 +328,13 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
       try {
         const snapshots = await fetchTargetSnapshots(targetList, controller.signal);
         if (controller.signal.aborted || sequence !== runtimeRefreshSequence || !runtimePollingEnabled) return;
-        const nextMap = snapshots.reduce<Record<number, DeployProgressSnapshot>>((snapshotMap, snapshot) => {
-          snapshotMap[snapshot.targetId] = snapshot;
-          return snapshotMap;
-        }, {});
-        if (!areRuntimeSnapshotsEqual(targetRuntimeSnapshots.value, nextMap)) {
-          targetRuntimeSnapshots.value = nextMap;
-        }
+        applySnapshotList(snapshots, targetList);
         consecutiveFailures = 0;
       } catch {
-        if (!controller.signal.aborted && sequence === runtimeRefreshSequence) consecutiveFailures += 1;
+        if (!controller.signal.aborted && sequence === runtimeRefreshSequence) {
+          consecutiveFailures += 1;
+          confirmedRuntimeTargetIds.value = new Set();
+        }
       }
     })();
     runtimeRefreshPromise = promise;
@@ -361,6 +370,7 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
   /** 停止部署运行态实时订阅、轮询并取消当前请求。 */
   const stopTargetRuntimePolling = () => {
     runtimePollingEnabled = false;
+    confirmedRuntimeTargetIds.value = new Set();
     clearScheduledRefresh();
     stopSseStream();
     detachVisibilityListener();
@@ -396,6 +406,7 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
 
   return {
     targetRuntimeSnapshots,
+    confirmedRuntimeTargetIds,
     targetRuntimeLoading,
     getTargetRuntimeSnapshot,
     setTargetRuntimeSnapshot,

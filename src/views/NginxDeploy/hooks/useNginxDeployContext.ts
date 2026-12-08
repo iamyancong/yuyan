@@ -66,6 +66,8 @@ export interface NginxDeployContext {
   // --- 运行态快照与轮询状态 ---
   /** 部署目标的实时运行态快照缓存字典 */
   targetRuntimeSnapshots: Ref<Record<number, DeployProgressSnapshot>>;
+  /** 已成功查询到运行态的部署目标。 */
+  confirmedRuntimeTargetIds: Ref<ReadonlySet<number>>;
   /** 写入某个部署目标的实时运行态快照 */
   setTargetRuntimeSnapshot: (snapshot: DeployProgressSnapshot) => void;
   /** 清除某个部署目标的实时运行态快照 */

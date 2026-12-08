@@ -65,7 +65,7 @@ const handleOpenCodeDrawer = (record: GitLabProject) => {
   currentExportProject.value = {
     id: record.id,
     name: record.name,
-    branch: record.default_branch || 'dev',
+    branch: record.default_branch || '',
   };
   codeDrawerVisible.value = true;
 };
@@ -83,7 +83,7 @@ const handleOpenNginxDeploy = (record: GitLabProject) => {
       projectDescription: record.description || '',
       projectPath: record.path_with_namespace,
       repositoryUrl: record.http_url_to_repo,
-      defaultBranch: record.default_branch || 'dev',
+      defaultBranch: record.default_branch || '',
     },
   });
 };

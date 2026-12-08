@@ -138,7 +138,7 @@ export function useDeployProjectOptions() {
   });
 
   /** 精准拉取或已选择的项目对象池，用于回显保护 */
-  const pinnedProjectsMap = reactive<Map<number, GitLabProject>>(new Map());
+  const pinnedProjects = reactive({ ops: new Map<number, GitLabProject>(), gitlab: new Map<number, GitLabProject>() });
   /** 当前编辑态需要确保展示在下拉列表中的项目 ID（即使未命中前 100 条活跃项目或列表尚未返回） */
   const activePinnedProjectId = ref<number | null>(null);
   /** 各来源默认项目列表在途请求合并 */
@@ -154,6 +154,7 @@ export function useDeployProjectOptions() {
   let branchSearchTimer: ReturnType<typeof setTimeout> | null = null;
   let branchSearchSeq = 0;
   let branchRequestSeq = 0;
+  let cacheSequence = 0;
   let searchRequestSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -170,7 +171,7 @@ export function useDeployProjectOptions() {
       const defaults = defaultProjectsBySource[source] || [];
       const pinnedId = activePinnedProjectId.value;
       if (pinnedId && !defaults.some((item) => item.id === pinnedId)) {
-        const pinned = pinnedProjectsMap.get(pinnedId);
+        const pinned = pinnedProjects[source].get(pinnedId);
         if (pinned) return [pinned, ...defaults];
       }
       return defaults;
@@ -179,7 +180,7 @@ export function useDeployProjectOptions() {
     // 1. 本地候选池（默认列表 + 精准缓存池）模糊匹配，保证本地已加载项（如短词 py 命中 pyjob）即时可见且不丢失
     const localPool = [
       ...(defaultProjectsBySource[source] || []),
-      ...Array.from(pinnedProjectsMap.values()),
+      ...Array.from(pinnedProjects[source].values()),
     ];
     const localMatches = localPool.filter((project) => matchProjectCandidate(project, searchContext));
 
@@ -234,6 +235,7 @@ export function useDeployProjectOptions() {
     projectSource.value = normalizedSource;
     const cachedProjects = defaultProjectsBySource[normalizedSource];
     if (cachedProjects.length) {
+      initialLoading.value = false;
       /** 缓存过期时先返回旧列表保证弹窗秒开，再后台静默刷新，避免长时间不刷新页面看不到新项目 */
       if (Date.now() - defaultProjectsLoadedAt[normalizedSource] > DEFAULT_PROJECTS_TTL_MS) {
         void fetchDefaultProjects(normalizedSource).catch((error) => {
@@ -242,11 +244,12 @@ export function useDeployProjectOptions() {
       }
       return cachedProjects;
     }
+    const sequence = cacheSequence;
     initialLoading.value = true;
     try {
       return await fetchDefaultProjects(normalizedSource);
     } finally {
-      initialLoading.value = false;
+      if (sequence === cacheSequence && projectSource.value === normalizedSource) initialLoading.value = false;
     }
   };
 
@@ -261,10 +264,11 @@ export function useDeployProjectOptions() {
   }) => {
     const normalizedSource = normalizeProjectSource(seed.source || projectSource.value);
     projectSource.value = normalizedSource;
+    const pinned = pinnedProjects[normalizedSource];
     if (seed.project?.id) {
       activePinnedProjectId.value = seed.project.id;
-      if (!pinnedProjectsMap.has(seed.project.id)) {
-        pinnedProjectsMap.set(seed.project.id, seed.project);
+      if (!pinned.has(seed.project.id)) {
+        pinned.set(seed.project.id, seed.project);
       }
       branchProjectId.value = seed.project.id;
       const cachedBranches = branchCache.get(seed.project.id);
@@ -289,6 +293,7 @@ export function useDeployProjectOptions() {
   const fetchDefaultProjects = async (normalizedSource: DeployProjectSource): Promise<GitLabProject[]> => {
     const existingInflight = defaultProjectsInflight[normalizedSource];
     if (existingInflight) return existingInflight;
+    const sequence = cacheSequence;
     const promise = (async () => {
       const result = await getProjects({
         page: 1,
@@ -300,9 +305,10 @@ export function useDeployProjectOptions() {
         ...(normalizedSource === 'ops' ? { topic: OPS_PROJECT_TOPIC } : {}),
       });
       const filtered = normalizedSource === 'ops' ? result.filter(isOpsProject) : result;
+      if (sequence !== cacheSequence) return [];
       defaultProjectsBySource[normalizedSource] = filtered;
       defaultProjectsLoadedAt[normalizedSource] = Date.now();
-      filtered.forEach((p) => pinnedProjectsMap.set(p.id, p));
+      filtered.forEach((p) => pinnedProjects[normalizedSource].set(p.id, p));
       return filtered;
     })().finally(() => {
       if (defaultProjectsInflight[normalizedSource] === promise) {
@@ -326,7 +332,7 @@ export function useDeployProjectOptions() {
     return (
       searchProjectsBySource[normalizedSource]?.find((project) => project.id === normalizedId) ||
       defaultProjectsBySource[normalizedSource]?.find((project) => project.id === normalizedId) ||
-      pinnedProjectsMap.get(normalizedId)
+      pinnedProjects[normalizedSource].get(normalizedId)
     );
   };
 
@@ -339,12 +345,13 @@ export function useDeployProjectOptions() {
   const ensureProjectLoaded = async (projectId: number, source: DeployProjectSource = projectSource.value): Promise<GitLabProject | undefined> => {
     const normalizedId = Number(projectId || 0);
     if (!normalizedId) return undefined;
+    const sequence = cacheSequence;
     const existing = findProject(source, normalizedId);
     if (existing) return existing;
     try {
       const project = await getProject(normalizedId);
-      if (project) {
-        pinnedProjectsMap.set(project.id, project);
+      if (sequence === cacheSequence && project) {
+        pinnedProjects[source].set(project.id, project);
         return project;
       }
     } catch (error) {
@@ -360,6 +367,9 @@ export function useDeployProjectOptions() {
    */
   const searchProjects = (keyword: string, source: DeployProjectSource = projectSource.value) => {
     const searchContext = normalizeSearchKeyword(keyword);
+    const currentSeq = ++searchRequestSeq;
+    const normalizedSource = normalizeProjectSource(source);
+    searchProjectsBySource[normalizedSource] = [];
     searchKeyword.value = searchContext.rawKeyword;
     if (searchTimer) {
       clearTimeout(searchTimer);
@@ -372,8 +382,7 @@ export function useDeployProjectOptions() {
     searchLoading.value = true;
     const remoteQuery = searchContext.compactKeyword || searchContext.rawKeyword;
     searchTimer = setTimeout(async () => {
-      const currentSeq = ++searchRequestSeq;
-      const normalizedSource = normalizeProjectSource(source);
+      searchTimer = null;
       try {
         const result = await getProjects({
           search: remoteQuery,
@@ -384,10 +393,10 @@ export function useDeployProjectOptions() {
           simple: true,
           ...(normalizedSource === 'ops' ? { topic: OPS_PROJECT_TOPIC } : {}),
         });
-        if (currentSeq === searchRequestSeq && searchKeyword.value === searchContext.rawKeyword) {
+        if (currentSeq === searchRequestSeq && projectSource.value === normalizedSource && searchKeyword.value === searchContext.rawKeyword) {
           const filtered = normalizedSource === 'ops' ? result.filter(isOpsProject) : result;
           searchProjectsBySource[normalizedSource] = filtered;
-          filtered.forEach((p) => pinnedProjectsMap.set(p.id, p));
+          filtered.forEach((p) => pinnedProjects[normalizedSource].set(p.id, p));
         }
       } catch {
         // 搜索失败时静默重置 loading，避免控制台刷屏
@@ -401,6 +410,9 @@ export function useDeployProjectOptions() {
 
   /** 重置搜索关键字与搜索结果 */
   const resetSearch = () => {
+    searchRequestSeq += 1;
+    searchProjectsBySource.ops = [];
+    searchProjectsBySource.gitlab = [];
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -428,6 +440,7 @@ export function useDeployProjectOptions() {
    */
   const loadBranches = async (projectId: number, options: { ensure?: Array<string | null | undefined> } = {}): Promise<GitLabBranch[]> => {
     const normalizedProjectId = Number(projectId || 0);
+    const sequence = cacheSequence;
     const currentSeq = ++branchRequestSeq;
     cancelBranchSearch();
     if (!normalizedProjectId) {
@@ -453,7 +466,7 @@ export function useDeployProjectOptions() {
       branches.value = [];
       branchTruncated.value = false;
     }
-    branchLoading.value = !cached;
+    branchLoading.value = !cacheFresh;
     try {
       let firstPage: GitLabBranch[];
       let truncated: boolean;
@@ -478,13 +491,14 @@ export function useDeployProjectOptions() {
       }
       let result = mergeBranches(firstPage);
       if (truncated) {
-        const project = findProject(projectSource.value, normalizedProjectId) || pinnedProjectsMap.get(normalizedProjectId);
+        const project = findProject(projectSource.value, normalizedProjectId);
         const missingNames = collectMissingBranchNames(result, [project?.default_branch, ...(options.ensure || []), 'dev']);
         if (missingNames.length) {
           const extras = await Promise.all(missingNames.map((name) => getBranch(normalizedProjectId, name).catch(() => null)));
           result = mergeBranches(extras.filter((branch): branch is GitLabBranch => Boolean(branch)), result);
         }
       }
+      if (sequence !== cacheSequence) return [];
       branchCache.set(normalizedProjectId, {
         items: result,
         truncated,
@@ -533,14 +547,13 @@ export function useDeployProjectOptions() {
    * @param fallbackBranch 兜底分支
    * @returns 默认分支名称
    */
-  const resolveDefaultBranch = (fallbackBranch = 'dev'): string => {
+  const resolveDefaultBranch = (fallbackBranch = ''): string => {
     const fallback = String(fallbackBranch || '').trim();
     return (
-      branches.value.find((branch) => branch.default)?.name ||
       branches.value.find((branch) => branch.name === fallback)?.name ||
+      branches.value.find((branch) => branch.default)?.name ||
       branches.value[0]?.name ||
-      fallback ||
-      'dev'
+      ''
     );
   };
 
@@ -555,7 +568,14 @@ export function useDeployProjectOptions() {
     defaultProjectsLoadedAt.gitlab = 0;
     searchProjectsBySource.ops = [];
     searchProjectsBySource.gitlab = [];
-    pinnedProjectsMap.clear();
+    cacheSequence += 1;
+    branchRequestSeq += 1;
+    delete defaultProjectsInflight.ops;
+    delete defaultProjectsInflight.gitlab;
+    pinnedProjects.ops.clear();
+    pinnedProjects.gitlab.clear();
+    initialLoading.value = false;
+    branchLoading.value = false;
     branchCache.clear();
     branchInflight.clear();
     branches.value = [];

@@ -251,6 +251,10 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   const environmentManagerOpen = ref(false);
   let targetListRefreshSequence = 0;
   let targetModalOpenSequence = 0;
+  let managedDefaultsSequence = 0;
+  let serviceLogSequence = 0;
+  let initialEditUpdatedAt = '';
+  let initialEditBranch: Pick<DeployTarget, 'projectId' | 'projectSource' | 'defaultBranch'> | null = null;
   let backendOptionsLoaded = false;
   let backendOptionsPromise: Promise<boolean> | null = null;
 
@@ -285,6 +289,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   // 运行态 SSE 实时订阅与自适应轮询子 Hook
   const {
     targetRuntimeSnapshots,
+    confirmedRuntimeTargetIds,
     targetRuntimeLoading,
     getTargetRuntimeSnapshot,
     setTargetRuntimeSnapshot,
@@ -364,6 +369,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       );
       const payload = {
         ...latestTarget,
+        expectedUpdatedAt: latestTarget.updatedAt,
         serverName: latestTarget.nginxServerName || '_',
         listenPort: latestPlan.listenPort,
         visitUrl: latestPlan.visitUrl,
@@ -853,7 +859,12 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   const getTargetQueryParams = (): DeployTargetQuery => {
     const queryParams: DeployTargetQuery = {};
     const projectKeyword = String(targetFilterForm.projectKeyword || '').trim();
-    if (projectKeyword) queryParams.projectKeyword = projectKeyword;
+    if (hasProjectContext.value && projectKeyword === activeProject.projectName.trim()) {
+      queryParams.projectId = activeProject.projectId;
+      queryParams.projectPath = activeProject.projectPath;
+    } else if (projectKeyword) {
+      queryParams.projectKeyword = projectKeyword;
+    }
     if (targetFilterForm.branch) queryParams.branch = targetFilterForm.branch;
     if (targetFilterForm.serverId) queryParams.serverId = Number(targetFilterForm.serverId);
     if (targetFilterForm.nginxInstanceId && projectType.value !== 'backend') queryParams.nginxInstanceId = Number(targetFilterForm.nginxInstanceId);
@@ -879,6 +890,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
    */
   const ensureTargetServerFilter = (): boolean => {
     const options = targetServerFilterOptions.value;
+    if (hasProjectContext.value && !targetFilterForm.serverId) return false;
     if (!options.length) {
       if (!targetFilterForm.serverId) return false;
       targetFilterForm.serverId = undefined;
@@ -1019,7 +1031,15 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       return;
     }
     if (!targetForm.listenPort) {
+      const sequence = ++managedDefaultsSequence;
+      const session = targetModalOpenSequence;
+      const bindingKey = () => [targetForm.projectId, targetForm.projectType, targetForm.serverId, targetForm.nginxInstanceId].join(':');
+      const originalBinding = bindingKey();
       const result = await getNextNginxInstancePort(nginxInstance.id);
+      if (sequence !== managedDefaultsSequence || session !== targetModalOpenSequence || !targetModalOpen.value ||
+        bindingKey() !== originalBinding || server.id !== targetForm.serverId ||
+        getSelectedNginxInstance(server)?.id !== nginxInstance.id ||
+        targetForm.listenPort) return;
       targetForm.listenPort = result.port;
     }
     targetForm.nginxSiteManaged = true;
@@ -1040,7 +1060,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       projectDescription: draft.projectDescription,
       projectPath: draft.projectPath,
       repositoryUrl: draft.repositoryUrl,
-      defaultBranch: draft.defaultBranch || 'dev',
+      defaultBranch: draft.defaultBranch,
       applicationKind: '',
     });
   };
@@ -1050,12 +1070,16 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
    * @param options.keepInitializing 为 true 时由调用方（如 openCreateTarget）在 nextTick 后统一释放初始化保护锁，防止开窗前同步触发业务 watcher
    */
   const resetTargetForm = (options: { keepInitializing?: boolean } = {}) => {
-    activeProjectSource.value = DEFAULT_PROJECT_SOURCE;
-    targetForm.projectSource = DEFAULT_PROJECT_SOURCE;
-    const selectedProject = getDefaultTargetProject();
+    const source = hasProjectContext.value ? 'ops' : DEFAULT_PROJECT_SOURCE;
+    activeProjectSource.value = source;
     initializingTargetForm.value = true;
+    for (const key of Object.keys(targetForm)) Reflect.deleteProperty(targetForm, key);
+    targetForm.projectSource = source;
+    const selectedProject = getDefaultTargetProject();
     activeTargetId.value = null;
     initialEditBuildMemoryMb.value = null;
+    initialEditUpdatedAt = '';
+    initialEditBranch = null;
     const initialProjectType = projectType.value !== 'all' ? projectType.value : 'frontend';
     const recommendedTemplate = recommendTemplateForProject(selectedProject?.projectName || '');
     const templateValues = resolveBackendTemplateValues(recommendedTemplate, selectedProject?.projectName || '');
@@ -1065,13 +1089,13 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     const initialArtifact = initialProjectType === 'backend' ? templateValues.artifactPattern : DEFAULT_ARTIFACT_DIR;
 
     Object.assign(targetForm, {
-      projectSource: DEFAULT_PROJECT_SOURCE,
+      projectSource: source,
       projectId: selectedProject?.projectId || 0,
       projectName: selectedProject?.projectName || '',
       projectDescription: selectedProject?.projectDescription || '',
       projectPath: selectedProject?.projectPath || '',
       repositoryUrl: selectedProject?.repositoryUrl || '',
-      defaultBranch: selectedProject?.defaultBranch || 'dev',
+      defaultBranch: selectedProject?.defaultBranch || '',
       envName: TEST_ENV_NAME,
       applicationKind: '',
       serverId: undefined,
@@ -1155,13 +1179,12 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       const retainedServerId = Number(currentValues.serverId || targetForm.serverId || 0);
       targetForm.serverId = retainedServerId > 0 ? retainedServerId : undefined;
       targetForm.nginxInstanceId = Number(currentValues.nginxInstanceId || targetForm.nginxInstanceId || 0);
-      targetForm.envName = TEST_ENV_NAME;
       syncTargetFormValues();
       const branchRequest = loadBranches(normalizedProjectId, { ensure: [draft.defaultBranch] });
       await nextTick();
       syncTargetBranchFieldState();
       await branchRequest;
-      if (branchProjectId.value !== normalizedProjectId || Number(targetForm.projectId) !== normalizedProjectId) return;
+      if (branchProjectId.value !== normalizedProjectId || targetForm.projectId !== normalizedProjectId || getCurrentProjectSource() !== source) return;
       const nextBranch = resolveDefaultBranch(draft.defaultBranch);
       applyTargetProjectDraft({ ...draft, defaultBranch: nextBranch });
       if (options.resetPaths !== false) {
@@ -1309,12 +1332,13 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   /** 打开新增部署目标弹窗（已有服务器缓存时直接复用，项目/分支/后端选项并行加载） */
   const openCreateTarget = async () => {
     if (!ensureLoggedIn()) return;
-    if (targetFormLoading.value && targetModalOpen.value) return;
+    if (targetSaving.value || (targetFormLoading.value && targetModalOpen.value)) return;
     targetModalOpenSequence += 1;
     const currentSeq = targetModalOpenSequence;
 
     resetSearch();
-    seedEditSelection({ source: DEFAULT_PROJECT_SOURCE, project: null, branch: null });
+    const source = hasProjectContext.value ? 'ops' : DEFAULT_PROJECT_SOURCE;
+    seedEditSelection({ source, project: null, branch: null });
     const hasCachedServers = servers.value.length > 0;
     const serversFresh = isServerListFresh(servers.value.length, serversLoadedAt?.value || 0);
     const hasCachedProjects = deployProjects.value.length > 0 || hasProjectContext.value;
@@ -1334,7 +1358,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       const serverPromise = hasCachedServers
         ? (serversFresh ? Promise.resolve() : refreshServerList().catch(() => undefined))
         : refreshServerList();
-      const projectPromise = loadProjects(DEFAULT_PROJECT_SOURCE);
+      const projectPromise = loadProjects(source);
       const backendOptionsPromiseLocal = targetForm.projectType === 'backend'
         ? ensureBackendFormOptions()
         : Promise.resolve(true);
@@ -1359,7 +1383,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
               if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
               if (Number(targetForm.projectId) !== projectIdToLoad) return;
               if (!deployBranches.value.some((branch) => branch.name === targetForm.defaultBranch)) {
-                targetForm.defaultBranch = resolveDefaultBranch(targetForm.defaultBranch || 'dev');
+                targetForm.defaultBranch = resolveDefaultBranch(targetForm.defaultBranch);
                 syncTargetFormValues();
               }
               syncTargetBranchFieldState();
@@ -1400,7 +1424,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
             if (currentSeq !== targetModalOpenSequence || !targetModalOpen.value) return;
             if (Number(targetForm.projectId) !== projectIdToLoad) return;
             if (!deployBranches.value.some((branch) => branch.name === targetForm.defaultBranch)) {
-              targetForm.defaultBranch = resolveDefaultBranch(targetForm.defaultBranch || 'dev');
+              targetForm.defaultBranch = resolveDefaultBranch(targetForm.defaultBranch);
               syncTargetFormValues();
             }
             syncTargetBranchFieldState();
@@ -1485,7 +1509,11 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
    */
   const openEditTarget = async (target: DeployTarget) => {
     if (!ensureLoggedIn()) return;
-    if (targetFormLoading.value && targetModalOpen.value) return;
+    if (!target.updatedAt) {
+      message.warning('缺少部署目标配置版本，请刷新列表后重新编辑');
+      return;
+    }
+    if (targetSaving.value || (targetFormLoading.value && targetModalOpen.value)) return;
     const cachedRuntime = getTargetRuntimeSnapshot(target);
     if (cachedRuntime?.running) {
       message.warning(`${target.projectName || '当前部署目标'}正在发布或回滚，暂不可编辑`);
@@ -1497,12 +1525,14 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
 
     resetSearch();
     activeTargetId.value = target.id;
+    initialEditUpdatedAt = target.updatedAt;
     initialEditBuildMemoryMb.value = Math.min(
       Math.max(0, Math.floor(Number(target.buildMemoryMb ?? 0) || 0)),
       65536
     );
     initializingTargetForm.value = true;
     const targetSource = normalizeProjectSource(target.projectSource);
+    initialEditBranch = { projectId: target.projectId, projectSource: targetSource, defaultBranch: target.defaultBranch };
     activeProjectSource.value = targetSource;
 
     // 1. 立即用行内数据向项目与分支下拉框注入秒开种子，0ms 即可正确回显名称而非数字 ID
@@ -1616,18 +1646,30 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
 
   /** 使用仓库中的 POM、bootstrap 和 smart-doc 配置回填后端目标。 */
   const inspectActiveBackendTarget = async () => {
-    if (!activeTargetId.value) {
+    const targetId = activeTargetId.value;
+    const session = targetModalOpenSequence;
+    if (!targetId) {
       message.info('请先保存部署目标，再检测仓库配置');
       return;
     }
+    const saved = allTargets.value.find((target) => target.id === targetId) ?? targets.value.find((target) => target.id === targetId);
+    const draft = getTargetFormSnapshot();
+    if (!saved || saved.projectId !== draft.projectId || saved.repositoryUrl !== draft.repositoryUrl) {
+      message.info('请先保存新的仓库关联，再检测项目配置');
+      return;
+    }
+    const isCurrent = () => session === targetModalOpenSequence && targetModalOpen.value &&
+      targetForm.projectId === draft.projectId && targetForm.defaultBranch === draft.defaultBranch;
     await ensureBackendFormOptions();
+    if (!isCurrent()) return;
     targetFormLoading.value = true;
     try {
       const inspection = await inspectBackendTarget(
-        activeTargetId.value,
-        String(targetForm.defaultBranch || ''),
+        targetId,
+        draft.defaultBranch,
         String(authState?.value?.token || '')
       );
+      if (!isCurrent()) return;
       const matchedJdk = jdks.value.find((jdk) => jdk.status === 'available' && Number(jdk.majorVersion) === Number(inspection.javaMajorVersion));
       const detectedTemplate: BackendTemplateKey = inspection.starterModule
         ? (inspection.starterModule === 'valuation-outsourced-starter' ? 'yss-valuation-outsourced' : 'maven-multi-module-starter')
@@ -1649,31 +1691,38 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       syncTargetFormValues();
       message.success(matchedJdk ? `检测完成，已匹配 Java ${inspection.javaMajorVersion}` : `检测完成，请配置 Java ${inspection.javaMajorVersion} 构建 JDK`);
     } catch (error: any) {
-      message.error(getErrorMessage(error));
+      if (isCurrent()) message.error(getErrorMessage(error));
     } finally {
-      targetFormLoading.value = false;
+      if (session === targetModalOpenSequence) targetFormLoading.value = false;
     }
   };
 
   /** 保存部署目标 */
   const saveTarget = async () => {
     if (!ensureLoggedIn()) return;
-    if (targetFormLoading.value) return;
+    if (!targetModalOpen.value || targetFormLoading.value || targetSaving.value || branchLoading.value || syncingProjectId.value) return;
     if (!targetFormRef.value?.submit) return;
+    const session = targetModalOpenSequence;
+    const targetId = activeTargetId.value;
+    const isCurrent = () => session === targetModalOpenSequence && targetModalOpen.value && activeTargetId.value === targetId;
+    targetSaving.value = true;
     let submittedValues: DeployTargetPayload;
     try {
       submittedValues = await targetFormRef.value.submit() as DeployTargetPayload;
     } catch {
       /** Formily 会在字段旁展示客户端校验反馈。 */
+      if (isCurrent()) targetSaving.value = false;
       return;
     }
-    targetSaving.value = true;
+    if (!isCurrent()) return;
     let payload: DeployTargetPayload = { ...targetForm, ...submittedValues };
-    let editing = Boolean(activeTargetId.value);
+    const editing = targetId !== null;
 
     const finishSaveSuccess = async (savedTarget: DeployTarget, payloadToUse: DeployTargetPayload, isEditing: boolean) => {
-      activeTargetId.value = savedTarget.id;
-      targetModalOpen.value = false;
+      if (isCurrent()) {
+        targetSaving.value = false;
+        targetModalOpen.value = false;
+      }
       invalidateDeployRootServerOptionsCache(Number(payloadToUse.serverId || savedTarget.serverId || 0) || undefined);
       let refreshError: unknown;
       try {
@@ -1696,7 +1745,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       const installCommand = normalizeCommandText(values.installCommand ?? targetForm.installCommand);
       const buildCommand = normalizeCommandText(values.buildCommand ?? targetForm.buildCommand);
       const resolvedBuildMemoryMb = resolveTargetSaveBuildMemoryMb({
-        isEditing: Boolean(activeTargetId.value),
+        isEditing: editing,
         initialBuildMemoryMb: initialEditBuildMemoryMb.value,
         currentBuildMemoryMb: values.buildMemoryMb ?? targetForm.buildMemoryMb,
       });
@@ -1708,7 +1757,8 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
         ...targetForm,
         ...values,
         projectSource: normalizeProjectSource(values.projectSource || targetForm.projectSource),
-        envName: TEST_ENV_NAME,
+        envName: editing ? targetForm.envName : TEST_ENV_NAME,
+        expectedUpdatedAt: editing ? initialEditUpdatedAt : undefined,
         applicationKind: resolvedApplicationKind,
         enableNginxTest: Boolean(values.enableNginxTest ?? targetForm.enableNginxTest),
         enableNginxReload: Boolean(values.enableNginxReload ?? targetForm.enableNginxReload),
@@ -1730,6 +1780,14 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       }
       if (!String(payload.defaultBranch || '').trim()) {
         message.warning('请选择部署分支');
+        return;
+      }
+      const preservesSavedBranch = Boolean(editing && initialEditBranch &&
+        Number(initialEditBranch.projectId) === Number(payload.projectId) &&
+        initialEditBranch.projectSource === payload.projectSource && initialEditBranch.defaultBranch === payload.defaultBranch);
+      if (!preservesSavedBranch && (branchProjectId.value !== Number(payload.projectId) ||
+        !deployBranches.value.some((branch) => branch.name === payload.defaultBranch))) {
+        message.warning('请选择已加载的有效部署分支');
         return;
       }
       if (!isBackend && !payload.installCommand) {
@@ -1797,7 +1855,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       if (!isBackend) {
         const shouldProceed = await confirmIfConflict(
           {
-            id: activeTargetId.value,
+            id: targetId,
             serverId: payload.serverId,
             nginxInstanceId: payload.nginxInstanceId,
             nginxServerName: payload.serverName,
@@ -1855,11 +1913,11 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
           return;
         }
       }
-      if (activeTargetId.value) {
-        const currentTarget = targets.value.find((target) => target.id === activeTargetId.value);
+      if (targetId !== null) {
+        const currentTarget = targets.value.find((target) => target.id === targetId);
         if (!(await ensureTargetIdle(
           currentTarget || {
-            id: activeTargetId.value,
+            id: targetId,
             projectName: payload.projectName,
             projectType: payload.projectType || 'frontend',
           },
@@ -1867,15 +1925,17 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
         ))) return;
       }
 
-      editing = Boolean(activeTargetId.value);
-      const savedTarget = activeTargetId.value
-        ? await updateDeployTarget(activeTargetId.value, payload)
+      if (!isCurrent()) return;
+      const savedTarget = targetId !== null
+        ? await updateDeployTarget(targetId, payload)
         : await createDeployTarget(payload);
       await finishSaveSuccess(savedTarget, payload, editing);
     } catch (error: any) {
-      if (!activeTargetId.value && isDuplicateDeployTargetError(error)) {
+      if (!isCurrent()) return;
+      if (!editing && isDuplicateDeployTargetError(error)) {
         const conflictTargetId = getDuplicateDeployTargetId(error);
         const latestTargets = await listDeployTargets().catch(() => []);
+        if (!isCurrent()) return;
         if (latestTargets.length) allTargets.value = latestTargets;
         const existingTarget = findDuplicateDeployTarget(
           latestTargets,
@@ -1911,17 +1971,18 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
           okText: '已知晓风险，继续保存',
           cancelText: '取消',
           onOk: async () => {
+            if (!isCurrent() || targetSaving.value) return;
             targetSaving.value = true;
             try {
               const retryPayload = { ...payload, deployRootRiskConfirmed: true };
-              const savedTarget = activeTargetId.value
-                ? await updateDeployTarget(activeTargetId.value, retryPayload)
+              const savedTarget = targetId !== null
+                ? await updateDeployTarget(targetId, retryPayload)
                 : await createDeployTarget(retryPayload);
               await finishSaveSuccess(savedTarget, retryPayload, editing);
             } catch (retryError: any) {
               message.error(getErrorMessage(retryError));
             } finally {
-              targetSaving.value = false;
+              if (isCurrent()) targetSaving.value = false;
             }
           },
         });
@@ -1929,7 +1990,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
       }
       message.error(getErrorMessage(error));
     } finally {
-      targetSaving.value = false;
+      if (isCurrent()) targetSaving.value = false;
     }
   };
 
@@ -2036,15 +2097,17 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   const refreshTargetServiceLogs = async () => {
     const target = serviceLogTarget.value;
     if (!target) return;
+    const sequence = ++serviceLogSequence;
     serviceLogLoading.value = true;
     try {
       const result = await getBackendServiceLogs(target.id, 1000);
-      serviceLogContent.value = result.content || '暂无服务日志';
+      if (sequence === serviceLogSequence && serviceLogOpen.value) serviceLogContent.value = result.content || '暂无服务日志';
     } catch (error: any) {
+      if (sequence !== serviceLogSequence || !serviceLogOpen.value) return;
       serviceLogContent.value = getErrorMessage(error);
       message.error(serviceLogContent.value);
     } finally {
-      serviceLogLoading.value = false;
+      if (sequence === serviceLogSequence) serviceLogLoading.value = false;
     }
   };
 
@@ -2053,6 +2116,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
    * @param target 后端部署目标
    */
   const openTargetServiceLogs = async (target: DeployTarget) => {
+    if (!ensureLoggedIn()) return;
     serviceLogTarget.value = target;
     serviceLogContent.value = '';
     serviceLogOpen.value = true;
@@ -2094,6 +2158,13 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
   const clearTargetData = () => {
     targetListRefreshSequence += 1;
     targetModalOpenSequence += 1;
+    managedDefaultsSequence += 1;
+    serviceLogSequence += 1;
+    serviceLogOpen.value = false;
+    serviceLogLoading.value = false;
+    serviceLogTarget.value = null;
+    serviceLogContent.value = '';
+    targetSaving.value = false;
     backendOptionsLoaded = false;
     backendOptionsPromise = null;
     clearDeployRootRecommendationCache();
@@ -2242,9 +2313,17 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
 
   watch(targetModalOpen, (isOpen) => {
     if (!isOpen) {
+      targetModalOpenSequence += 1;
       activeTargetId.value = null;
+      targetSaving.value = false;
+      targetFormLoading.value = false;
       initializingTargetForm.value = false;
     }
+  }, { flush: 'sync' });
+
+  watch(() => [activeProject?.projectId, activeProject?.projectPath], () => {
+    Object.assign(targetFilterForm, { projectKeyword: activeProject?.projectName || '', branch: undefined, serverId: undefined, nginxInstanceId: undefined });
+    applyLocalTargetFilter();
   });
 
   watch(
@@ -2407,6 +2486,7 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     runtimeTargets,
     allTargets,
     targetRuntimeSnapshots,
+    confirmedRuntimeTargetIds,
     targetRuntimeLoading,
     targetFilterForm,
     targetBranchFilterOptions,

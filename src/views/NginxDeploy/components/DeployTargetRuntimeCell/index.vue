@@ -22,7 +22,8 @@ interface DeployTargetRuntimeCellProps {
 
 const props = defineProps<DeployTargetRuntimeCellProps>();
 
-const { targetRuntimeSnapshots } = useNginxDeployContext();
+const { targetRuntimeSnapshots, confirmedRuntimeTargetIds } = useNginxDeployContext();
+const runtimeKnown = computed(() => confirmedRuntimeTargetIds.value.has(props.record.id));
 
 /** 优先从全局响应式字典按 target.id 读取，向下兼容传入的 runtimeSnapshot */
 const snapshot = computed(() => {
@@ -34,7 +35,11 @@ const running = computed(() => Boolean(snapshot.value?.running));
 
 /** 后端服务状态展示信息 */
 const serviceState = computed(() => {
-  if (props.record.projectType !== 'backend') return { title: '空闲', detail: '可操作', className: '' };
+  if (props.record.projectType !== 'backend') {
+    return runtimeKnown.value
+      ? { title: '空闲', detail: '可操作', className: '' }
+      : { title: '待确认', detail: '等待状态更新', className: 'is-unknown' };
+  }
   const states = {
     online: { title: '在线', detail: `端口 ${props.record.serverPort || '-'}`, className: 'is-online' },
     offline: { title: '离线', detail: '可启动', className: 'is-offline' },
@@ -86,6 +91,9 @@ const progressStyle = computed(() =>
 
 /** 运行态悬浮提示 */
 const tooltipTitle = computed(() => {
+  if (!runtimeKnown.value && props.record.projectType !== 'backend') {
+    return running.value ? '显示上次获取的任务，点击可重新查询' : '尚未确认当前任务状态';
+  }
   if (!running.value) {
     if (props.record.projectType !== 'backend') return '当前没有运行中的发布或回滚任务';
     return props.record.serviceStatusOutput || `后端服务状态：${serviceState.value.title}`;

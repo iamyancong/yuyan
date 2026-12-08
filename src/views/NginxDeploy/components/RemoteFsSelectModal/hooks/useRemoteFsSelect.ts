@@ -3,7 +3,7 @@
  * @description 封装 Finder/资源管理器风格的目录钻取、快捷根切换与路径选定逻辑
  */
 
-import { computed, ref, watch } from 'vue';
+import { computed, onScopeDispose, ref, watch } from 'vue';
 import message from 'ant-design-vue/es/message';
 import {
   getServerFsRoots,
@@ -32,6 +32,19 @@ export function useRemoteFsSelect(
   emit: { (e: 'update:open', val: boolean): void; (e: 'select', path: string): void }
 ) {
   const loading = ref(false);
+  const offset = ref(0);
+  const pageSize = ref(500);
+  const nextOffset = ref<number | null>(null);
+  const totalEntries = ref(0);
+  let request: AbortController | null = null;
+  let requestedDirectory: string | undefined;
+
+  const beginRequest = () => {
+    request?.abort();
+    request = new AbortController();
+    return request;
+  };
+  onScopeDispose(() => request?.abort());
   const showHidden = ref(false);
   const roots = ref<RemoteFsRoot[]>([]);
   const activeRoot = ref<RemoteFsRoot | null>(null);
@@ -121,8 +134,9 @@ export function useRemoteFsSelect(
    * 拉取远程指定目录内容。
    * @param targetPath 目标绝对路径
    */
-  const fetchDirectory = async (targetPath?: string) => {
-    if (!props.server) return;
+  const fetchDirectory = async (targetPath?: string, requestedOffset = 0) => {
+    const serverId = props.server?.id;
+    if (!serverId || !props.open) return;
     if (props.lockedRoot && targetPath && !isSubPathOrEqual(targetPath, props.lockedRoot)) {
       message.warning('所选路径超出当前锁定作用域');
       return;
@@ -131,9 +145,16 @@ export function useRemoteFsSelect(
       message.warning('所选路径超出当前服务器受限作用域');
       return;
     }
+    requestedDirectory = targetPath;
+    const { signal } = beginRequest();
     loading.value = true;
     try {
-      const res = await listServerFsEntries(props.server.id, targetPath);
+      const res = await listServerFsEntries(serverId, targetPath, { offset: requestedOffset, includeHidden: showHidden.value, directoryOnly: true }, signal);
+      if (signal.aborted || !props.open || props.server?.id !== serverId) return;
+      offset.value = res.offset ?? 0;
+      nextOffset.value = res.nextOffset ?? null;
+      pageSize.value = res.pageSize ?? 500;
+      totalEntries.value = res.totalEntries ?? res.entries.length;
       currentPath.value = res.currentPath;
       rootPath.value = props.lockedRoot ? normalizePosix(props.lockedRoot) : res.rootPath;
       rawEntries.value = res.entries;
@@ -142,9 +163,11 @@ export function useRemoteFsSelect(
       const matchedRoot = roots.value.find((r) => r.path === res.rootPath);
       if (matchedRoot) activeRoot.value = matchedRoot;
     } catch (error: any) {
+      if (signal.aborted) return;
+      requestedDirectory = currentPath.value || undefined;
       message.error(error?.response?.data?.message || error?.message || '读取远程目录失败');
     } finally {
-      loading.value = false;
+      if (!signal.aborted) loading.value = false;
     }
   };
 
@@ -152,10 +175,13 @@ export function useRemoteFsSelect(
    * 初始化服务器允许根并进入首个安全目录。
    */
   const initRootsAndBrowse = async () => {
-    if (!props.server) return;
+    const serverId = props.server?.id;
+    if (!serverId || !props.open) return;
+    const { signal } = beginRequest();
     loading.value = true;
     try {
-      const { roots: serverRoots } = await getServerFsRoots(props.server.id);
+      const { roots: serverRoots } = await getServerFsRoots(serverId, signal);
+      if (signal.aborted || !props.open || props.server?.id !== serverId) return;
       if (!serverRoots || serverRoots.length === 0) {
         message.warning('该服务器未配置受限作用域根目录');
         return;
@@ -201,7 +227,7 @@ export function useRemoteFsSelect(
       let preferredPath = defaultRoot.path;
       if (props.initialPath) {
         const normalizedInitial = normalizePosix(props.initialPath);
-        const matched = roots.value.find((r) => normalizedInitial.startsWith(normalizePosix(r.path)));
+        const matched = roots.value.find((r) => isSubPathOrEqual(normalizedInitial, r.path));
         if (matched) {
           activeRoot.value = matched;
           preferredPath = normalizedInitial;
@@ -210,9 +236,9 @@ export function useRemoteFsSelect(
 
       await fetchDirectory(preferredPath);
     } catch (error: any) {
-      message.error(error?.response?.data?.message || error?.message || '获取服务器允许根失败');
+      if (!signal.aborted) message.error(error?.response?.data?.message || error?.message || '获取服务器允许根失败');
     } finally {
-      loading.value = false;
+      if (!signal.aborted) loading.value = false;
     }
   };
 
@@ -300,6 +326,7 @@ export function useRemoteFsSelect(
    * 确认选择当前选中的路径并关闭弹窗。
    */
   const confirmSelection = () => {
+    if (loading.value || !props.open || !props.server) return;
     const finalPath = selectedPath.value || currentPath.value;
     if (!finalPath) {
       message.warning('请先选择有效的目录');
@@ -315,20 +342,43 @@ export function useRemoteFsSelect(
   };
 
   watch(
-    () => props.open,
-    (isOpen) => {
-      if (isOpen && props.server) {
-        void initRootsAndBrowse();
-      } else {
-        rawEntries.value = [];
-        selectedPath.value = '';
-      }
+    [() => props.open, () => props.server?.id, () => props.initialPath, () => props.lockedRoot],
+    ([open]) => {
+      request?.abort();
+      loading.value = false;
+      roots.value = [];
+      rawEntries.value = [];
+      currentPath.value = '';
+      requestedDirectory = undefined;
+      offset.value = 0;
+      nextOffset.value = null;
+      totalEntries.value = 0;
+      rootPath.value = '';
+      activeRoot.value = null;
+      selectedPath.value = '';
+      if (open) void initRootsAndBrowse();
     },
-    { immediate: true }
+    { immediate: true, flush: 'sync' }
   );
+
+  watch([showHidden], (_value, _old, onCleanup) => {
+    if (!props.open || !currentPath.value) return;
+    const timer = setTimeout(() => { void fetchDirectory(requestedDirectory || currentPath.value); }, 160);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  const changePage = (direction: -1 | 1) => {
+    if (!currentPath.value || loading.value) return;
+    const next = direction === 1 ? nextOffset.value : Math.max(0, offset.value - pageSize.value);
+    if (next !== null && next !== offset.value) void fetchDirectory(currentPath.value, next);
+  };
 
   return {
     loading,
+    offset,
+    nextOffset,
+    totalEntries,
+    changePage,
     showHidden,
     roots,
     activeRoot,

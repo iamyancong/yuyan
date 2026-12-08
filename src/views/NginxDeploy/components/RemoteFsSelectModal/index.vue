@@ -20,6 +20,7 @@ const visible = computed({ get: () => props.open, set: (val: boolean) => emit('u
 const {
   loading, showHidden, roots, activeRoot, currentPath, selectedPath,
   selectedOccupant, isAtRoot, breadcrumbs, tableEntries, fetchDirectory,
+  offset, nextOffset, totalEntries, changePage,
   navigateUp, drillDown, switchRoot, handleRowClick, handleRowDblClick,
   confirmSelection, isRowSelected,
 } = useRemoteFsSelect(props, emit);
@@ -132,6 +133,11 @@ const rootSelectOptions = computed(() =>
           </template>
         </YTable>
       </div>
+      <a-space v-if="offset > 0 || nextOffset !== null" class="remote-fs-pagination">
+        <a-button size="small" :disabled="loading || offset === 0" @click="changePage(-1)">上一页</a-button>
+        <span>{{ offset + 1 }} / {{ totalEntries }} 项</span>
+        <a-button size="small" :disabled="loading || nextOffset === null" @click="changePage(1)">下一页</a-button>
+      </a-space>
     </div>
 
     <template #footer>
@@ -150,7 +156,7 @@ const rootSelectOptions = computed(() =>
         </div>
         <div class="footer-actions">
           <YButton @click="emit('update:open', false)">取消</YButton>
-          <YButton type="primary" :disabled="!selectedPath && !currentPath || Boolean(selectedOccupant)" @click="confirmSelection">确定使用此路径</YButton>
+          <YButton type="primary" :disabled="loading || (!selectedPath && !currentPath) || Boolean(selectedOccupant)" @click="confirmSelection">确定使用此路径</YButton>
         </div>
       </div>
     </template>

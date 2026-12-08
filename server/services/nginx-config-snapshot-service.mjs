@@ -205,6 +205,7 @@ export async function upsertNginxConfigSnapshot({
   operator = '',
   certInfo,
   teamId,
+  expectedRevision,
 }) {
   const numericServerId = Number(serverId);
   if (!Number.isInteger(numericServerId) || numericServerId <= 0) {
@@ -226,21 +227,26 @@ export async function upsertNginxConfigSnapshot({
   const nextTargetId = Number(targetId || 0) > 0 ? Number(targetId) : null;
   const existing = db
     .prepare(
-      `SELECT id, sha256, instance_id, target_id, cert_info_json
+      `SELECT id, sha256, instance_id, target_id, cert_info_json, revision
        FROM nginx_config_snapshots
        WHERE server_id = ? AND file_path = ?`
     )
     .get(numericServerId, normalizedPath);
 
+  if (expectedRevision !== undefined && (existing?.revision ?? null) !== expectedRevision) {
+    return { changed: false, skipped: 'snapshot_changed', sha256, size, filePath: normalizedPath };
+  }
+  const certInfoJson = Array.isArray(certInfo) ? JSON.stringify(certInfo) : null;
   if (existing && existing.sha256 === sha256) {
     const resolvedInstanceId = nextInstanceId ?? (existing.instance_id ?? null);
     const resolvedTargetId = nextTargetId ?? (existing.target_id ?? null);
-    if (resolvedInstanceId !== (existing.instance_id ?? null) || resolvedTargetId !== (existing.target_id ?? null)) {
+    if (resolvedInstanceId !== (existing.instance_id ?? null) || resolvedTargetId !== (existing.target_id ?? null) ||
+      (certInfoJson !== null && certInfoJson !== existing.cert_info_json)) {
       db.prepare(
         `UPDATE nginx_config_snapshots
-         SET instance_id = ?, target_id = ?
-         WHERE id = ?`
-      ).run(resolvedInstanceId, resolvedTargetId, Number(existing.id));
+         SET instance_id = ?, target_id = ?, cert_info_json = COALESCE(?, cert_info_json), revision = revision + 1
+         WHERE id = ? AND revision = ?`
+      ).run(resolvedInstanceId, resolvedTargetId, certInfoJson, Number(existing.id), existing.revision);
     }
     return { changed: false, sha256, size, filePath: normalizedPath };
   }
@@ -248,12 +254,14 @@ export async function upsertNginxConfigSnapshot({
   const ts = new Date().toISOString();
   const normalizedSource = String(source || 'patrol').trim() || 'patrol';
   const normalizedOperator = String(operator || '').trim();
-  const certInfoJson = Array.isArray(certInfo) ? JSON.stringify(certInfo) : (existing?.cert_info_json ?? null);
 
-  db.prepare(
+  const write = db.prepare(
     `INSERT INTO nginx_config_snapshots
      (server_id, instance_id, target_id, file_path, content, sha256, size, source, cert_info_json, team_id, updated_at, updated_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE ? = 0 OR ? IS NULL OR EXISTS (
+       SELECT 1 FROM nginx_config_snapshots WHERE server_id = ? AND file_path = ? AND revision = ?
+     )
      ON CONFLICT(server_id, file_path) DO UPDATE SET
        instance_id = COALESCE(excluded.instance_id, nginx_config_snapshots.instance_id),
        target_id = COALESCE(excluded.target_id, nginx_config_snapshots.target_id),
@@ -261,13 +269,12 @@ export async function upsertNginxConfigSnapshot({
        sha256 = excluded.sha256,
        size = excluded.size,
        source = excluded.source,
-       cert_info_json = CASE
-         WHEN excluded.cert_info_json IS NOT NULL THEN excluded.cert_info_json
-         ELSE nginx_config_snapshots.cert_info_json
-       END,
+       cert_info_json = excluded.cert_info_json,
+       revision = nginx_config_snapshots.revision + 1,
        team_id = excluded.team_id,
        updated_at = excluded.updated_at,
-       updated_by = excluded.updated_by`
+       updated_by = excluded.updated_by
+     WHERE ? = 0 OR nginx_config_snapshots.revision = ?`
   ).run(
     numericServerId,
     nextInstanceId,
@@ -280,10 +287,17 @@ export async function upsertNginxConfigSnapshot({
     certInfoJson,
     effectiveTeamId,
     ts,
-    normalizedOperator
+    normalizedOperator,
+    Number(expectedRevision !== undefined),
+    expectedRevision ?? null,
+    numericServerId,
+    normalizedPath,
+    expectedRevision ?? null,
+    Number(expectedRevision !== undefined),
+    expectedRevision ?? null
   );
 
-  return { changed: true, sha256, size, filePath: normalizedPath };
+  return { changed: write.changes > 0, sha256, size, filePath: normalizedPath };
 }
 
 /**
@@ -324,7 +338,7 @@ async function listManagedSiteConfNames(sftp, sitesDir) {
       if (error) reject(error);
       else resolve(Array.isArray(list) ? list : []);
     });
-  }).catch(() => []);
+  });
   const names = [];
   for (const entry of entries) {
     const name = String(entry?.filename || '');
@@ -368,7 +382,7 @@ function withPatrolTimeout(taskPromise, timeoutMs, controller, onTimeout) {
  * @param {{ concurrency?: number, perServerTimeoutMs?: number, withSsh?: Function, teamId?: string }} [options]
  * @returns {Promise<Object>} 巡检摘要
  */
-export async function patrolNginxConfigSnapshots(options = {}) {
+export function startNginxConfigPatrol(options = {}) {
   if (activePatrolPromise) {
     throw Object.assign(new Error('Nginx 配置巡检正在执行'), {
       statusCode: 409,
@@ -377,6 +391,7 @@ export async function patrolNginxConfigSnapshots(options = {}) {
     });
   }
 
+  const runId = options.runId || crypto.randomUUID();
   const execute = async () => {
     const concurrency = Math.max(1, Math.min(Number(options.concurrency || 3), 8));
     const perServerTimeoutMs = Math.max(1000, Number(options.perServerTimeoutMs || 60_000));
@@ -411,10 +426,18 @@ export async function patrolNginxConfigSnapshots(options = {}) {
 
     let filesChecked = 0;
     let filesUpdated = 0;
+    let scannedServers = 0;
+    let failedServers = 0;
+    let skippedFiles = 0;
+    const observeRevision = db.prepare('SELECT revision FROM nginx_config_snapshots WHERE server_id = ? AND file_path = ?');
     const filesSkipped = [];
     const failures = [];
     const certs = [];
     const certDedupKeys = new Set();
+    const recordSkipped = (serverId, filePath, reason) => {
+      skippedFiles += 1;
+      if (filesSkipped.length < PATROL_MAX_SKIPPED) filesSkipped.push({ serverId, path: filePath, reason });
+    };
 
     const processServer = async (serverRow) => {
       const serverId = Number(serverRow.id);
@@ -446,7 +469,7 @@ export async function patrolNginxConfigSnapshots(options = {}) {
       };
 
       for (const inst of serverInstances) {
-        const instSudo = Boolean(inst.use_sudo || serverRow.use_sudo);
+        const instSudo = Boolean(inst.use_sudo ?? serverRow.use_sudo);
         if (inst.instance_type === 'managed') {
           const { mainConfPath } = resolveManagedInstancePaths(inst);
           addCandidate(mainConfPath, { instanceId: Number(inst.id), useSudo: instSudo });
@@ -470,35 +493,43 @@ export async function patrolNginxConfigSnapshots(options = {}) {
           addCandidate(confPath, {
             instanceId: inst ? Number(inst.id) : (target.nginx_instance_id ? Number(target.nginx_instance_id) : null),
             targetId: Number(target.id),
-            useSudo: Boolean(inst?.use_sudo || serverRow.use_sudo),
+            useSudo: Boolean(inst?.use_sudo ?? serverRow.use_sudo),
           });
         }
       }
 
       if (fileMap.size === 0 && managedInstances.length === 0) return;
 
-      const serverWithCredential = await getServerWithCredential(serverId);
-      if (!serverWithCredential) return;
-
       const controller = new AbortController();
       let activeConn = null;
       const certCache = new Map();
 
       try {
+        const serverWithCredential = await getServerWithCredential(serverId);
+        if (!serverWithCredential) throw new Error('服务器已删除或无凭据');
         await withPatrolTimeout(
           sshRunner(serverWithCredential, async (conn) => {
             activeConn = conn;
+            scannedServers += 1;
             if (managedInstances.length > 0) {
               const sftp = await getSftp(conn).catch(() => null);
+              if (!sftp) recordSkipped(serverId, '', 'managed_directory_unavailable');
               if (sftp) {
                 for (const inst of managedInstances) {
                   if (controller.signal.aborted) break;
                   const { sitesDir } = resolveManagedInstancePaths(inst);
-                  const confNames = await listManagedSiteConfNames(sftp, sitesDir);
+                  let confNames;
+                  try {
+                    confNames = await listManagedSiteConfNames(sftp, sitesDir);
+                  } catch {
+                    recordSkipped(serverId, sitesDir, 'managed_directory_unavailable');
+                    continue;
+                  }
+                  if (confNames.length >= PATROL_SITES_DIR_LIMIT) recordSkipped(serverId, sitesDir, 'managed_directory_truncated');
                   for (const name of confNames) {
                     addCandidate(path.posix.join(sitesDir, name), {
                       instanceId: Number(inst.id),
-                      useSudo: Boolean(inst.use_sudo || serverRow.use_sudo),
+                      useSudo: Boolean(inst.use_sudo ?? serverRow.use_sudo),
                     });
                   }
                 }
@@ -507,6 +538,7 @@ export async function patrolNginxConfigSnapshots(options = {}) {
 
             for (const item of fileMap.values()) {
               if (controller.signal.aborted) break;
+              const expectedRevision = observeRevision.get(serverId, item.filePath)?.revision ?? null;
               let readResult;
               try {
                 readResult = await readRemoteTextSafe(conn, {
@@ -519,14 +551,12 @@ export async function patrolNginxConfigSnapshots(options = {}) {
                 const reason = readError?.code === 'ERR_FILE_TOO_LARGE'
                   ? 'too_large'
                   : String(readError?.code || readError?.message || 'read_failed');
-                if (filesSkipped.length < PATROL_MAX_SKIPPED) {
-                  filesSkipped.push({ path: item.filePath, reason });
-                }
+                recordSkipped(serverId, item.filePath, reason);
                 continue;
               }
 
               if (!readResult.exists) {
-                // 目标文件不存在时保留已有快照不删除
+                recordSkipped(serverId, item.filePath, 'missing');
                 continue;
               }
 
@@ -556,6 +586,7 @@ export async function patrolNginxConfigSnapshots(options = {}) {
                 }
               }
 
+              if (controller.signal.aborted) break;
               const upsertResult = await upsertNginxConfigSnapshot({
                 serverId,
                 instanceId: item.instanceId,
@@ -565,6 +596,7 @@ export async function patrolNginxConfigSnapshots(options = {}) {
                 source: 'patrol',
                 operator: 'patrol',
                 certInfo,
+                expectedRevision,
                 teamId: effectiveTeamId,
               });
               if (upsertResult.changed) {
@@ -577,6 +609,7 @@ export async function patrolNginxConfigSnapshots(options = {}) {
           () => activeConn?.end?.()
         );
       } catch (error) {
+        failedServers += 1;
         if (failures.length < PATROL_MAX_FAILURES) {
           failures.push({
             serverId,
@@ -598,9 +631,13 @@ export async function patrolNginxConfigSnapshots(options = {}) {
     await Promise.all(workers);
 
     const summary = {
+      runId,
       startedAt,
       finishedAt: new Date().toISOString(),
       servers: servers.length,
+      scannedServers,
+      failedServers,
+      skippedFiles,
       filesChecked,
       filesUpdated,
       filesSkipped,
@@ -625,7 +662,12 @@ export async function patrolNginxConfigSnapshots(options = {}) {
   activePatrolPromise = execute().finally(() => {
     activePatrolPromise = null;
   });
-  return activePatrolPromise;
+  return { runId, completion: activePatrolPromise };
+}
+
+/** 运行巡检并等待终态，供调度器和同步 API 使用。 */
+export async function patrolNginxConfigSnapshots(options = {}) {
+  return startNginxConfigPatrol(options).completion;
 }
 
 /**

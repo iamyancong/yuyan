@@ -88,6 +88,11 @@ const inlineCleanSelectOptions = INLINE_BACKUP_CLEAN_OPTIONS.map((item) =>
         @cancel="gov.cancelPruneBackups"
         @dismiss="gov.dismissPruneBanner"
       />
+      <a-alert v-if="gov.pruneStatusUnconfirmed.value" type="warning" show-icon message="暂时无法确认清理状态">
+        <template #action>
+          <YButton size="small" @click="gov.retryPruneStatus">重试查询</YButton>
+        </template>
+      </a-alert>
 
       <div v-if="gov.report.value?.stateRoot?.path" class="sg-path-bar">
         <span><DatabaseOutlined /> 外置状态仓：<code>{{ gov.report.value.stateRoot.path }}</code></span>

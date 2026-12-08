@@ -50,7 +50,7 @@ const handleOpenNginxRuntime = async () => {
       :project-name="project.projectName"
       :default-branch="project.defaultBranch"
       :servers="serverState.servers.value"
-      :targets="targetState.targets.value"
+      :targets="targetState.allTargets.value"
       @create-server="serverState.openCreateServer"
       @nginx-manage="handleOpenNginxRuntime"
       @central-backup="serverState.openCentralBackupDrawer"

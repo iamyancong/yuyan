@@ -3,7 +3,7 @@ import { getVisibleNginxInstances } from '../DeployServerNginxCell/constant.ts';
 import type { RuntimeAwareDeployTarget } from '../../types';
 
 /** 流程第二步（Nginx 关联配置）诊断状态 */
-export type Step2DiagnosticState = 'no_server' | 'no_instance' | 'unlinked_targets' | 'healthy';
+export type Step2DiagnosticState = 'no_server' | 'no_instance' | 'no_targets' | 'unlinked_targets' | 'healthy';
 
 /** 流程第二步诊断结果快照 */
 export interface Step2Diagnostic {
@@ -45,7 +45,14 @@ export function calcStep2Diagnostic(
   }
 
   const frontendTargets = targets.filter((t) => t.projectType !== 'backend');
-  const unlinkedCount = frontendTargets.filter((t) => !t.nginxInstanceId).length;
+  if (!frontendTargets.length) {
+    return { state: 'no_targets', tagText: '暂无前端目标', tagColor: 'processing', tooltip: '当前还没有需要关联的前端目标' };
+  }
+  const visibleByServer = new Map(servers.map((server) => [
+    server.id,
+    new Set(getVisibleNginxInstances(server).map((instance) => instance.id)),
+  ]));
+  const unlinkedCount = frontendTargets.filter((target) => !visibleByServer.get(target.serverId)?.has(target.nginxInstanceId)).length;
   if (unlinkedCount > 0) {
     return {
       state: 'unlinked_targets',

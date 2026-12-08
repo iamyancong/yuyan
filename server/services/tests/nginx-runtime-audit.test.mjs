@@ -8,7 +8,7 @@ import { Client } from 'ssh2';
 import { __resetTestHooks, __setTestHooks } from '../test-hooks.mjs';
 import { YUYAN_NGINX_SCRIPT_VERSION } from '../nginx-runtime-detect.mjs';
 
-test('pid 自动修复与 upgrade 动作会写入审计钩子', async (t) => {
+test('状态查询保持只读，upgrade 动作会写入审计钩子', async (t) => {
   process.env.YUYAN_ALLOW_TEST_HOOKS = '1';
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-ngx-audit-'));
   process.env.DEPLOY_DATA_DIR = root;
@@ -85,6 +85,8 @@ test('pid 自动修复与 upgrade 动作会写入审计钩子', async (t) => {
       let stderr = '';
       if (command.includes('uname')) {
         stdout = 'Linux\nx86_64\n';
+      } else if (command.includes('nginx: master process')) {
+        stdout = '4242\n';
       } else if (command.includes('echo nginx=')) {
         stdout = 'nginx=1\nscript=1\nconf=1\n';
       } else if (command.includes('test -f') && command.includes('yuyan-nginx.sh')) {
@@ -111,12 +113,10 @@ test('pid 自动修复与 upgrade 动作会写入审计钩子', async (t) => {
   };
 
   const status = await runtime.getNginxInstanceStatus(managed.id);
-  assert.equal(status.pidRepaired, true);
+  assert.equal(status.pidRepaired, false);
   assert.equal(status.running, true);
-  assert.ok(
-    audits.some((item) => item.action === 'nginx_pid_auto_repaired' && item.body.pid === 4242),
-    'pid 修复应记审计'
-  );
+  assert.equal(status.masterPid, 4242);
+  assert.equal(audits.some((item) => item.action === 'nginx_pid_auto_repaired'), false);
 
   audits.length = 0;
   const upgradeResult = await runtime.runNginxInstanceAction(managed.id, 'upgrade');

@@ -1,8 +1,9 @@
 import { DeployResultUnconfirmed, reconcileDeployTask } from './deployTaskRecovery';
-import { normalizeDeployHttpError } from './deployResponsePolicy';
+import { extractApiErrorInfo, normalizeDeployHttpError } from './deployResponsePolicy';
 import { CENTRAL_LIST_READ_TIMEOUT_MS, isReadCancelled, isRecoverableReadError, recoverCentralRead } from '@/utils/centralReadRecovery';
 import axios from 'axios';
 import {
+  cancelAgentOperation,
   deployBackendTargetFromDesktop,
   generateOpenApiFromDesktop,
   getLatestDesktopOpenApi,
@@ -322,6 +323,8 @@ export interface DeployTarget {
 
 /** 部署目标保存参数 */
 export interface DeployTargetPayload {
+  /** 编辑时用于校验用户看到的配置版本。 */
+  expectedUpdatedAt?: string;
   projectSource: DeployProjectSource;
   projectId: number;
   projectName: string;
@@ -604,7 +607,7 @@ export interface DeployRecordQuery {
 
 /** 部署目标查询参数 */
 export interface DeployTargetQuery {
-  projectId?: number;
+  projectId?: number | string;
   projectPath?: string;
   projectName?: string;
   projectKeyword?: string;
@@ -649,6 +652,8 @@ export interface DeployProgressOptions {
   operationId?: string;
   /** 连接恢复状态不代表执行失败。 */
   onConnection?: (recovering: boolean) => void;
+  /** 本机 Agent 启动操作后返回其稳定标识。 */
+  onLocalOperation?: (operationId: string) => void;
   signal?: AbortSignal;
   onEvent?: (event: DeployProgressEvent) => void;
   /** 已从快照拿到的最大事件序号，流式订阅只补发之后的事件（#61） */
@@ -787,6 +792,8 @@ export interface NginxInstance {
   statusOutput: string;
   initializedAt: string;
   targetCount: number;
+  /** 最近一次显式配置校验结果。 */
+  configCheckStatus?: 'success' | 'failed' | '';
   createdAt: string;
   updatedAt: string;
 }
@@ -1089,7 +1096,8 @@ export const createDeployServer = (payload: DeployServerPayload) => client.post(
 export const updateDeployServer = (id: number, payload: DeployServerPayload) => client.put(`/servers/${id}`, payload).then(unwrap<DeployServer>);
 
 /** 删除服务器 */
-export const deleteDeployServer = (id: number, expectedName: string) => client.delete(`/servers/${id}`, { params: { expectedName } });
+export const deleteDeployServer = (id: number, expectedName: string) =>
+  client.delete(`/servers/${id}`, { params: { expectedName, cleanupNginx: 1 } });
 
 /** 测试服务器连接 */
 export const testDeployServer = (id: number) =>
@@ -1636,8 +1644,8 @@ export const createDeployTarget = (payload: DeployTargetPayload) => client.post(
 export const updateDeployTarget = (id: number, payload: DeployTargetPayload) => client.put(`/targets/${id}`, payload).then(unwrap<DeployTarget>);
 
 /** 获取部署目标的目录清理预览（用于清空后替换发布前的二次确认） */
-export const getTargetCleanupPreview = (targetId: number) =>
-  client.get(`/targets/${targetId}/cleanup-preview`).then(unwrap<DeployTargetCleanupPreview>);
+export const getTargetCleanupPreview = (targetId: number, signal?: AbortSignal) =>
+  client.get(`/targets/${targetId}/cleanup-preview`, { signal }).then(unwrap<DeployTargetCleanupPreview>);
 
 /** 删除部署目标 */
 export const deleteDeployTarget = (id: number, expectedName: string) => client.delete(`/targets/${id}`, { params: { expectedName } });
@@ -1762,6 +1770,7 @@ export interface CentralBackupSettings {
 
 /** 中央库最近一次备份执行记录 */
 export interface CentralBackupLastRun {
+  runId?: string;
   runAt: string;
   status: 'success' | 'failed' | 'running' | '';
   trigger: 'schedule' | 'manual' | '';
@@ -1783,12 +1792,16 @@ export interface NginxConfigPatrolCert {
 
 /** Nginx 配置巡检摘要 */
 export interface NginxConfigPatrolSummary {
+  runId?: string;
   startedAt: string;
   finishedAt: string;
   servers: number;
+  scannedServers?: number;
+  failedServers?: number;
+  skippedFiles?: number;
   filesChecked: number;
   filesUpdated: number;
-  filesSkipped: Array<{ path: string; reason: string }>;
+  filesSkipped: Array<{ serverId?: number; path: string; reason: string }>;
   failures: Array<{ serverId: number; serverName: string; error: string }>;
   certs: NginxConfigPatrolCert[];
 }
@@ -1798,6 +1811,7 @@ export interface CentralBackupStatus {
   settings: CentralBackupSettings;
   last: CentralBackupLastRun;
   lastSuccessAt: string;
+  lastSuccessDestination?: Pick<CentralBackupSettings, 'serverId' | 'serverName' | 'serverHost' | 'serverPort' | 'remoteDir'> & { hashVerified: boolean };
   running: boolean;
   patrolRunning: boolean;
   patrol: NginxConfigPatrolSummary | null;
@@ -1855,9 +1869,17 @@ export const updateCentralBackupSettings = (payload: CentralBackupSettingsPayloa
 export const runCentralBackup = () =>
   client.post('/central-backup/run', {}, { timeout: 600_000 }).then(unwrap<CentralBackupRunResult>);
 
+/** 启动后台中央库备份并取得任务标识。 */
+export const startCentralBackup = () =>
+  client.post('/central-backup/run', {}, { params: { background: 1 } }).then(unwrap<{ runId: string }>);
+
 /** 手动触发一次 Nginx 配置与证书到期巡检 */
 export const runNginxConfigPatrol = () =>
   client.post('/central-backup/patrol', {}, { timeout: 180_000 }).then(unwrap<NginxConfigPatrolSummary>);
+
+/** 启动后台巡检并取得任务标识。 */
+export const startNginxConfigPatrol = () =>
+  client.post('/central-backup/patrol', {}, { params: { background: 1 } }).then(unwrap<{ runId: string }>);
 
 /** 获取部署目标 Nginx 配置中央快照（只读） */
 export const getTargetNginxCentralSnapshot = (targetId: number, signal?: AbortSignal) =>
@@ -1990,21 +2012,25 @@ export async function subscribeDeployEvents(options: {
  * 停止部署目标运行中的发布任务。
  * @param targetId 部署目标 ID
  * @param projectType 项目类型
- * @param payload 停止操作附带上下文（操作人与角色）
- * @returns 停止后的发布任务快照
+ * @param identity 用户正在观察的确切任务标识
  */
 export async function stopTargetDeploy(
   targetId: number,
   projectType: DeployTarget['projectType'],
-  payload?: { operator?: string; role?: string }
+  identity: { taskId?: number; operationId?: string; localOperationId?: string }
 ) {
   if (projectType === 'backend') {
-    const snapshot = await getTargetDeployProgress(targetId, projectType);
-    const operation = await client.post(`/operations/${snapshot.operationId}/cancel`, payload).then(unwrap<CentralDeployOperation>);
-    return mapCentralDeployOperation(operation, targetId);
+    if (identity.localOperationId) {
+      await cancelAgentOperation(identity.localOperationId);
+      return;
+    }
+    if (!identity.operationId) throw new Error('尚未取得发布任务标识，请等待任务开始');
+    await client.post(`/operations/${encodeURIComponent(identity.operationId)}/cancel`, {}).then(unwrap<CentralDeployOperation>);
+    return;
   }
+  if (!identity.taskId) throw new Error('尚未取得发布任务标识，请等待任务开始');
   const url = await getTargetExecutionApiUrl(`/targets/${targetId}/deploy/stop`, projectType);
-  return axios.post(url, payload, { headers: getDeployApiAuthHeaders() }).then(unwrap<DeployProgressSnapshot>);
+  await axios.post(url, { taskId: identity.taskId }, { headers: getDeployApiAuthHeaders() }).then(unwrap<DeployProgressSnapshot>);
 }
 
 /** 检测后端项目配置 */
@@ -2110,7 +2136,8 @@ function decodeResponseHeader(value: string | null) {
 async function consumeProgressStreamOnce<T extends DeployTaskResult = DeployRecord>(response: Response, options: DeployProgressOptions): Promise<T> {
   if (!response.ok) {
     const data = await parseJsonOrText(response);
-    const error = new Error(typeof data === 'string' ? data : data?.error || data?.message || '请求失败') as Error & {
+    const { code, message } = extractApiErrorInfo(data);
+    const error = new Error(typeof data === 'string' ? data : message || '请求失败') as Error & {
       status?: number;
       data?: unknown;
       code?: string;
@@ -2118,8 +2145,8 @@ async function consumeProgressStreamOnce<T extends DeployTaskResult = DeployReco
     };
     error.status = response.status;
     error.data = data;
-    if (data && typeof data === 'object' && typeof data.code === 'string') error.code = data.code;
-    if (data && typeof data === 'object' && data.details) error.details = data.details;
+    if (code) error.code = code;
+    if (data && typeof data === 'object') error.details = data.details ?? data.error?.details;
     throw error;
   }
 
@@ -2230,6 +2257,7 @@ export async function generateTargetOpenApiWithProgress(
   return generateOpenApiFromDesktop(targetId, payload, {
     signal: options.signal,
     onOperation(operation) {
+      options.onLocalOperation?.(operation.id);
       if (operation.progress) {
         options.onEvent?.({ type: 'stage', ...operation.progress, timestamp: new Date().toISOString() });
       }
@@ -2264,6 +2292,7 @@ export async function deployTargetWithProgress(
       signal: options.signal,
       onConnection: options.onConnection,
       onOperation(current) {
+        options.onLocalOperation?.(current.id);
         if (current.progress) {
           options.onEvent?.({
             type: 'stage',
@@ -2282,6 +2311,9 @@ export async function deployTargetWithProgress(
         emittedLogCount = current.logs.length;
       },
     });
+    if (operation.status === 'cancelled') {
+      return { status: 'stopped', message: operation.error?.message || '发布任务已停止' } as DeployTaskResult;
+    }
     if (operation.error?.code === 'central_result_unconfirmed' && operation.result?.centralOperationId) {
       options.onConnection?.(true);
       const confirmed = await reconcileDeployTask<DeployTaskResult>(async (signal) => {
@@ -2816,6 +2848,10 @@ export interface RemoteFsListResult {
   rootPath: string;
   isAtRoot: boolean;
   truncated: boolean;
+  totalEntries?: number;
+  offset?: number;
+  pageSize?: number;
+  nextOffset?: number | null;
   entries: RemoteFsEntry[];
 }
 
@@ -2839,16 +2875,17 @@ export interface RemoteExecResult {
 }
 
 /** 获取服务器远程文件浏览允许根列表 */
-export const getServerFsRoots = (serverId: number): Promise<{ roots: RemoteFsRoot[] }> =>
-  client.get(`/servers/${serverId}/fs/roots`).then(unwrap<{ roots: RemoteFsRoot[] }>);
+export const getServerFsRoots = (serverId: number, signal?: AbortSignal): Promise<{ roots: RemoteFsRoot[] }> =>
+  client.get(`/servers/${serverId}/fs/roots`, { signal }).then(unwrap<{ roots: RemoteFsRoot[] }>);
 
 /** 获取服务器指定目录下的文件与目录列表 */
 export const listServerFsEntries = (
   serverId: number,
   path?: string,
-  options?: { limit?: number }
+  options?: { limit?: number; offset?: number; keyword?: string; includeHidden?: boolean; directoryOnly?: boolean; sortField?: string; sortAsc?: boolean },
+  signal?: AbortSignal
 ): Promise<RemoteFsListResult> =>
-  client.get(`/servers/${serverId}/fs/list`, { params: { path, ...options } }).then(unwrap<RemoteFsListResult>);
+  client.get(`/servers/${serverId}/fs/list`, { params: { path, ...options }, signal }).then(unwrap<RemoteFsListResult>);
 
 /** 读取服务器远程文本文件进行只读预览 */
 export const readServerFsContent = (

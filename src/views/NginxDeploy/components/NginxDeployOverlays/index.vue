@@ -345,7 +345,7 @@ const updateTargetForm = (values: Partial<DeployTargetPayload>) => {
     :progress="promotionState.progress"
     :readonly-reason="promotionState.permissions?.value?.readonlyReason || ''"
     @update:open="(v: boolean) => { promotionState!.open.value = v; }"
-    @update:selected-mode="(v: any) => { promotionState!.selectedMode.value = v; }"
+    @update:selected-mode="promotionState.selectMode"
     @update:force-install-dependencies="(v: boolean) => { promotionState!.forceInstallDependencies.value = v; }"
     @update:clean-replace-confirmed="(v: boolean) => { promotionState!.cleanReplaceConfirmed.value = v; }"
     @reload-preview="promotionState.reloadPreview"

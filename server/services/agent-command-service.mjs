@@ -171,8 +171,17 @@ function appendOperationLogsBatch(operationId, entries) {
   updateAgentOperationInternal(operationId, { logs });
 }
 
+/** 标记请求即将发出，之后取消必须等待该请求的中央任务标识。 */
+function beginRemoteDeployment(operationId) {
+  const entry = activeOperationControllers.get(operationId);
+  entry.controller.signal.throwIfAborted();
+  entry.remoteRequestStarted = true;
+  return entry.resolveRemoteIdentity;
+}
+
 /** 以流式方式调用中央前端发布接口，实时回写阶段与关键日志；同时兼容普通 JSON 响应。 */
 async function deployFrontendViaCentral(operation, { targetId, body: bodyPayload }, signal) {
+  signal.throwIfAborted();
   const context = resolveApiContext('server');
   const route = `/deploy-api/targets/${targetId}/deploy?stream=1`.replace(/^\/deploy-api(?=\/|$)/, context.routePrefix);
   const headers = {
@@ -184,6 +193,16 @@ async function deployFrontendViaCentral(operation, { targetId, body: bodyPayload
     'X-GitLab-Token': context.settings.gitlabToken,
     'X-GitLab-Host': context.settings.gitlabHost,
   };
+  const resolveRemoteIdentity = beginRemoteDeployment(operation.id);
+  try {
+    return await observeFrontendDeployment(operation, context, route, headers, bodyPayload, signal, resolveRemoteIdentity);
+  } finally {
+    resolveRemoteIdentity(null);
+  }
+}
+
+/** 读取中央发布流并在首个含任务 ID 的事件到达时通知待停止请求。 */
+async function observeFrontendDeployment(operation, context, route, headers, bodyPayload, signal, resolveRemoteIdentity) {
   let response;
   try {
     response = await fetch(`${context.baseUrl}${route}`, {
@@ -220,6 +239,7 @@ async function deployFrontendViaCentral(operation, { targetId, body: bodyPayload
   let buffer = '';
   let result = null;
   let streamError = null;
+  let observedTaskId = null;
   let pendingLogs = [];
   let lastFlushAt = Date.now();
   const flushLogs = () => {
@@ -236,6 +256,11 @@ async function deployFrontendViaCentral(operation, { targetId, body: bodyPayload
       event = JSON.parse(trimmed);
     } catch {
       return;
+    }
+    if (!observedTaskId && Number.isSafeInteger(event.taskId) && event.taskId > 0) {
+      observedTaskId = event.taskId;
+      updateAgentOperationInternal(operation.id, { result: { deployTaskId: observedTaskId } });
+      resolveRemoteIdentity({ deployTaskId: observedTaskId });
     }
     if (event.type === 'stage') {
       flushLogs();
@@ -369,7 +394,11 @@ async function deployBackendViaCentral(operation, payload, target, settings, sig
     );
   }
   updateOperationProgress(operation.id, 'artifact_job', 50, '正在中央创建受控产物任务');
-  const job = (await callYuyanApi('/deploy-api/artifact-jobs', {
+  signal.throwIfAborted();
+  const resolveRemoteIdentity = beginRemoteDeployment(operation.id);
+  let job;
+  try {
+    job = (await callYuyanApi('/deploy-api/artifact-jobs', {
     scope: 'server',
     method: 'POST',
     body: {
@@ -384,10 +413,16 @@ async function deployBackendViaCentral(operation, payload, target, settings, sig
       idempotencyKey: `mcp-${operation.id}`,
     },
     signal,
-  })).data;
+    })).data;
+    resolveRemoteIdentity({ centralOperationId: job.operationId });
+  } finally {
+    resolveRemoteIdentity(null);
+  }
   updateAgentOperationInternal(operation.id, {
     result: { centralOperationId: job.operationId, artifactJobId: job.id },
   });
+  await activeOperationControllers.get(operation.id)?.remoteStop?.catch(() => undefined);
+  signal.throwIfAborted();
   const handle = await fs.open(artifact.artifactPath, 'r');
   try {
     const chunkSize = 4 * 1024 * 1024;
@@ -646,7 +681,7 @@ async function buildProjectConfigPlan(workspace, args) {
     projectDescription: String(args.description || existing?.projectDescription || ''),
     projectPath: String(args.projectPath || existing?.projectPath || projectName),
     repositoryUrl: String(args.repositoryUrl || existing?.repositoryUrl || workspace.remoteUrl || ''),
-    defaultBranch: String(args.branch || workspace.branch || existing?.defaultBranch || 'dev'),
+    defaultBranch: String(args.branch || workspace.branch || existing?.defaultBranch || ''),
     envName: String(args.envName || existing?.envName || '测试'),
     serverId,
     nginxInstanceId: isBackend ? 0 : targetInstanceId,
@@ -711,6 +746,7 @@ async function buildProjectConfigPlan(workspace, args) {
     !proposed.projectId && 'projectId',
     !proposed.serverId && 'serverId',
     !proposed.repositoryUrl && 'repositoryUrl',
+    !proposed.defaultBranch && 'defaultBranch',
     !isBackend && !proposed.nginxInstanceId && 'nginxInstanceId',
   ].filter(Boolean);
   return {
@@ -915,6 +951,7 @@ async function runApprovedOperation(operationId) {
         requireTargetWorkspaceMatch(target, workspace);
       }
     } catch (error) {
+      if (getAgentOperationInternal(operationId)?.status !== 'queued') return;
       updateAgentOperationInternal(operationId, {
         status: 'expired',
         error: {
@@ -927,8 +964,16 @@ async function runApprovedOperation(operationId) {
       return;
     }
   }
+  if (getAgentOperationInternal(operationId)?.status !== 'queued') return;
   const controller = new AbortController();
-  activeOperationControllers.set(operationId, { controller, actor: operation.actor });
+  const remote = operation.toolName === 'yuyan_deploy_target' ? Promise.withResolvers() : null;
+  activeOperationControllers.set(operationId, {
+    controller,
+    actor: operation.actor,
+    remoteIdentity: remote?.promise,
+    resolveRemoteIdentity: remote?.resolve,
+    remoteRequestStarted: false,
+  });
   const rollbackAuditMeta = operation.toolName === 'yuyan_rollback_deployment'
     ? {
         expectedCurrentCommitSha: payload.expectedCurrentCommitSha || '',
@@ -979,7 +1024,7 @@ async function runApprovedOperation(operationId) {
       result = (await callYuyanApi(route, {
         scope: 'server',
         method: plan.data.targetId ? 'PUT' : 'POST',
-        body: plan.data.proposed,
+        body: { ...plan.data.proposed, ...(currentTarget ? { expectedUpdatedAt: currentTarget.updatedAt } : {}) },
         signal: controller.signal,
       })).data;
     } else if (operation.toolName === 'yuyan_create_microapp') {
@@ -992,6 +1037,7 @@ async function runApprovedOperation(operationId) {
       const settings = getAgentRuntimeSettings({ includeSecrets: true });
       if (!settings.hasGitlabCredential) throw new AgentError('credential_required', '发布需要先在雨燕登录 GitLab');
       const { target } = await getConfiguredTarget(payload.targetId);
+      controller.signal.throwIfAborted();
       updateOperationProgress(operationId, 'deploy', 8, `正在发布目标 ${payload.targetId}`);
       const expectedCommitPatch = payload.expectedCommitSha ? { expectedCommitSha: payload.expectedCommitSha } : null;
       result = target.projectType === 'backend'
@@ -1002,6 +1048,7 @@ async function runApprovedOperation(operationId) {
               branch: payload.branch,
               gitlabToken: settings.gitlabToken,
               operator: `mcp:${operation.client}`,
+              requireNewTask: true,
               ...expectedCommitPatch,
             },
           }, controller.signal);
@@ -1105,6 +1152,7 @@ async function runApprovedOperation(operationId) {
       ...rollbackAuditMeta,
     });
   } finally {
+    remote?.resolve(null);
     activeOperationControllers.delete(operationId);
   }
 }
@@ -1225,19 +1273,48 @@ export async function cancelAgentOperation(operationId) {
     return updated;
   }
   if (operation.status !== 'running') throw new AgentError('operation_not_cancellable', '当前任务状态不可取消');
-  activeOperationControllers.get(operationId)?.controller.abort();
-  const payload = getAgentOperationPayload(operationId);
-  const centralOperationId = String(operation.result?.centralOperationId || '');
-  if (centralOperationId) {
-    await callYuyanApi(`/deploy-api/operations/${encodeURIComponent(centralOperationId)}/cancel`, {
-      scope: 'server', method: 'POST', body: {},
-    }).catch(() => undefined);
+  const entry = activeOperationControllers.get(operationId);
+  if (!entry) throw new AgentError('operation_cancel_unconfirmed', '无法连接正在运行的任务，请重新查询状态后重试', { retryable: true });
+  if (!entry.remoteStop) {
+    entry.remoteStop = cancelRunningAgentOperation(operation, entry).finally(() => { delete entry.remoteStop; });
   }
-  if (operation.toolName === 'yuyan_deploy_target' || operation.toolName === 'yuyan_generate_openapi') {
-    if (!centralOperationId) {
-      await callYuyanApi(`/deploy-api/targets/${payload.targetId}/deploy/stop`, { scope: 'local', method: 'POST', body: {} }).catch(() => undefined);
+  const timeout = AbortSignal.timeout(12_000);
+  return Promise.race([
+    entry.remoteStop,
+    new Promise((_, reject) => timeout.addEventListener('abort', () => reject(
+      new AgentError('operation_cancel_unconfirmed', '仍在等待中央停止确认，可稍后查询任务状态', { retryable: true }),
+    ), { once: true })),
+  ]);
+}
+
+/** 停止远端的准确任务，再关闭本地执行或观察。 */
+async function cancelRunningAgentOperation(operation, entry) {
+  const operationId = operation.id;
+  const payload = getAgentOperationPayload(operationId);
+  let identity = operation.result;
+  if (!identity?.centralOperationId && !identity?.deployTaskId && entry.remoteRequestStarted) {
+    identity = await entry.remoteIdentity;
+    if (!identity) {
+      const latest = getAgentOperation(operationId);
+      if (latest.status === 'succeeded') return latest;
+      throw new AgentError('operation_cancel_unconfirmed', '尚未取得中央任务编号，无法确认停止。请稍后查询任务状态后重试', { retryable: true });
     }
   }
+  const centralOperationId = String(identity?.centralOperationId || '');
+  const deployTaskId = identity?.deployTaskId;
+  if (centralOperationId) {
+    const { data } = await callYuyanApi(`/deploy-api/operations/${encodeURIComponent(centralOperationId)}/cancel`, {
+      scope: 'server', method: 'POST', body: {},
+    });
+    if (['succeeded', 'failed', 'expired'].includes(data?.status)) return getAgentOperation(operationId);
+  } else if (deployTaskId) {
+    await callYuyanApi(`/deploy-api/targets/${payload.targetId}/deploy/stop`, {
+      scope: 'server', method: 'POST', body: { taskId: deployTaskId },
+    });
+  }
+  const latest = getAgentOperation(operationId);
+  if (latest.status !== 'running') return latest;
+  entry.controller.abort();
   const updated = updateAgentOperation(operationId, { status: 'cancelled', error: { code: 'cancelled', message: '已请求安全停止任务', retryable: true } });
   appendAgentAudit({ action: 'operation_cancelled', operationId, toolName: operation.toolName, client: operation.client });
   return updated;

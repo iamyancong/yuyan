@@ -1,4 +1,5 @@
 import { useRoute } from 'vue-router';
+import { reactive } from 'vue';
 import type { DeployProjectContext } from '../types';
 
 /**
@@ -7,12 +8,12 @@ import type { DeployProjectContext } from '../types';
  */
 export function useNginxDeployProjectContext(): DeployProjectContext {
   const route = useRoute();
-  return {
-    projectId: Number(route.query.projectId || 0),
-    projectName: String(route.query.projectName || ''),
-    projectDescription: String(route.query.projectDescription || ''),
-    projectPath: String(route.query.projectPath || ''),
-    repositoryUrl: String(route.query.repositoryUrl || ''),
-    defaultBranch: String(route.query.defaultBranch || 'dev'),
-  };
+  return reactive({
+    get projectId() { return Number(route.query.projectId || 0); },
+    get projectName() { return String(route.query.projectName || ''); },
+    get projectDescription() { return String(route.query.projectDescription || ''); },
+    get projectPath() { return String(route.query.projectPath || ''); },
+    get repositoryUrl() { return String(route.query.repositoryUrl || ''); },
+    get defaultBranch() { return String(route.query.defaultBranch || ''); },
+  });
 }

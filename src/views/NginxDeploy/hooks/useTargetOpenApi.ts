@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue';
+import { computed, onScopeDispose, ref, watch, type Ref } from 'vue';
 import message from 'ant-design-vue/es/message';
 import {
   generateTargetOpenApiWithProgress,
@@ -32,7 +32,26 @@ export function useTargetOpenApi(params: UseTargetOpenApiParams) {
   const errorMessage = ref('');
   const events = ref<DeployProgressEvent[]>([]);
   let abortController: AbortController | null = null;
+  let drawerSequence = 0;
+  const localOperationId = ref('');
 
+  /** 清空当前预览并取消对应设备上的生成任务。 */
+  const clearOpenApiData = () => {
+    drawerSequence += 1;
+    abortController?.abort();
+    abortController = null;
+    localOperationId.value = '';
+    generating.value = false;
+    loading.value = false;
+    activeTarget.value = null;
+    artifact.value = null;
+    content.value = '';
+    events.value = [];
+    errorMessage.value = '';
+    drawerOpen.value = false;
+  };
+  watch(drawerOpen, (open) => { if (!open) clearOpenApiData(); }, { flush: 'sync' });
+  onScopeDispose(clearOpenApiData);
   /** 当前生成进度 */
   const percent = computed(() => {
     const stage = [...events.value].reverse().find((event) => event.type === 'stage');
@@ -57,9 +76,12 @@ export function useTargetOpenApi(params: UseTargetOpenApiParams) {
     .join('\n'));
 
   /** 读取指定产物内容。 */
-  const loadArtifact = async (nextArtifact: OpenApiArtifact) => {
+  const loadArtifact = async (nextArtifact: OpenApiArtifact, sequence: number) => {
+    const nextContent = await getOpenApiArtifactContent(nextArtifact.id);
+    if (sequence !== drawerSequence || !drawerOpen.value) return false;
     artifact.value = nextArtifact;
-    content.value = await getOpenApiArtifactContent(nextArtifact.id);
+    content.value = nextContent;
+    return true;
   };
 
   /**
@@ -70,7 +92,20 @@ export function useTargetOpenApi(params: UseTargetOpenApiParams) {
   const generateOpenApi = async (force = true, silent = false) => {
     const target = activeTarget.value;
     if (!target || generating.value) return;
-    abortController = new AbortController();
+    const sequence = drawerSequence;
+    const controller = new AbortController();
+    let operationId = '';
+    let cancellationRequested = false;
+    const cancelOnClose = () => {
+      if (!operationId || cancellationRequested) return;
+      cancellationRequested = true;
+      void stopTargetDeploy(target.id, 'backend', { localOperationId: operationId }).catch((error) => {
+        if (error?.code !== 'operation_not_cancellable') message.warning(`OpenAPI 停止未确认：${getErrorMessage(error)}`);
+      });
+    };
+    controller.signal.addEventListener('abort', cancelOnClose, { once: true });
+    abortController = controller;
+    localOperationId.value = '';
     generating.value = true;
     errorMessage.value = '';
     events.value = [];
@@ -83,14 +118,21 @@ export function useTargetOpenApi(params: UseTargetOpenApiParams) {
           gitlabToken: String(params.authState.value.token || ''),
         },
         {
-          signal: abortController.signal,
-          onEvent: (event) => events.value.push(event),
+          signal: controller.signal,
+          onLocalOperation(id) {
+            operationId = id;
+            if (controller.signal.aborted) cancelOnClose();
+            if (sequence === drawerSequence) localOperationId.value = id;
+          },
+          onEvent(event) {
+            if (sequence === drawerSequence) events.value.push(event);
+          },
         }
       );
-      await loadArtifact(result);
-      if (!silent) message.success('OpenAPI 生成完成');
+      if (await loadArtifact(result, sequence) && !silent) message.success('OpenAPI 生成完成');
     } catch (error: any) {
-      if (isAbortError(error) || abortController?.signal.aborted) {
+      if (sequence !== drawerSequence || !drawerOpen.value) return;
+      if (isAbortError(error) || controller.signal.aborted) {
         message.warning('已请求取消 OpenAPI 生成');
       } else {
         const errorMsg = getErrorMessage(error);
@@ -98,8 +140,12 @@ export function useTargetOpenApi(params: UseTargetOpenApiParams) {
         message.error(errorMessage.value);
       }
     } finally {
-      generating.value = false;
-      abortController = null;
+      controller.signal.removeEventListener('abort', cancelOnClose);
+      if (sequence === drawerSequence) {
+        generating.value = false;
+        abortController = null;
+        localOperationId.value = '';
+      }
     }
   };
 
@@ -109,34 +155,36 @@ export function useTargetOpenApi(params: UseTargetOpenApiParams) {
    */
   const openOpenApi = async (target: DeployTarget) => {
     if (!params.ensureLoggedIn()) return;
+    clearOpenApiData();
+    const sequence = drawerSequence;
     activeTarget.value = target;
-    artifact.value = null;
-    content.value = '';
-    events.value = [];
-    errorMessage.value = '';
     drawerOpen.value = true;
     loading.value = true;
     try {
       const cached = await getLatestTargetOpenApi(target.id, target.defaultBranch);
-      await loadArtifact(cached);
-      void generateOpenApi(false, true);
+      if (sequence !== drawerSequence || !drawerOpen.value) return;
+      if (await loadArtifact(cached, sequence)) void generateOpenApi(false, true);
     } catch (error: any) {
+      if (sequence !== drawerSequence || !drawerOpen.value) return;
       if (isNotFoundError(error)) {
         void generateOpenApi(false);
       } else {
         errorMessage.value = getErrorMessage(error);
       }
     } finally {
-      loading.value = false;
+      if (sequence === drawerSequence) loading.value = false;
     }
   };
 
   /** 请求取消当前 OpenAPI 任务。 */
   const cancelOpenApi = async () => {
     const targetId = activeTarget.value?.id;
-    abortController?.abort();
-    if (!targetId) return;
-    await stopTargetDeploy(targetId, 'backend').catch(() => undefined);
+    if (!targetId || !localOperationId.value) return;
+    try {
+      await stopTargetDeploy(targetId, 'backend', { localOperationId: localOperationId.value });
+    } catch (error) {
+      message.error(getErrorMessage(error));
+    }
   };
 
   /** 下载当前 OpenAPI 文件。 */
@@ -173,5 +221,6 @@ export function useTargetOpenApi(params: UseTargetOpenApiParams) {
     generateOpenApi,
     cancelOpenApi,
     downloadOpenApi,
+    clearOpenApiData,
   };
 }

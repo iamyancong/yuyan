@@ -296,7 +296,7 @@ test('调用方测试 11a, 11b, 11c: skipped 失败不误回滚/不误删与初�
   const hasChmodScript = executedCommands.some((cmd) => cmd.includes('chmod +x') && cmd.includes('yuyan-nginx.sh'));
   assert.ok(hasChmodScript, '必须设置管理脚本执行权限');
 
-  // 3b. 测试 useSudo 继承：server.useSudo=true、instance.useSudo=false 时，cron 安装命令必须带 sudo -n crontab
+  // 3b. 已显式关闭的实例 sudo 覆盖服务器创建默认。
   const sudoServer = await store.createServer({
     name: 'Sudo 服务器',
     host: '127.0.0.2',
@@ -321,7 +321,7 @@ test('调用方测试 11a, 11b, 11c: skipped 失败不误回滚/不误删与初�
   await refreshNginxInstanceScript(sudoManaged.id);
   const cronCmdWithSudo = executedCommands.find((cmd) => cmd.includes('crontab'));
   assert.ok(cronCmdWithSudo, '应执行 crontab 安装命令');
-  assert.ok(cronCmdWithSudo.includes('sudo -n crontab'), 'server.useSudo=true 时 cron 命令应带 sudo -n crontab');
+  assert.equal(cronCmdWithSudo.includes('sudo -n crontab'), false, '实例显式关闭 sudo 时不得提权');
 
   // ──────────────────────────────────────────────
   // 新增测试：按 instanceId 的进程内互斥锁

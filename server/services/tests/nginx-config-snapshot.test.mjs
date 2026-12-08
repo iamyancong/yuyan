@@ -74,7 +74,7 @@ test('upsertNginxConfigSnapshot: 覆盖写入、sha 不变不重写、超 1MB �
       source: 'save',
       operator: 'alice',
     });
-    const row1 = db.prepare('SELECT updated_at, content, source FROM nginx_config_snapshots WHERE server_id = 1 AND file_path = ?').get('/etc/nginx/conf.d/app.conf');
+    const row1 = db.prepare('SELECT updated_at, content, source, revision FROM nginx_config_snapshots WHERE server_id = 1 AND file_path = ?').get('/etc/nginx/conf.d/app.conf');
 
     await new Promise((r) => setTimeout(r, 20));
 
@@ -97,9 +97,23 @@ test('upsertNginxConfigSnapshot: 覆盖写入、sha 不变不重写、超 1MB �
       source: 'sync',
     });
     const row3 = db.prepare('SELECT content, source FROM nginx_config_snapshots WHERE server_id = 1 AND file_path = ?').get('/etc/nginx/conf.d/app.conf');
+    const stalePatrol = await snap.upsertNginxConfigSnapshot({
+      serverId: 1,
+      filePath: '/etc/nginx/conf.d/app.conf',
+      content: row1.content,
+      expectedRevision: row1.revision,
+    });
+    const certInfo = [{ path: '/etc/nginx/certs/site.pem', notAfter: '2027-12-31T23:59:59.000Z' }];
+    const renewal = await snap.upsertNginxConfigSnapshot({
+      serverId: 1,
+      filePath: '/etc/nginx/conf.d/app.conf',
+      content: row3.content,
+      certInfo,
+    });
+    const finalRow = db.prepare('SELECT content, source, cert_info_json FROM nginx_config_snapshots WHERE server_id = 1 AND file_path = ?').get('/etc/nginx/conf.d/app.conf');
 
     await store.closeDeployDb();
-    console.log(JSON.stringify({ badPathErr, tooBig, r1, r2, r3, sameUpdatedAt: row1.updated_at === row2.updated_at, sourceAfterNoChange: row2.source, row3 }));
+    console.log(JSON.stringify({ badPathErr, tooBig, r1, r2, r3, sameUpdatedAt: row1.updated_at === row2.updated_at, sourceAfterNoChange: row2.source, row3, stalePatrol, renewal, finalRow, certInfo }));
   `);
   assert.equal(res.status, 0, res.stderr || res.stdout);
   const parsed = JSON.parse(res.stdout.trim().split('\n').at(-1));
@@ -112,6 +126,11 @@ test('upsertNginxConfigSnapshot: 覆盖写入、sha 不变不重写、超 1MB �
   assert.equal(parsed.r3.changed, true);
   assert.equal(parsed.row3.content, 'server { listen 8080; }');
   assert.equal(parsed.row3.source, 'sync');
+  assert.equal(parsed.stalePatrol.skipped, 'snapshot_changed');
+  assert.equal(parsed.renewal.changed, false);
+  assert.equal(parsed.finalRow.content, parsed.row3.content);
+  assert.equal(parsed.finalRow.source, parsed.row3.source);
+  assert.deepEqual(JSON.parse(parsed.finalRow.cert_info_json), parsed.certInfo);
 });
 
 test('patrolNginxConfigSnapshots: 单台失败不影响其他台、只在 sha 变化时更新、解析证书到期时间、只读查询快照', async (t) => {

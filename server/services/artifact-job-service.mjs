@@ -10,7 +10,9 @@ import { appendCentralAudit, ensureCentralIdentitySchema } from './central-ident
 import { getDeployDb, getTarget } from './deploy-store.mjs';
 import { publishDeployEvent } from './deploy-event-service.mjs';
 import { isSshConnectionError } from './ssh-errors.mjs';
-import { getRequestContext, runRequestContext } from './request-context.mjs';
+import { getRequestContext, isDeployWorkspaceAdmin, runRequestContext } from './request-context.mjs';
+import { resolveSystemAdminAccess } from './system-admin-service.mjs';
+import { acquireTargetLease } from './central-deploy-guard.mjs';
 import {
   abortCentralOperation,
   registerCentralOperationController,
@@ -110,8 +112,6 @@ async function cleanupExpiredJobs(db) {
 export async function createArtifactJob(input) {
   const payload = createJobSchema.parse(input);
   const context = getRequestContext();
-  const target = await getTarget(payload.targetId);
-  if (!target || target.projectType !== 'backend') throw Object.assign(new Error('后端部署目标不存在或不属于当前账号'), { status: 404, code: 'target_not_found' });
   const db = await ensureArtifactSchema();
   await cleanupExpiredJobs(db);
   const duplicate = db.prepare('SELECT * FROM artifact_jobs WHERE team_id = ? AND device_id = ? AND idempotency_key = ?').get(context.teamId, context.deviceId, payload.idempotencyKey);
@@ -122,8 +122,16 @@ export async function createArtifactJob(input) {
   const expiresAt = new Date(Date.now() + ARTIFACT_TTL_MS).toISOString();
   await fs.mkdir(artifactRoot, { recursive: true });
   const filePath = path.join(artifactRoot, `${id}.part`);
-  await fs.writeFile(filePath, Buffer.alloc(0), { flag: 'wx', mode: 0o600 });
+  const releaseTargetLease = await acquireTargetLease(context, payload.targetId);
   try {
+    const target = await getTarget(payload.targetId);
+    if (!target || target.projectType !== 'backend') {
+      throw Object.assign(new Error('后端部署目标不存在或不属于当前账号'), { status: 404, code: 'target_not_found' });
+    }
+    const existing = db.prepare('SELECT * FROM artifact_jobs WHERE team_id = ? AND device_id = ? AND idempotency_key = ?')
+      .get(context.teamId, context.deviceId, payload.idempotencyKey);
+    if (existing) return mapJob(existing);
+    await fs.writeFile(filePath, Buffer.alloc(0), { flag: 'wx', mode: 0o600 });
     db.prepare(`
       INSERT INTO artifact_jobs
       (id, operation_id, team_id, actor_user_id, device_id, client, request_id, target_id, idempotency_key,
@@ -144,6 +152,8 @@ export async function createArtifactJob(input) {
     throw /idx_artifact_jobs_target_active|artifact_jobs\.team_id, artifact_jobs\.target_id/.test(String(error?.message || ''))
       ? Object.assign(new Error('同一部署目标已有上传或发布任务，请等待完成'), { status: 409, code: 'target_locked' })
       : error;
+  } finally {
+    releaseTargetLease();
   }
   publishDeployEvent({ teamId: context.teamId, domains: ['runtime'], targetIds: [payload.targetId] });
   return mapJob(db.prepare('SELECT * FROM artifact_jobs WHERE id = ?').get(id));
@@ -230,6 +240,7 @@ async function runArtifactDeployment(jobId) {
   const db = await ensureArtifactSchema();
   const row = db.prepare('SELECT * FROM artifact_jobs WHERE id = ?').get(jobId);
   if (!row || row.status !== 'queued') return;
+  let releaseTargetLease;
   const timestamp = new Date().toISOString();
   db.prepare("UPDATE artifact_jobs SET status = 'running', updated_at = ? WHERE id = ?").run(timestamp, row.id);
   db.prepare("UPDATE central_agent_operations SET status = 'running', updated_at = ? WHERE id = ?").run(timestamp, row.operation_id);
@@ -253,7 +264,9 @@ async function runArtifactDeployment(jobId) {
   };
   publishDeployEvent({ teamId: row.team_id, domains: ['runtime'], targetIds: [row.target_id] });
   try {
-    const record = await deployBackendArtifact(row.target_id, {
+    releaseTargetLease = await acquireTargetLease(getRequestContext(), row.target_id, { onLost: (error) => controller.abort(error) });
+    controller.signal.throwIfAborted();
+    const record = await releaseTargetLease.run(() => deployBackendArtifact(row.target_id, {
       artifactPath: row.file_path,
       artifactSha256: row.expected_sha256,
       artifactName: row.file_name,
@@ -263,7 +276,7 @@ async function runArtifactDeployment(jobId) {
       branch: row.branch,
       operator: `mcp:${row.client}:${row.actor_user_id}`,
       signal: controller.signal,
-    }, emit);
+    }, emit));
     const completedAt = new Date().toISOString();
     const report = {
       summary: `已由中央部署后端目标 ${row.target_id}`,
@@ -302,6 +315,7 @@ async function runArtifactDeployment(jobId) {
       teamId: row.team_id, client: row.client, requestId: row.request_id,
     }, { action: cancelled ? 'central_deploy_cancelled' : 'central_deploy_failed', operationId: row.operation_id, targetId: row.target_id, error: safeError });
   } finally {
+    releaseTargetLease?.();
     unregisterCentralOperationController(row.operation_id);
     await fs.rm(row.file_path, { force: true }).catch(() => undefined);
     publishDeployEvent({
@@ -313,16 +327,21 @@ async function runArtifactDeployment(jobId) {
 }
 
 /** 取消当前账号的上传、排队或可安全停止的中央部署任务。 */
-export async function cancelCentralOperation(operationId) {
+export async function cancelCentralOperation(operationId, req) {
   const db = await ensureArtifactSchema();
   const context = getRequestContext();
-  const row = db.prepare(`
+  const findJob = db.prepare(`
     SELECT j.* FROM artifact_jobs j
     WHERE j.operation_id = ? AND j.team_id = ?
-  `).get(operationId, context.teamId);
+  `);
+  let row = findJob.get(operationId, context.teamId);
   if (!row) throw Object.assign(new Error('中央操作不存在'), { status: 404, code: 'operation_not_found' });
-  if (row.actor_user_id !== context.userId && context.role !== 'admin') {
-    throw Object.assign(new Error('只能取消当前账号发起的任务'), { status: 403, code: 'operation_cancel_forbidden' });
+  if (row.actor_user_id !== context.userId) {
+    if (!isDeployWorkspaceAdmin(context) && !(await resolveSystemAdminAccess(req)).isSystemAdmin) {
+      throw Object.assign(new Error('仅任务发起人、工作区管理员或系统管理员可以停止该任务'), { status: 403, code: 'operation_cancel_forbidden' });
+    }
+    row = findJob.get(operationId, context.teamId);
+    if (!row) throw Object.assign(new Error('中央操作不存在'), { status: 404, code: 'operation_not_found' });
   }
   if (['succeeded', 'failed', 'cancelled', 'expired'].includes(row.status)) return getCentralOperation(operationId);
   const timestamp = new Date().toISOString();

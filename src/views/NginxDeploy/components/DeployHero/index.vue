@@ -151,14 +151,15 @@ const handleOpenPipelineWorkspace = () => {
 
         <div class="deploy-hero__flow">
           <a-tooltip title="点击查看部署目标或新建目标">
-            <span class="flow-step is-clickable" @click="handleStep1Click">
+            <button type="button" class="flow-step is-clickable" @click="handleStep1Click">
               1. 创建部署目标
               <span v-if="targets.length > 0" class="flow-step__badge">({{ targets.length }})</span>
-            </span>
+            </button>
           </a-tooltip>
           <i class="flow-line" />
           <a-tooltip :title="step2Diag.tooltip">
-            <span
+            <button
+              type="button"
               :class="['flow-step', 'is-clickable', `is-${step2Diag.tagColor}`]"
               @click="handleStep2Click"
             >
@@ -166,20 +167,20 @@ const handleOpenPipelineWorkspace = () => {
               <a-tag :color="step2Diag.tagColor" class="flow-step__tag">
                 {{ step2Diag.tagText }}
               </a-tag>
-            </span>
+            </button>
           </a-tooltip>
           <i class="flow-line" />
           <a-tooltip title="点击查看发布历史与版本管理">
-            <span class="flow-step is-clickable" @click="handleStep3Click">
+            <button type="button" class="flow-step is-clickable" @click="handleStep3Click">
               3. 发布与版本管理
-            </span>
+            </button>
           </a-tooltip>
           <i class="flow-line" />
           <a-tooltip title="前往多环境节点画布，配置 SIT → UAT 可视化发布编排与批量同步">
-            <span class="flow-step is-clickable" @click="handleOpenPipelineWorkspace">
+            <button type="button" class="flow-step is-clickable" @click="handleOpenPipelineWorkspace">
               <DeploymentUnitOutlined style="margin-right: 5px" />
               4. 发布编排画布 ↗
-            </span>
+            </button>
           </a-tooltip>
         </div>
       </div>

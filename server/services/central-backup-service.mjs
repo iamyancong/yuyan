@@ -63,6 +63,11 @@ const FORBIDDEN_SYSTEM_ROOTS = [
 /** 进程内备份互斥锁 */
 let activeBackupPromise = null;
 
+/** 判断中央库备份是否已有任务。 */
+export function isCentralBackupRunning() {
+  return Boolean(activeBackupPromise);
+}
+
 /**
  * 清理错误信息中的敏感凭据与 DEPLOY_SECRET_KEY，禁止写入日志或数据库。
  * @param {unknown} error - 原始错误
@@ -308,8 +313,10 @@ export function planBackupDirectoryCleanup(entries, now = new Date(), options = 
     regularFiles.push({ filename, mtime: Number(entry?.attrs?.mtime || 0) });
   }
 
+  const allNames = new Set(regularFiles.map((item) => item.filename));
+  const completeBackups = [...allNames].filter((name) => allNames.has(`${name}.sha256`));
   const retention = planBackupRetention(
-    regularFiles.map((item) => item.filename),
+    completeBackups,
     nowDate,
     options
   );
@@ -407,6 +414,7 @@ export async function getCentralBackupStatus() {
       updatedAt: row?.updated_at || '',
     },
     last: {
+      runId: row?.last_run_id || '',
       runAt: row?.last_run_at || '',
       status: row?.last_status || '',
       trigger: row?.last_trigger || '',
@@ -418,7 +426,8 @@ export async function getCentralBackupStatus() {
       durationMs: Number(row?.last_duration_ms || 0),
     },
     lastSuccessAt: row?.last_success_at || '',
-    running: Boolean(activeBackupPromise),
+    lastSuccessDestination: parseJsonSafe(row?.last_success_destination_json),
+    running: isCentralBackupRunning(),
     patrolRunning: isNginxConfigPatrolRunning(),
     patrol: parseJsonSafe(row?.last_patrol_json),
   };
@@ -543,8 +552,10 @@ function sftpReaddir(sftp, remoteDir) {
  * @param {string} gzPath - 输出 gzip 路径
  * @returns {Promise<{ sha256: string, size: number }>}
  */
-async function createVerifiedGzipBackup(snapshotPath, gzPath) {
+async function createVerifiedGzipBackup(snapshotPath, gzPath, signal) {
+  signal.throwIfAborted();
   await createDeployDbSnapshot(snapshotPath);
+  signal.throwIfAborted();
 
   const checkDb = new DatabaseSync(snapshotPath, { readOnly: true });
   try {
@@ -569,7 +580,8 @@ async function createVerifiedGzipBackup(snapshotPath, gzPath) {
     createReadStream(snapshotPath),
     zlib.createGzip({ level: 6 }),
     hashTap,
-    createWriteStream(gzPath, { mode: 0o600 })
+    createWriteStream(gzPath, { mode: 0o600 }),
+    { signal }
   );
 
   const stat = await fs.stat(gzPath);
@@ -585,7 +597,7 @@ async function createVerifiedGzipBackup(snapshotPath, gzPath) {
  * @param {{ timeoutMs?: number, withSsh?: Function, now?: () => Date, keepDaily?: number, keepMonthlyMonths?: number }} [options] - 运行选项
  * @returns {Promise<Object>} 备份结果
  */
-export async function runCentralBackup(params = {}, options = {}) {
+export function startCentralBackup(params = {}, options = {}) {
   if (activeBackupPromise) {
     throw Object.assign(new Error('中央库备份正在执行，请等待本次完成后再试'), {
       statusCode: 409,
@@ -600,6 +612,7 @@ export async function runCentralBackup(params = {}, options = {}) {
   const testHooks = getTestHooks();
   const sshRunner = options.withSsh || testHooks?.withSsh || withSsh;
   const nowFn = options.now || (() => new Date());
+  const runId = options.runId || crypto.randomUUID();
 
   const execute = async () => {
     const startMs = Date.now();
@@ -615,10 +628,10 @@ export async function runCentralBackup(params = {}, options = {}) {
       try {
         db.prepare(
           `UPDATE central_backup_settings
-           SET last_run_at = ?, last_status = 'failed', last_trigger = ?, last_operator = ?,
+           SET last_run_id = ?, last_run_at = ?, last_status = 'failed', last_trigger = ?, last_operator = ?,
                last_error = ?, last_duration_ms = ?
            WHERE id = 1`
-        ).run(startedAt, trigger, operator, message, durationMs);
+        ).run(runId, startedAt, trigger, operator, message, durationMs);
       } catch (dbErr) {
         console.warn('[central-backup] 回写失败状态异常:', dbErr?.message || dbErr);
       }
@@ -674,15 +687,30 @@ export async function runCentralBackup(params = {}, options = {}) {
 
     db.prepare(
       `UPDATE central_backup_settings
-       SET last_run_at = ?, last_status = 'running', last_trigger = ?, last_operator = ?, last_error = ''
+       SET last_run_id = ?, last_run_at = ?, last_status = 'running', last_trigger = ?, last_operator = ?, last_error = ''
        WHERE id = 1`
-    ).run(startedAt, trigger, operator);
+    ).run(runId, startedAt, trigger, operator);
 
-    const tmpDir = await fs.mkdtemp(path.join(DEPLOY_DATA_DIR, '.central-backup-tmp-'));
-    await fs.chmod(tmpDir, 0o700).catch(() => {});
+    let tmpDir;
+    let activeConn = null;
+    const controller = new AbortController();
+    const timeoutError = new Error(`中央库备份超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`);
+    let rejectTransfer;
+    const timeoutHandle = setTimeout(() => {
+      controller.abort(timeoutError);
+      try { activeConn?.end?.(); } catch {}
+      rejectTransfer?.(timeoutError);
+    }, Math.max(1, timeoutMs - (Date.now() - startMs)));
     const warnings = [];
+    const assertNotAborted = () => {
+      if (Date.now() - startMs >= timeoutMs) throw timeoutError;
+      controller.signal.throwIfAborted();
+    };
 
     try {
+      assertNotAborted();
+      tmpDir = await fs.mkdtemp(path.join(DEPLOY_DATA_DIR, '.central-backup-tmp-'));
+      await fs.chmod(tmpDir, 0o700).catch(() => {});
       let stampDate = nowFn();
       let fileName = `yuyan-deploy-${formatCentralBackupTimestamp(stampDate)}.sqlite.gz`;
       // 若同一秒内连续触发且未提供自定义时钟，推进 1 秒窗口避免与上一次同名冲突
@@ -701,26 +729,21 @@ export async function runCentralBackup(params = {}, options = {}) {
       const localGzPath = path.join(tmpDir, fileName);
       const localShaPath = path.join(tmpDir, shaFileName);
 
-      const { sha256, size } = await createVerifiedGzipBackup(localSnapshotPath, localGzPath);
+      assertNotAborted();
+      const { sha256, size } = await createVerifiedGzipBackup(localSnapshotPath, localGzPath, controller.signal);
+      assertNotAborted();
       await fs.writeFile(localShaPath, `${sha256}  ${fileName}\n`, { encoding: 'utf8', mode: 0o600 });
 
       const remoteTmpPath = `${remoteDir}/${tmpFileName}`;
       const remoteShaTmpPath = `${remoteDir}/${shaTmpFileName}`;
       const remoteFinalPath = `${remoteDir}/${fileName}`;
       const remoteShaFinalPath = `${remoteDir}/${shaFileName}`;
+      let backupPairStored = false;
 
-      const controller = new AbortController();
-      let activeConn = null;
-      let timeoutHandle = null;
-
-      const assertNotAborted = () => {
-        if (controller.signal.aborted) {
-          throw new Error(`中央库备份已超时中止（超过 ${Math.round(timeoutMs / 1000)} 秒）`);
-        }
-      };
-
+      assertNotAborted();
       const sshTask = sshRunner(server, async (conn) => {
         activeConn = conn;
+        assertNotAborted();
         await execSsh(conn, `mkdir -p -- ${shellQuote(remoteDir)}`, {
           label: `创建中央备份目录 ${remoteDir}`,
           signal: controller.signal,
@@ -788,6 +811,7 @@ export async function runCentralBackup(params = {}, options = {}) {
           await sftpRename(sftp, remoteShaTmpPath, remoteShaFinalPath);
           shaTmpUploaded = false;
           gzFinalUploaded = false;
+          backupPairStored = true;
         } catch (uploadError) {
           if (gzTmpUploaded) {
             await sftpUnlink(sftp, remoteTmpPath).catch(() => {});
@@ -829,19 +853,11 @@ export async function runCentralBackup(params = {}, options = {}) {
         }
       });
 
-      await Promise.race([
-        sshTask,
-        new Promise((_, reject) => {
-          timeoutHandle = setTimeout(() => {
-            controller.abort();
-            try {
-              activeConn?.end?.();
-            } catch {}
-            reject(new Error(`中央库备份超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`));
-          }, timeoutMs);
-        }),
-      ]).finally(() => {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
+      await Promise.race([sshTask, new Promise((_, reject) => {
+        rejectTransfer = reject;
+      })]).catch((error) => {
+        if (!backupPairStored || error !== timeoutError) throw error;
+        warnings.push('备份及校验文件已保存，保留策略清理超时');
       });
 
       const durationMs = Math.max(0, Date.now() - startMs);
@@ -855,9 +871,17 @@ export async function runCentralBackup(params = {}, options = {}) {
              last_error = '',
              last_duration_ms = ?,
              last_success_at = ?,
+             last_success_destination_json = ?,
              last_operator = ?
          WHERE id = 1`
-      ).run(fileName, size, sha256, durationMs, finishedAt, operator);
+      ).run(fileName, size, sha256, durationMs, finishedAt, JSON.stringify({
+        serverId: server.id,
+        serverName: server.name,
+        serverHost: server.host,
+        serverPort: server.port,
+        remoteDir,
+        hashVerified: warnings.every((warning) => !warning.includes('跳过远端哈希校验')),
+      }), operator);
 
       console.log(`[central-backup] 备份完成：${remoteDir}/${fileName}（${size} 字节，耗时 ${durationMs}ms）`);
 
@@ -876,14 +900,20 @@ export async function runCentralBackup(params = {}, options = {}) {
       if (error?.code) wrapped.code = error.code;
       throw wrapped;
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      clearTimeout(timeoutHandle);
+      if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   };
 
   activeBackupPromise = execute().finally(() => {
     activeBackupPromise = null;
   });
-  return activeBackupPromise;
+  return { runId, completion: activeBackupPromise };
+}
+
+/** 运行备份并等待终态，供调度器和同步 API 使用。 */
+export async function runCentralBackup(params = {}, options = {}) {
+  return startCentralBackup(params, options).completion;
 }
 
 /**

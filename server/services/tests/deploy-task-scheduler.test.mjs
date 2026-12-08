@@ -459,9 +459,10 @@ test('cleanupAndRespondScheduleError、构建内存重置/封顶与构建峰值�
   await store.updateTargetBuildMemoryMb(createdTarget.id, 8192);
 
   // 编辑目标时若未传 buildMemoryMb（undefined），保留已记住的 8192MB
-  const updatedWithoutMemoryField = await runRequestContext(context, () =>
+  const updatedWithoutMemoryField = await runRequestContext(context, async () =>
     store.updateTarget(createdTarget.id, {
       ...baseTargetPayload,
+      expectedUpdatedAt: (await store.getTarget(createdTarget.id)).updatedAt,
       remark: '仅修改备注',
       buildMemoryMb: undefined,
     })
@@ -472,6 +473,7 @@ test('cleanupAndRespondScheduleError、构建内存重置/封顶与构建峰值�
   const resetTarget = await runRequestContext(context, () =>
     store.updateTarget(createdTarget.id, {
       ...baseTargetPayload,
+      expectedUpdatedAt: updatedWithoutMemoryField.updatedAt,
       buildMemoryMb: 0,
     })
   );

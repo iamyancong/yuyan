@@ -2,7 +2,7 @@
  * 单应用晋级工作台 Composable（供发布抽屉即时推进、矩阵/目标/历史延迟推进统一复用）。
  */
 
-import { computed, reactive, ref, type Ref } from 'vue';
+import { computed, onScopeDispose, reactive, ref, watch, type Ref } from 'vue';
 import message from 'ant-design-vue/es/message';
 import {
   stopTargetDeploy,
@@ -65,6 +65,8 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
 
   let abortController: AbortController | null = null;
   let sessionSeq = 0;
+  let previewSequence = 0;
+  let runningTask: { taskId: number; targetId: number } | undefined;
 
   const resetProgress = () => {
     started.value = false;
@@ -83,14 +85,17 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
 
   /** 拉取晋级预检（含 UAT 目录清理预览） */
   const loadPreview = async (req: OpenPromotionConfirmParams) => {
+    const sequence = ++previewSequence;
     previewLoading.value = true;
     previewError.value = '';
+    preview.value = null;
     try {
       const data = await previewPipelinePromotion(req.pipelineId, {
         sourceTargetId: req.sourceTargetId,
         toStageId: req.toStageId,
         modeOverride: req.modeOverride,
       });
+      if (sequence !== previewSequence || !open.value) return;
       preview.value = data;
       selectedMode.value = data.effectiveSyncMode;
       // 非共享目录或与上次指纹一致时免额外勾选
@@ -98,10 +103,11 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
         !data.cleanupPreview?.isSharedRoot || data.cleanupPreview?.matchesConfirmed || data.cleanupPreview?.directoryExists === false
       );
     } catch (error) {
+      if (sequence !== previewSequence || !open.value) return;
       previewError.value = getErrorMessage(error);
       preview.value = null;
     } finally {
-      previewLoading.value = false;
+      if (sequence === previewSequence) previewLoading.value = false;
     }
   };
 
@@ -128,6 +134,13 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
     });
   };
 
+  /** 切换方式时重新获取与该方式对应的目录和版本预检。 */
+  const selectMode = (mode: PromotionSyncMode) => {
+    if (mode === selectedMode.value) return;
+    selectedMode.value = mode;
+    void reloadPreview();
+  };
+
   /** 执行单应用晋级并订阅实时进度流 */
   const startPromotion = async () => {
     if (!params.ensureLoggedIn()) return;
@@ -137,13 +150,17 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
     }
     const req = activeRequest.value;
     const curPreview = preview.value;
-    if (!req || !curPreview || !curPreview.canExecute) return;
+    if (running.value || previewLoading.value || !req || !curPreview?.canExecute ||
+      curPreview.pipelineId !== req.pipelineId || curPreview.sourceTarget.id !== req.sourceTargetId ||
+      curPreview.toStage.id !== req.toStageId || curPreview.effectiveSyncMode !== selectedMode.value) return;
 
     const currentSession = ++sessionSeq;
     abortController?.abort();
     abortController = new AbortController();
 
+    const confirmed = cleanReplaceConfirmed.value;
     resetProgress();
+    runningTask = undefined;
     started.value = true;
     running.value = true;
     progress.percent = 5;
@@ -160,13 +177,14 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
           modeOverride: selectedMode.value,
           operator: params.userName.value || '',
           forceInstallDependencies: selectedMode.value === 'rebuildCommit' ? forceInstallDependencies.value : false,
-          cleanReplaceConfirmed: cleanReplaceConfirmed.value,
+          cleanReplaceConfirmed: confirmed,
           confirmedFingerprint: curPreview.cleanupPreview?.scopeFingerprint || undefined,
         },
         {
           signal: abortController.signal,
           onEvent(event) {
             if (currentSession !== sessionSeq) return;
+            if (event.taskId && event.targetId) runningTask = { taskId: event.taskId, targetId: event.targetId };
             progress.logs = [...progress.logs, event];
             if (event.type === 'stage') {
               progress.stage = event.stage || '';
@@ -214,17 +232,10 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
 
   /** 停止当前同步任务（进入上传前支持） */
   const stopCurrentPromotion = async () => {
-    const downstreamId = preview.value?.downstreamTarget?.id;
+    if (!runningTask || stopping.value) return;
     stopping.value = true;
     try {
-      if (downstreamId) {
-        await stopTargetDeploy(downstreamId, 'frontend', {
-          operator: params.userName.value || '',
-          role: params.userRole.value || '',
-        });
-      } else {
-        abortController?.abort();
-      }
+      await stopTargetDeploy(runningTask.targetId, 'frontend', { taskId: runningTask.taskId });
     } catch (error) {
       message.warning(getErrorMessage(error));
     } finally {
@@ -232,7 +243,28 @@ export function usePromotionWorkbench(params: UsePromotionWorkbenchParams) {
     }
   };
 
+  /** 会话过期时隔离预检、运行状态和迟到的请求。 */
+  const clearPromotionData = () => {
+    previewSequence += 1;
+    sessionSeq += 1;
+    abortController?.abort();
+    abortController = null;
+    runningTask = undefined;
+    activeRequest.value = null;
+    preview.value = null;
+    previewError.value = '';
+    previewLoading.value = false;
+    resetProgress();
+    open.value = false;
+  };
+  watch(open, (visible) => {
+    if (!visible && !running.value) clearPromotionData();
+  });
+  onScopeDispose(clearPromotionData);
+
   return {
+    clearPromotionData,
+    selectMode,
     permissions,
     open,
     previewLoading,

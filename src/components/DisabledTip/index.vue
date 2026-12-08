@@ -41,6 +41,8 @@ const tipPayload = computed(() => (props.reason ? { title: props.reason, placeme
     class="disabled-tip is-disabled"
     :class="{ 'is-block': block }"
     aria-disabled="true"
+    :aria-label="reason"
+    tabindex="0"
   >
     <slot />
   </span>

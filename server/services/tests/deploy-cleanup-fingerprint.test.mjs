@@ -434,6 +434,7 @@ test('安全门禁：payload 传入 __testHooks={skipBuild:true} 时被忽略，
   await runRequestContext(env.context, () =>
     store.updateTarget(env.mainTarget.id, {
       ...env.mainTarget,
+      expectedUpdatedAt: env.mainTarget.updatedAt,
       repositoryUrl: 'https://127.0.0.1:59999/unreachable-security-test.git',
     })
   );
@@ -916,6 +917,7 @@ test('deploy-store：修改部署目标无关字段（如备注）时不影响�
   await runRequestContext(env.context, () =>
     store.updateTarget(env.mainTarget.id, {
       ...current,
+      expectedUpdatedAt: current.updatedAt,
       remark: '修改无关备注',
     })
   );
@@ -944,6 +946,7 @@ test('deploy-store：修改部署目标的 deployRoot 时自动清空已存的 4
   await runRequestContext(env.context, () =>
     store.updateTarget(env.mainTarget.id, {
       ...current,
+      expectedUpdatedAt: current.updatedAt,
       deployRoot: '/data/www/new-root',
     })
   );
@@ -973,6 +976,7 @@ test('deploy-store：修改部署目标的 uploadStrategy 时自动清空已存�
   await runRequestContext(env.context, () =>
     store.updateTarget(env.mainTarget.id, {
       ...current,
+      expectedUpdatedAt: current.updatedAt,
       uploadStrategy: 'overlayKeepAssets',
     })
   );
@@ -1134,7 +1138,7 @@ test('MCP 源码：yuyan_deploy_target 定义中不包含 cleanReplaceConfirmed 
 test('MCP 运行时：yuyan_deploy_target 构造请求体绝不包含 cleanReplaceConfirmed 与 confirmedFingerprint', async () => {
   // 读取 agent-command-service.mjs 源码验证实际调用 deploy 接口的 body 参数
   const commandSource = await fs.readFile(new URL('../agent-command-service.mjs', import.meta.url), 'utf8');
-  const deployBlockMatch = commandSource.match(/operation\.toolName === 'yuyan_deploy_target'[\s\S]*?body:\s*({[\s\S]*?})/);
+  const deployBlockMatch = commandSource.match(/await deployFrontendViaCentral\(operation,[\s\S]*?body:\s*({[\s\S]*?})/);
   assert.ok(deployBlockMatch, 'agent-command-service 必须处理 yuyan_deploy_target');
   const bodyText = deployBlockMatch[1];
   assert.ok(bodyText.includes('branch: payload.branch'), 'body 应包含 branch');

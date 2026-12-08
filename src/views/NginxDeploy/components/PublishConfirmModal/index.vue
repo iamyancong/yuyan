@@ -75,14 +75,16 @@ const stepperStages = computed<StepperStageItem[]>(() => {
 
 const loadTargetPromotionContexts = async () => {
   const target = props.target;
+  const sequence = previewSequence;
   if (!props.open || !target?.id || target.projectType === 'backend') {
     targetPromotionContexts.value = [];
     return;
   }
   try {
-    targetPromotionContexts.value = await getTargetDeployPipelines(target.id);
+    const contexts = await getTargetDeployPipelines(target.id);
+    if (sequence === previewSequence && props.open && props.target?.id === target.id) targetPromotionContexts.value = contexts;
   } catch {
-    targetPromotionContexts.value = [];
+    if (sequence === previewSequence) targetPromotionContexts.value = [];
   }
 };
 
@@ -109,6 +111,8 @@ const previewLoading = ref(false);
 const previewError = ref<string | null>(null);
 /** 目录清理预览数据 */
 const previewData = ref<DeployTargetCleanupPreview | null>(null);
+let previewSequence = 0;
+let previewRequest: AbortController | null = null;
 /** 用户主动勾选的额外清理项（未识别项） */
 const extraCleanupNames = ref<string[]>([]);
 /** 清空后替换二次确认状态 */
@@ -220,16 +224,22 @@ const isSymlinkRoot = computed(() => {
 
 /** 加载目录清理预览 */
 const loadPreview = async () => {
-  if (!props.target?.id || !isCleanReplace.value) return;
+  const targetId = props.target?.id;
+  if (!props.open || !targetId || !isCleanReplace.value) return;
+  const sequence = previewSequence;
+  previewRequest?.abort();
+  const request = new AbortController();
+  previewRequest = request;
+  const isCurrent = () => sequence === previewSequence && previewRequest === request && props.target?.id === targetId && props.open;
   previewLoading.value = true;
   previewError.value = null;
   try {
-    const data = await getTargetCleanupPreview(props.target.id);
-    previewData.value = data;
+    const data = await getTargetCleanupPreview(targetId, request.signal);
+    if (isCurrent()) previewData.value = data;
   } catch (err: any) {
-    previewError.value = err?.message || '无法获取远程目录清理预览，请检查服务器网络或 SSH 连接配置';
+    if (isCurrent()) previewError.value = err?.message || '无法获取远程目录清理预览，请检查服务器网络或 SSH 连接配置';
   } finally {
-    previewLoading.value = false;
+    if (isCurrent()) previewLoading.value = false;
   }
 };
 
@@ -444,12 +454,17 @@ watch(
 );
 
 watch(
-  () => [props.open, props.target?.id],
+  () => [props.open, props.target?.id, props.target?.deployRoot, props.target?.uploadStrategy],
   ([open]) => {
+    previewSequence += 1;
+    previewRequest?.abort();
+    previewRequest = null;
+    previewLoading.value = false;
+    previewData.value = null;
+    previewError.value = null;
+    targetPromotionContexts.value = [];
     if (open) {
       void loadTargetPromotionContexts();
-    } else {
-      targetPromotionContexts.value = [];
     }
     if (open && !props.started) {
       forceInstallDependencies.value = false;
@@ -460,9 +475,6 @@ watch(
       republishConfirmOpen.value = false;
       if (isCleanReplace.value) {
         void loadPreview();
-      } else {
-        previewData.value = null;
-        previewError.value = null;
       }
     }
   },

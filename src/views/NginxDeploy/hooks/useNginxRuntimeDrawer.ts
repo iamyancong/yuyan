@@ -1,4 +1,4 @@
-import { h, reactive, ref } from 'vue';
+import { h, reactive, ref, watch } from 'vue';
 import message from 'ant-design-vue/es/message';
 import Modal from 'ant-design-vue/es/modal';
 import Typography from 'ant-design-vue/es/typography';
@@ -117,6 +117,24 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
   /** 当前选中的 Nginx 实例 */
   const getActiveInstance = () => runtimeInstances.value.find((item) => item.id === activeNginxInstanceId.value) || null;
 
+  let runtimeViewSequence = 0;
+  const captureRuntimeView = () => {
+    const sequence = runtimeViewSequence;
+    return () => sequence === runtimeViewSequence && runtimeDrawerOpen.value;
+  };
+  watch([runtimeDrawerOpen, () => runtimeServer.value?.id, activeNginxInstanceId], () => {
+    runtimeViewSequence += 1;
+    runtimeStatusRequestSeq.value += 1;
+    runtimeLoading.value = false;
+    runtimeInitializing.value = false;
+    runtimeActionLoading.value = '';
+    refreshScriptLoading.value = false;
+    mainConfigConflictData.value = null;
+    mainConfigConflictModalOpen.value = false;
+    mainConfigConflictLoading.value = false;
+    runtimeInstanceSaving.value = false;
+  }, { flush: 'sync' });
+
   const {
     runtimeArchiveDownloading,
     archiveSelectionOpen,
@@ -160,8 +178,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
     runtimeInstances.value = exists
       ? runtimeInstances.value.map((item) => {
           if (item.id !== updated.id) return item;
-          // 保留 targetCount：status API 不返回准确的绑定数
-          return { ...updated, targetCount: updated.targetCount || item.targetCount || 0 };
+          return { ...updated, targetCount: updated.targetCount ?? item.targetCount ?? 0 };
         })
       : [...runtimeInstances.value, updated];
     updateRuntimeServerInstances(runtimeInstances.value);
@@ -295,7 +312,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
         applyRuntimeStatus(status);
       }
     } catch (error: any) {
-      message.error(getErrorMessage(error));
+      if (requestSeq === runtimeStatusRequestSeq.value) message.error(getErrorMessage(error));
     } finally {
       if (requestSeq === runtimeStatusRequestSeq.value) {
         runtimeLoading.value = false;
@@ -413,6 +430,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
   const handleConfirmMainConfigOverwrite = async (expectedSha256: string) => {
     const instance = getActiveInstance();
     if (!instance) return;
+    const isCurrent = captureRuntimeView();
     const baseRoot = String(runtimeForm.baseRoot || '').trim();
     const portStart = Number(runtimeForm.portStart || 0);
     mainConfigConflictLoading.value = true;
@@ -431,8 +449,9 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
           force: true,
           expectedSha256,
         },
-        { onEvent: applyRuntimeProgressEvent }
+        { onEvent: (event) => { if (isCurrent()) applyRuntimeProgressEvent(event); } }
       );
+      if (!isCurrent()) return;
       applyRuntimeStatus(result);
       message.success(result.running ? 'Nginx 已接管覆盖并运行' : 'Nginx 已接管覆盖初始化');
       mainConfigConflictModalOpen.value = false;
@@ -440,6 +459,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
       await params.refreshServerList();
       await params.refreshActiveTab({ force: true });
     } catch (err: any) {
+      if (!isCurrent()) return;
       const errResp = err?.response?.data || err?.details || err?.data;
       if ((err?.code === 'NGINX_CONFIG_CONFLICT' || errResp?.code === 'NGINX_CONFIG_CONFLICT') && (errResp?.details || errResp?.data || errResp?.currentContent)) {
         message.warning(err?.message || '远程主配置文件已发生并发改动，已刷新最新差异');
@@ -448,9 +468,11 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
         message.error(getErrorMessage(err));
       }
     } finally {
-      mainConfigConflictLoading.value = false;
-      runtimeProgressState.running = false;
-      runtimeInitializing.value = false;
+      if (isCurrent()) {
+        mainConfigConflictLoading.value = false;
+        runtimeProgressState.running = false;
+        runtimeInitializing.value = false;
+      }
     }
   };
 
@@ -463,6 +485,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
       message.info('已有 Nginx 无需初始化，请使用“校验接入”检查现有配置');
       return;
     }
+    const isCurrent = captureRuntimeView();
     const baseRoot = String(runtimeForm.baseRoot || '').trim();
     const portStart = Number(runtimeForm.portStart || 0);
     if (!baseRoot.startsWith('/')) {
@@ -479,12 +502,14 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
     runtimeProgressState.title = '准备初始化';
     runtimeProgressState.detail = baseRoot;
     try {
-      const result = await initNginxInstanceWithProgress(instance.id, { baseRoot, portStart, useSudo: Boolean(runtimeForm.useSudo) }, { onEvent: applyRuntimeProgressEvent });
+      const result = await initNginxInstanceWithProgress(instance.id, { baseRoot, portStart, useSudo: Boolean(runtimeForm.useSudo) }, { onEvent: (event) => { if (isCurrent()) applyRuntimeProgressEvent(event); } });
+      if (!isCurrent()) return;
       applyRuntimeStatus(result);
       message.success(result.running ? 'Nginx 已初始化并运行' : 'Nginx 已初始化');
       await params.refreshServerList();
       await params.refreshActiveTab({ force: true });
     } catch (error: any) {
+      if (!isCurrent()) return;
       const respData = error?.response?.data || error?.details || error?.data;
       const isConflict = error?.status === 409 || error?.statusCode === 409 || error?.code === 'NGINX_CONFIG_CONFLICT' || respData?.code === 'NGINX_CONFIG_CONFLICT';
       if (isConflict && (respData?.details || respData?.data || error?.details || respData?.currentContent)) {
@@ -494,8 +519,10 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
       }
       message.error(getErrorMessage(error));
     } finally {
-      runtimeProgressState.running = false;
-      runtimeInitializing.value = false;
+      if (isCurrent()) {
+        runtimeProgressState.running = false;
+        runtimeInitializing.value = false;
+      }
     }
   };
 
@@ -507,17 +534,22 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
     if (!params.ensureLoggedIn()) return;
     const instance = getActiveInstance();
     if (!instance) return;
+    const isCurrent = captureRuntimeView();
     runtimeActionLoading.value = action;
     try {
       const result = await runNginxInstanceAction(instance.id, action);
+      if (!isCurrent()) return;
       applyRuntimeStatus(result.status);
       message.success(result.output || '操作成功');
       await params.refreshServerList();
       await params.refreshActiveTab({ force: true });
     } catch (error: any) {
+      if (!isCurrent()) return;
       message.error(getErrorMessage(error));
     } finally {
-      runtimeActionLoading.value = '';
+      if (isCurrent()) {
+        runtimeActionLoading.value = '';
+      }
     }
   };
 
@@ -529,13 +561,16 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
     const instance = getActiveInstance();
     if (!instance || instance.instanceType !== 'managed') return;
 
+    const isCurrent = captureRuntimeView();
     Modal.confirm({
       title: '更新管理脚本与定时任务',
       content: '只重新上传 yuyan-nginx.sh 并写入日志轮转与每日备份巡检（gc-backups）定时任务，不会重启或重载 Nginx、不改配置和站点。确认继续？',
       onOk: async () => {
+        if (!isCurrent()) return;
         refreshScriptLoading.value = true;
         try {
           const result = await refreshNginxInstanceScript(instance.id);
+          if (!isCurrent()) return;
           applyRuntimeStatus(result.status);
           const scriptText = result.script?.skipped ? '管理脚本已是最新' : '管理脚本已更新';
           const logCronOk = result.cron?.status === 'installed' || result.cron?.status === 'unchanged';
@@ -575,6 +610,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
           await params.refreshServerList();
           await params.refreshActiveTab({ force: true });
         } catch (error: any) {
+          if (!isCurrent()) return;
           const respData = error?.response?.data || error?.details || error?.data;
           const isBusy = respData?.code === 'NGINX_INSTANCE_BUSY' || respData?.error?.code === 'NGINX_INSTANCE_BUSY' || error?.code === 'NGINX_INSTANCE_BUSY';
           if (isBusy) {
@@ -583,7 +619,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
             message.error(getErrorMessage(error));
           }
         } finally {
-          refreshScriptLoading.value = false;
+          if (isCurrent()) refreshScriptLoading.value = false;
         }
       },
     });
@@ -636,6 +672,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
     if (!params.ensureLoggedIn()) return;
     const server = runtimeServer.value;
     if (!server) return;
+    const isCurrent = captureRuntimeView();
     const editingId = runtimeInstanceEditingId.value;
     const payload = {
       ...runtimeInstanceForm,
@@ -661,6 +698,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
       const saved = editingId
         ? await updateNginxInstance(editingId, payload)
         : await createNginxInstance(server.id, payload);
+      if (!isCurrent()) return;
       patchRuntimeInstance(saved);
       activeNginxInstanceId.value = saved.id;
       runtimeInstanceFormOpen.value = false;
@@ -670,6 +708,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
       await params.refreshServerList();
       await params.refreshActiveTab({ force: true });
     } catch (error: any) {
+      if (!isCurrent()) return;
       const conflict = error?.response?.data;
       const existingInstance = conflict?.code === 'nginx_runtime_already_connected'
         ? conflict?.details?.existingInstance
@@ -681,6 +720,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
           okText: '打开已有实例',
           cancelText: '留在表单',
           async onOk() {
+            if (!isCurrent()) return;
             runtimeInstanceFormOpen.value = false;
             runtimeInstanceEditingId.value = null;
             activeNginxInstanceId.value = Number(existingInstance.id);
@@ -691,7 +731,9 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
       }
       message.error(getErrorMessage(error));
     } finally {
-      runtimeInstanceSaving.value = false;
+      if (isCurrent()) {
+        runtimeInstanceSaving.value = false;
+      }
     }
   };
 
@@ -700,10 +742,13 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
     if (!params.ensureLoggedIn()) return;
     const instance = getActiveInstance();
     if (!instance) return;
+    const isCurrent = captureRuntimeView();
     try {
       await deleteNginxInstance(instance.id);
+      if (!isCurrent()) return;
       message.success('Nginx 实例已删除');
       await params.refreshServerList();
+      if (!isCurrent()) return;
       runtimeInstances.value = runtimeInstances.value.filter((item) => item.id !== instance.id);
       updateRuntimeServerInstances(runtimeInstances.value);
       syncRuntimeInstances(runtimeServer.value);
@@ -711,6 +756,7 @@ export function useNginxRuntimeDrawer(params: UseNginxRuntimeDrawerParams) {
       await refreshRuntimeStatus();
       await params.refreshActiveTab({ force: true });
     } catch (error: any) {
+      if (!isCurrent()) return;
       message.error(getErrorMessage(error));
     }
   };

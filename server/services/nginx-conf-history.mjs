@@ -10,8 +10,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { execSsh, shellQuote } from './ssh-service.mjs';
 
-/** 平台生成的备份时间戳后缀：14 位数字（UTC 的 YYYYMMDDHHmmss） */
-export const NGINX_BACKUP_TIMESTAMP_RE = /^\d{14}$/;
+/** 平台备份时间戳，兼容旧秒级后缀及带毫秒、随机数字的新后缀。 */
+export const NGINX_BACKUP_TIMESTAMP_RE = /^\d{14}(?:\d{9})?$/;
 
 /** 外部备份后缀允许的字符集（如 old、before-upgrade、20240101.1） */
 const EXTERNAL_SUFFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -58,7 +58,8 @@ export function parseBackupTimestampUtc(stamp) {
   const minute = Number(text.slice(10, 12));
   const second = Number(text.slice(12, 14));
   if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return '';
-  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const millis = text.length > 14 ? Number(text.slice(14, 17)) : 0;
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millis));
   if (
     date.getUTCFullYear() !== year ||
     date.getUTCMonth() !== month - 1 ||

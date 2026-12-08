@@ -125,10 +125,12 @@ export function resolveServerAllowedRoots(server, targets = []) {
       const parentDir = path.posix.dirname(normalizePosixPath(instance.defaultDeployRoot));
       addRoot(`nginx-deploy-parent-${instance.id}`, `部署根上级 (${name})`, parentDir);
     }
-    if (instance.configPath) {
-      const confDir = path.posix.dirname(normalizePosixPath(instance.configPath));
+    const configPath = instance.defaultNginxConfPath || instance.configPath;
+    if (configPath) {
+      const confDir = path.posix.dirname(normalizePosixPath(configPath));
       addRoot(`nginx-conf-${instance.id}`, `Nginx 配置 (${name})`, confDir);
     }
+    if (instance.sitesDir) addRoot(`nginx-sites-${instance.id}`, `Nginx 站点配置 (${name})`, instance.sitesDir);
   });
 
   // 3. 服务器默认后端目录（如有）
@@ -273,15 +275,20 @@ export async function listRemoteFsDirectory(serverId, requestedPath, options = {
       });
     });
 
-    const limit = Math.max(1, Number(options.limit || MAX_FS_DIRECTORY_ENTRIES));
+    const limit = Math.min(MAX_FS_DIRECTORY_ENTRIES, Math.max(1, Math.floor(Number(options.limit) || MAX_FS_DIRECTORY_ENTRIES)));
+    const offset = Math.max(0, Math.floor(Number(options.offset) || 0));
+    const keyword = String(options.keyword || '').trim().toLowerCase();
     const processedEntries = [];
 
     for (const item of rawEntries) {
-      const name = String(item.filename || '').trim();
+      const name = String(item.filename || '');
       if (!name || name === '.' || name === '..') continue;
+      if (options.includeHidden === false && name.startsWith('.')) continue;
+      if (keyword && !name.toLowerCase().includes(keyword)) continue;
 
       const attrs = item.attrs || {};
       const isDir = Boolean(attrs.isDirectory?.());
+      if (options.directoryOnly && !isDir) continue;
       const isSymlink = Boolean(attrs.isSymbolicLink?.());
       const isRegularFile = Boolean(attrs.isFile?.());
 
@@ -303,22 +310,31 @@ export async function listRemoteFsDirectory(serverId, requestedPath, options = {
       });
     }
 
-    // 排序规则：目录在前，文件在后；名称按字典升序排
+    // 保持目录置顶，在切页前对完整目录排序。
     processedEntries.sort((a, b) => {
       if (a.type === 'directory' && b.type !== 'directory') return -1;
       if (a.type !== 'directory' && b.type === 'directory') return 1;
-      return a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' });
+      const direction = options.sortAsc === false ? -1 : 1;
+      const name = a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }) || a.name.localeCompare(b.name);
+      if (options.sortField === 'size') return direction * ((a.size ?? -1) - (b.size ?? -1) || name);
+      if (options.sortField === 'mtime') return direction * ((a.mtime ?? 0) - (b.mtime ?? 0) || name);
+      return direction * name;
     });
 
-    const truncated = processedEntries.length > limit;
-    const entries = truncated ? processedEntries.slice(0, limit) : processedEntries;
+    const effectiveOffset = Math.min(offset, Math.floor(Math.max(0, processedEntries.length - 1) / limit) * limit);
+    const nextOffset = effectiveOffset + limit < processedEntries.length ? effectiveOffset + limit : null;
+    const entries = processedEntries.slice(effectiveOffset, effectiveOffset + limit);
     const isAtRoot = targetPath === matchedRootPath;
 
     return {
       currentPath: targetPath,
       rootPath: matchedRootPath,
       isAtRoot,
-      truncated,
+      truncated: processedEntries.length > limit,
+      totalEntries: processedEntries.length,
+      offset: effectiveOffset,
+      pageSize: limit,
+      nextOffset,
       entries,
     };
   });

@@ -82,7 +82,8 @@ const handleSearch = (forceRefresh?: boolean) => emit('search', forceRefresh);
 const handleBindInstance = (target: DeployTarget) => emit('bindInstance', target);
 const handleOpenProgress = (target: DeployTarget) => emit('openProgress', target);
 
-const ACTION_COLUMN_WIDTH = 168;
+/** 为「查看进度」及其加载图标、同一行的图标按钮和单元格内边距预留空间。 */
+const ACTION_COLUMN_WIDTH = 200;
 const rowActionButtons = computed<RowActionButton[]>(() =>
   (props.actionConfig.buttons || []).map((btn: any) => ({
     ...btn,

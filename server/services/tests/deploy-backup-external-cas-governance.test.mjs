@@ -715,6 +715,7 @@ test('deploy-store: 4 个备份策略列读写（含 0 与 null 区分）以及�
     // 2. 更新为 null 重置跟随系统默认
     const updated = await updateTarget(created.id, {
       ...created,
+      expectedUpdatedAt: created.updatedAt,
       backupKeepCount: null,
       backupMaxSizeMb: 150,
       backupTtlDays: null,
@@ -1193,7 +1194,7 @@ test('storage-governance: 共享目录防误伤、迁移后的新回滚引用保
     const oldExternal = await saveRecord(appDir, path.join(layout.backupRoot, 'old-release'));
     const oldInline = await saveRecord(appDir, path.join(layout.legacyBackupRoot, 'old-release'));
 
-    const aliasTarget = await updateTarget(migrating.id, { ...migrating, deployRoot: appDirLink });
+    const aliasTarget = await updateTarget(migrating.id, { ...migrating, expectedUpdatedAt: migrating.updatedAt, deployRoot: appDirLink });
     const aliasRetire = await retireTargetBackupState({ target: previous, server, nginxInstance: inst }, {
       reason: 'root-changed', nextDeployRoot: appDirLink, nextTargetId: migrating.id,
     });
@@ -1203,7 +1204,7 @@ test('storage-governance: 共享目录防误伤、迁移后的新回滚引用保
 
     const nextRoot = path.join(htmlRoot, 'new-root');
     await fs.mkdir(nextRoot, { recursive: true });
-    await updateTarget(migrating.id, { ...aliasTarget, deployRoot: nextRoot });
+    await updateTarget(migrating.id, { ...aliasTarget, expectedUpdatedAt: aliasTarget.updatedAt, deployRoot: nextRoot });
     const newLayout = resolveDeployStateLocation({ realRoot: nextRoot, nginxInstance: inst });
     const newRecord = await saveRecord(nextRoot, path.join(newLayout.backupRoot, 'new-release'));
     const rootOptions = { reason: 'root-changed', nextDeployRoot: nextRoot, nextTargetId: migrating.id };

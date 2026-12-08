@@ -125,6 +125,7 @@ test('writeRemoteTextWithBackup: cp 写入失败时抛错且 finally 执行了 r
   // 断言 finally 中执行了 rm -f tmp
   const rmCmd = conn.executedCommands.find((cmd) => cmd.startsWith('rm -f ') && cmd.includes('/tmp/yuyan-nginx-conf-'));
   assert.ok(rmCmd, 'finally 里必须执行 rm -f 临时文件');
+  assert.ok(conn.executedCommands.some((cmd) => cmd.startsWith("cp '/etc/nginx/nginx.conf.bak.") && cmd.endsWith(" '/etc/nginx/nginx.conf'")));
 });
 
 test('writeRemoteTextWithBackup: prune 失败时保存仍成功并返回 backupPath', async () => {
@@ -146,7 +147,7 @@ test('writeRemoteTextWithBackup: prune 失败时保存仍成功并返回 backupP
 
   const result = await writeRemoteTextWithBackup(conn, { useSudo: false }, '/etc/nginx/nginx.conf', 'updated content');
   assert.equal(result.skipped, false);
-  assert.match(result.backupPath, /\/etc\/nginx\/nginx\.conf\.bak\.\d{14}$/);
+  assert.match(result.backupPath, /\/etc\/nginx\/nginx\.conf\.bak\.\d{23}$/);
 });
 
 test('writeRemoteTextWithBackup: 探针返回 44（原文件不存在）时 backupPath 为空且不执行 bak cp', async () => {
@@ -189,7 +190,7 @@ test('writeRemoteTextWithBackup: 探针返回其他非 0 退出码（文件存�
   const result = await writeRemoteTextWithBackup(conn, { useSudo: false }, '/etc/nginx/nginx.conf', 'updated content');
   assert.equal(result.skipped, false);
   assert.ok(result.backupPath, '读不到时仍应尝试 cp 备份并保留 backupPath');
-  assert.match(result.backupPath, /\/etc\/nginx\/nginx\.conf\.bak\.\d{14}$/);
+  assert.match(result.backupPath, /\/etc\/nginx\/nginx\.conf\.bak\.\d{23}$/);
 
   // 验证执行了备份 cp
   const hasBakCp = conn.executedCommands.some((cmd) => (cmd.startsWith('cp ') || cmd.startsWith('sudo -n cp ')) && cmd.includes('.bak.'));

@@ -48,7 +48,7 @@ export function useDeployTargetForm(
   const detectedKind = ref<'main' | 'micro' | ''>('');
 
   /** 全局服务器列表上下文 */
-  const { servers } = useNginxDeployContext();
+  const { servers, allTargets } = useNginxDeployContext();
 
   /** 首次挂载时的表单初始快照（非响应式引用，避免 Formily 内部 modelValue 监听回环） */
   const initialFormValues = { ...props.form };
@@ -207,11 +207,16 @@ export function useDeployTargetForm(
   const syncingListenPortFromConf = ref(false);
 
   /** 只有已保存的目标才有服务器上的配置文件可读 */
-  const canSyncListenPortFromConf = computed(() => Boolean(props.targetId) && formModel.value.projectType !== 'backend');
+  const canSyncListenPortFromConf = computed(() => {
+    const target = allTargets.value.find((item) => item.id === props.targetId);
+    const draft = formModel.value;
+    return Boolean(target && draft.projectType !== 'backend' && target.serverId === draft.serverId &&
+      target.nginxInstanceId === draft.nginxInstanceId && target.nginxConfPath === draft.nginxConfPath);
+  });
 
   /** 校验当前配置同步响应是否依然有效 */
   const isSyncActive = (requestGeneration: number, requestTargetId: number, signal?: AbortSignal) =>
-    isNginxConfSyncResultActive({
+    props.open && canSyncListenPortFromConf.value && isNginxConfSyncResultActive({
       aborted: signal?.aborted ?? false,
       disposed,
       requestGeneration,
@@ -227,7 +232,7 @@ export function useDeployTargetForm(
    */
   const syncListenPortFromNginxConf = async () => {
     const targetId = Number(props.targetId || 0);
-    if (!targetId || syncingListenPortFromConf.value) return;
+    if (!targetId || !canSyncListenPortFromConf.value || syncingListenPortFromConf.value) return;
 
     syncAbortController?.abort();
     const generation = ++syncGeneration;

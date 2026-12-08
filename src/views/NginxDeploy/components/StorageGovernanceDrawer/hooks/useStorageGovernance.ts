@@ -49,6 +49,7 @@ export const useStorageGovernance = (
   const startingPrune = ref(false);
   const report = ref<NginxStorageInspectionReport | null>(null);
   const pruneJob = ref<StoragePruneJobSnapshot | null>(null);
+  const pruneStatusUnconfirmed = ref(false);
   const inlineAction = ref<NonNullable<PruneNginxStorageBackupsPayload['inlineAction']>>('keep_latest_1');
   const applyRetentionPolicy = ref(true);
   const runCasGc = ref(true);
@@ -236,12 +237,15 @@ export const useStorageGovernance = (
   const startPrunePolling = (instanceId: number, jobId: string) => {
     stopPrunePolling();
     const myGen = pollGeneration;
+    let failures = 0;
 
     const tick = async () => {
       if (myGen !== pollGeneration) return;
       try {
         const snapshot = await getNginxStoragePruneJob(instanceId, jobId);
         if (myGen !== pollGeneration) return;
+        failures = 0;
+        pruneStatusUnconfirmed.value = false;
         pruneJob.value = snapshot;
         if (snapshot.status === 'running') {
           pollTimer = setTimeout(() => {
@@ -253,9 +257,16 @@ export const useStorageGovernance = (
         await handlePruneJobFinished(snapshot);
       } catch (error: unknown) {
         if (myGen !== pollGeneration) return;
-        stopPrunePolling();
-        const errMsg = error instanceof Error ? error.message : '获取清理进度失败';
-        message.error(errMsg);
+        pruneStatusUnconfirmed.value = true;
+        const status = (error as { response?: { status?: number }; status?: number })?.response?.status ??
+          (error as { status?: number })?.status;
+        if (status === 404) {
+          await resumeRunningPruneJobIfAny();
+          return;
+        }
+        failures += 1;
+        if (failures === 1) message.warning('暂时无法读取清理进度，正在重新连接');
+        pollTimer = setTimeout(() => { void tick(); }, Math.min(30_000, PRUNE_POLL_INTERVAL_MS * 2 ** Math.min(failures, 5)));
       }
     };
 
@@ -268,18 +279,35 @@ export const useStorageGovernance = (
   const resumeRunningPruneJobIfAny = async () => {
     const instanceId = props.instance?.id;
     if (!instanceId) return;
+    const generation = pollGeneration;
     try {
       const latest = await getLatestNginxStoragePruneJob(instanceId);
-      if (props.instance?.id !== instanceId) return;
+      if (generation !== pollGeneration || !props.open || props.instance?.id !== instanceId) return;
+      pruneStatusUnconfirmed.value = false;
       if (latest && latest.status === 'running') {
         pruneJob.value = latest;
         startPrunePolling(instanceId, latest.jobId);
-      } else if (!latest) {
-        pruneJob.value = null;
+      } else if (pruneJob.value?.status === 'running') {
+        stopPrunePolling();
+        if (latest?.jobId === pruneJob.value.jobId) {
+          pruneJob.value = latest;
+          await handlePruneJobFinished(latest);
+        } else {
+          pruneJob.value = null;
+          message.warning('原清理任务结果无法确认，正在重新扫描存储');
+          await loadInspection();
+        }
       }
     } catch {
-      // 忽略探活失败，不影响主扫描展示
+      if (generation === pollGeneration && props.open && props.instance?.id === instanceId) pruneStatusUnconfirmed.value = true;
     }
+  };
+
+  const retryPruneStatus = () => {
+    const instanceId = props.instance?.id;
+    const job = pruneJob.value;
+    if (instanceId && job?.status === 'running') startPrunePolling(instanceId, job.jobId);
+    else void resumeRunningPruneJobIfAny();
   };
 
   /** 启动全实例或指定目录的后台异步备份清理与对象池 GC */
@@ -420,8 +448,8 @@ export const useStorageGovernance = (
         clickFn: async ({ row }: { row: StorageAppInspectionItem }) => {
           await executePruneBackups({
             inlineAction: 'keep_latest_1',
-            applyRetentionPolicy: true,
-            runCasGc: row.externalBackupCount > 0,
+            applyRetentionPolicy: false,
+            runCasGc: false,
             targetRoots: row.deployRoot ? [row.deployRoot] : [row.key],
           });
         },
@@ -448,7 +476,9 @@ export const useStorageGovernance = (
         return;
       }
       if (prev && prev[1] !== instanceId) {
+        stopPrunePolling();
         pruneJob.value = null;
+        pruneStatusUnconfirmed.value = false;
       }
       if (instanceId) {
         void loadInspection();
@@ -485,8 +515,10 @@ export const useStorageGovernance = (
     pruneConfirmOpen,
     pruneImpactSummary,
     pruneJob,
+    pruneStatusUnconfirmed,
     reloadOrphanPreview,
     report,
+    retryPruneStatus,
     runCasGc,
     summary,
     visible,

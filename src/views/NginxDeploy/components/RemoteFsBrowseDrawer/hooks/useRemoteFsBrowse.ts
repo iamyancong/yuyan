@@ -3,7 +3,7 @@
  * @description 封装远程目录列表、路径导航、文件过滤与排序、允许根快捷切换与校验
  */
 
-import { computed, ref, watch } from 'vue';
+import { computed, onScopeDispose, ref, watch } from 'vue';
 import message from 'ant-design-vue/es/message';
 import {
   getServerFsRoots,
@@ -36,6 +36,19 @@ export function useRemoteFsBrowse(
   emit: { (e: 'selectPath', path: string): void; (e: 'update:open', val: boolean): void }
 ) {
   const loading = ref(false);
+  const offset = ref(0);
+  const pageSize = ref(500);
+  const nextOffset = ref<number | null>(null);
+  const totalEntries = ref(0);
+  let request: AbortController | null = null;
+  let requestedDirectory: string | undefined;
+
+  const beginRequest = () => {
+    request?.abort();
+    request = new AbortController();
+    return request;
+  };
+  onScopeDispose(() => request?.abort());
   const showHidden = ref(false);
   const filterKeyword = ref('');
   const sortField = ref<FsSortField>('name');
@@ -61,36 +74,13 @@ export function useRemoteFsBrowse(
    * 表格呈现条目：支持隐藏文件过滤、关键字过滤与多维排序（文件夹始终置顶）
    */
   const tableEntries = computed<RemoteFsEntry[]>(() => {
-    let list = rawEntries.value.filter((item) => {
+    const list = rawEntries.value.filter((item) => {
       if (!showHidden.value && item.name.startsWith('.')) return false;
       if (filterKeyword.value.trim()) {
         const kw = filterKeyword.value.trim().toLowerCase();
         if (!item.name.toLowerCase().includes(kw)) return false;
       }
       return true;
-    });
-
-    // 排序逻辑：文件夹永远优先置顶，返回上一级(..)置于最顶部
-    list = [...list].sort((a, b) => {
-      if (a.type !== b.type) {
-        if (a.type === 'directory') return -1;
-        if (b.type === 'directory') return 1;
-      }
-      const dirMultiplier = sortAsc.value ? 1 : -1;
-      if (sortField.value === 'name') {
-        return dirMultiplier * a.name.localeCompare(b.name);
-      }
-      if (sortField.value === 'size') {
-        const sizeA = a.size ?? -1;
-        const sizeB = b.size ?? -1;
-        return dirMultiplier * (sizeA - sizeB);
-      }
-      if (sortField.value === 'mtime') {
-        const timeA = a.mtime ?? 0;
-        const timeB = b.mtime ?? 0;
-        return dirMultiplier * (timeA - timeB);
-      }
-      return 0;
     });
 
     if (!isAtRoot.value && currentPath.value && currentPath.value !== '/') {
@@ -156,28 +146,43 @@ export function useRemoteFsBrowse(
    * 加载指定目录
    * @param targetPath 目标路径
    */
-  const fetchDirectory = async (targetPath?: string) => {
+  const fetchDirectory = async (targetPath?: string, requestedOffset = 0) => {
     const serverId = props.server?.id;
-    if (!serverId) return;
+    if (!serverId || !props.open) return;
     if (targetPath && roots.value.length > 0 && !isPathWithinAnyRoot(targetPath, roots.value)) {
       message.warning('所选路径超出当前服务器受限作用域');
       return;
     }
+    requestedDirectory = targetPath;
+    const { signal } = beginRequest();
     loading.value = true;
     try {
-      const res = await listServerFsEntries(serverId, targetPath);
+      const res = await listServerFsEntries(serverId, targetPath, {
+        offset: requestedOffset,
+        keyword: filterKeyword.value,
+        includeHidden: showHidden.value,
+        sortField: sortField.value,
+        sortAsc: sortAsc.value,
+      }, signal);
+      if (signal.aborted || !props.open || props.server?.id !== serverId) return;
+      offset.value = res.offset ?? 0;
+      nextOffset.value = res.nextOffset ?? null;
+      pageSize.value = res.pageSize ?? 500;
+      totalEntries.value = res.totalEntries ?? res.entries.length;
       currentPath.value = res.currentPath;
       pathInput.value = res.currentPath;
       isAtRoot.value = res.isAtRoot;
-      truncated.value = res.truncated;
+      truncated.value = res.truncated && res.nextOffset === undefined;
       rawEntries.value = res.entries || [];
       selectedEntry.value = null;
       selectedEntries.value = [];
       anchorPath.value = null;
     } catch (error: any) {
+      if (signal.aborted) return;
+      requestedDirectory = currentPath.value || undefined;
       message.error(error?.response?.data?.message || error?.message || '读取远程目录失败');
     } finally {
-      loading.value = false;
+      if (!signal.aborted) loading.value = false;
     }
   };
 
@@ -187,9 +192,11 @@ export function useRemoteFsBrowse(
   const initRootsAndBrowse = async () => {
     const serverId = props.server?.id;
     if (!serverId) return;
+    const { signal } = beginRequest();
     loading.value = true;
     try {
-      const { roots: serverRoots } = await getServerFsRoots(serverId);
+      const { roots: serverRoots } = await getServerFsRoots(serverId, signal);
+      if (signal.aborted || !props.open || props.server?.id !== serverId) return;
       roots.value = serverRoots || [];
       if (roots.value.length === 0) {
         message.warning('当前服务器未配置前端或 Nginx 允许根目录');
@@ -207,9 +214,9 @@ export function useRemoteFsBrowse(
         await fetchDirectory(defaultRoot.path);
       }
     } catch (error: any) {
-      message.error(error?.response?.data?.message || error?.message || '获取服务器允许根失败');
+      if (!signal.aborted) message.error(error?.response?.data?.message || error?.message || '获取服务器允许根失败');
     } finally {
-      loading.value = false;
+      if (!signal.aborted) loading.value = false;
     }
   };
 
@@ -372,6 +379,7 @@ export function useRemoteFsBrowse(
    * 确认选定部署路径并关闭抽屉
    */
   const useCurrentPath = () => {
+    if (loading.value || !props.open || !props.server) return;
     const target = selectedEntries.value.length === 1 ? selectedEntries.value[0] : selectedEntry.value;
     const pathValue = target && target.type === 'directory' ? target.path : currentPath.value;
     emit('selectPath', pathValue);
@@ -402,24 +410,45 @@ export function useRemoteFsBrowse(
   );
 
   watch(
-    () => props.open,
-    (isOpen) => {
-      if (isOpen && props.server) {
-        filterKeyword.value = '';
-        void initRootsAndBrowse();
-      } else {
-        rawEntries.value = [];
-        selectedEntry.value = null;
-        selectedEntries.value = [];
-        anchorPath.value = null;
-        filterKeyword.value = '';
-      }
+    [() => props.open, () => props.server?.id, () => props.initialPath],
+    ([open]) => {
+      request?.abort();
+      loading.value = false;
+      roots.value = [];
+      rawEntries.value = [];
+      currentPath.value = '';
+      requestedDirectory = undefined;
+      offset.value = 0;
+      nextOffset.value = null;
+      totalEntries.value = 0;
+      pathInput.value = '';
+      selectedEntry.value = null;
+      selectedEntries.value = [];
+      anchorPath.value = null;
+      filterKeyword.value = '';
+      if (open) void initRootsAndBrowse();
     },
-    { immediate: true }
+    { immediate: true, flush: 'sync' }
   );
+
+  watch([showHidden, filterKeyword, sortField, sortAsc], (_value, _old, onCleanup) => {
+    if (!props.open || !currentPath.value) return;
+    const timer = setTimeout(() => { void fetchDirectory(requestedDirectory || currentPath.value); }, 160);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  const changePage = (direction: -1 | 1) => {
+    if (!currentPath.value || loading.value) return;
+    const next = direction === 1 ? nextOffset.value : Math.max(0, offset.value - pageSize.value);
+    if (next !== null && next !== offset.value) void fetchDirectory(currentPath.value, next);
+  };
 
   return {
     loading,
+    offset,
+    nextOffset,
+    totalEntries,
+    changePage,
     showHidden,
     filterKeyword,
     sortField,

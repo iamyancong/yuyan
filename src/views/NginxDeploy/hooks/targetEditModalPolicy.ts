@@ -52,7 +52,7 @@ export function buildSeedProjectFromTarget(
     path_with_namespace: projectPath || projectName,
     description: String(target?.projectDescription || '').trim(),
     http_url_to_repo: String(target?.repositoryUrl || '').trim(),
-    default_branch: String(target?.defaultBranch || 'dev').trim() || 'dev',
+    default_branch: String(target?.defaultBranch || '').trim(),
     tag_list: topics,
     topics,
   } as GitLabProject;

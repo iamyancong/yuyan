@@ -351,8 +351,7 @@ export async function deployBackendTargetFromDesktop(
   options.onOperation?.(operation);
   while (!['succeeded', 'failed', 'cancelled', 'expired', 'rejected'].includes(operation.status)) {
     if (options.signal?.aborted) {
-      await cancelAgentOperation(operation.id).catch(() => undefined);
-      throw new DOMException('发布任务已取消', 'AbortError');
+      throw new DOMException('发布进度观察已结束', 'AbortError');
     }
     await new Promise((resolve) => window.setTimeout(resolve, 500));
     try {
@@ -367,7 +366,7 @@ export async function deployBackendTargetFromDesktop(
     options.onOperation?.(operation);
   }
   if (operation.error?.code === 'central_result_unconfirmed') return operation;
-  if (operation.status !== 'succeeded') {
+  if (operation.status !== 'succeeded' && operation.status !== 'cancelled') {
     // 保留错误码与详情，SSH 失败可展示统一的修复引导（#47）。
     throw Object.assign(new Error(operation.error?.message || `后端发布状态：${operation.status}`), {
       code: operation.error?.code,
@@ -398,6 +397,7 @@ export async function generateOpenApiFromDesktop(
   options: { signal?: AbortSignal; onOperation?: (operation: AgentOperation) => void } = {},
 ): Promise<DeviceOpenApiArtifact> {
   await syncAgentRuntimeSettings();
+  options.signal?.throwIfAborted();
   let operation = await requestAgentApi<AgentOperation>('/desktop/openapi/generate', {
     method: 'POST',
     body: JSON.stringify({ targetId, branch: payload.branch, force: payload.force, idempotencyKey: `desktop-openapi-${crypto.randomUUID()}` }),
@@ -405,13 +405,13 @@ export async function generateOpenApiFromDesktop(
   options.onOperation?.(operation);
   while (!['succeeded', 'failed', 'cancelled', 'expired', 'rejected'].includes(operation.status)) {
     if (options.signal?.aborted) {
-      await cancelAgentOperation(operation.id).catch(() => undefined);
-      throw new DOMException('OpenAPI 生成已取消', 'AbortError');
+      throw new DOMException('OpenAPI 进度观察已结束', 'AbortError');
     }
     await new Promise((resolve) => window.setTimeout(resolve, 500));
-    operation = await getAgentOperation(operation.id);
+    operation = await getAgentOperation(operation.id, options.signal);
     options.onOperation?.(operation);
   }
+  if (operation.status === 'cancelled') throw new DOMException('OpenAPI 生成已取消', 'AbortError');
   if (operation.status !== 'succeeded') throw new Error(operation.error?.message || `OpenAPI 生成状态：${operation.status}`);
   return operation.result as unknown as DeviceOpenApiArtifact;
 }

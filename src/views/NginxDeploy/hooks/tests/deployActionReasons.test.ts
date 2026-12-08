@@ -42,6 +42,7 @@ test('admin 与空角色（网页/本机会话）不灰显', () => {
 test('原因优先级：无权限 > 中心不可用 > 目标运行中 > 表单忙', () => {
   assert.equal(resolveDeployActionReason('deploy', { role: 'viewer', centralUnavailable: true }), DENIED);
   assert.match(resolveDeployActionReason('deploy', { role: 'admin', centralUnavailable: true }), /中心服务暂不可用/);
+  assert.match(resolveDeployActionReason('deploy', { role: 'operator', targetRuntimeUnconfirmed: true }), /正在确认部署目标运行状态/);
   assert.match(resolveDeployActionReason('edit', { role: 'admin', targetRunning: true, formBusy: true }), /正在执行任务/);
   assert.match(resolveDeployActionReason('edit', { role: 'admin', formBusy: true }), /正在保存/);
   assert.match(resolveDeployActionReason('promote', { role: 'viewer', centralUnavailable: true }), /中心服务暂不可用/);

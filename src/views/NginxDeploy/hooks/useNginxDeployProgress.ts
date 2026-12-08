@@ -124,6 +124,7 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
   const progressLoading = ref(false);
   const progressLoadError = ref('');
   let progressLoadToken = 0;
+  const observedTask = ref<{ taskId?: number; operationId?: string; localOperationId?: string }>({});
   /** 读取进度快照的超时时间 */
   const PROGRESS_SNAPSHOT_TIMEOUT_MS = 10_000;
   /** 最近一次发布参数，「重试」/「重新发布」沿用 */
@@ -180,7 +181,10 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
 
   /** 当前发布是否允许停止 */
   const publishStoppable = computed(() => {
-    return progressMode.value === 'deploy' && progressState.running && STOPPABLE_PUBLISH_STAGE_KEYS.has(currentPublishStageKey.value);
+    const task = observedTask.value;
+    return progressMode.value === 'deploy' && progressState.running &&
+      Boolean(task.taskId || task.operationId || task.localOperationId) &&
+      STOPPABLE_PUBLISH_STAGE_KEYS.has(currentPublishStageKey.value);
   });
 
   /** 恢复类操作进度弹窗标题 */
@@ -225,6 +229,7 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
 
   /** 重置发布进度 */
   const resetPublishProgress = () => {
+    observedTask.value = {};
     connection.reset();
     progressLoading.value = false;
     progressLoadError.value = '';
@@ -362,6 +367,7 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
   const createScopedProgressHandler = (sessionId: number) => {
     return (event: DeployProgressEvent) => {
       if (sessionId !== progressSessionId) return;
+      if (event.taskId && !observedTask.value.taskId) observedTask.value = { ...observedTask.value, taskId: event.taskId };
       handleProgressEvent(event);
     };
   };
@@ -378,11 +384,13 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
    */
   const runDeploy = async (target: DeployTarget, options: StartPublishOptions = {}) => {
     if (!ensureCanStartOperation()) return;
+    publishStopping.value = false;
     lastPublishOptions = { ...options };
     progressMode.value = 'deploy';
     const sessionId = ++progressSessionId;
     const abortController = new AbortController();
     deployAbortController = abortController;
+    observedTask.value = {};
     const currentOperator = userName.value || '';
     const currentStartedAt = new Date().toISOString();
     Object.assign(progressState, {
@@ -401,7 +409,7 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
         target.id,
         target.projectType,
         {
-          branch: target.defaultBranch || 'dev',
+          branch: target.defaultBranch,
           gitlabToken: authState.value.token || '',
           operator: userName.value || '',
           forceInstallDependencies: Boolean(options.forceInstallDependencies),
@@ -412,6 +420,9 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
         {
           signal: abortController.signal,
           onEvent: createScopedProgressHandler(sessionId),
+          onLocalOperation(localOperationId) {
+            if (sessionId === progressSessionId) observedTask.value = { localOperationId };
+          },
           onConnection: createScopedConnectionHandler(sessionId),
         }
       );
@@ -479,14 +490,17 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
       if (!isSshFailure && connection.handleError(error)) return;
       const errorMessage = getErrorMessage(error);
       if (!isSshFailure && isDeployConflictError(error)) {
-        const conflictSnapshot = (error?.response?.data?.data as DeployProgressSnapshot) || undefined;
-        const operatorName = conflictSnapshot?.operator ? `「${conflictSnapshot.operator}」` : '其他成员';
-        message.warning(`该目标当前正由 ${operatorName} 执行发布，已为您自动切换至协同观察模式`);
-        if (conflictSnapshot) {
+        const conflictSnapshot = (error?.response?.data?.data ?? error?.response?.data?.details?.snapshot ??
+          error?.data?.data ?? error?.details?.snapshot) as DeployProgressSnapshot | undefined;
+        if (conflictSnapshot?.running) {
+          const operatorName = conflictSnapshot.operator ? `「${conflictSnapshot.operator}」` : '其他成员';
+          message.warning(`该目标当前正由 ${operatorName} 操作，已切换至协同观察模式`);
           setTargetRuntimeSnapshot?.(conflictSnapshot);
           void subscribeRunningTargetProgress(target, conflictSnapshot);
         } else {
-          void openTargetProgress(target);
+          message.warning(errorMessage);
+          progressState.detail = errorMessage;
+          progressState.title = '暂时无法发布';
         }
         return;
       }
@@ -536,6 +550,7 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
     }
     setTargetRuntimeSnapshot?.(snapshot);
     hydrateProgressFromSnapshot(snapshot);
+    observedTask.value = { taskId: snapshot.taskId ?? undefined, operationId: snapshot.operationId };
     let shouldClearRuntime = false;
     if (snapshot.action === 'deploy') {
       publishStarted.value = true;
@@ -700,16 +715,17 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
       message.warning('上传产物后不可停止当前发布任务');
       return;
     }
+    if (publishStopping.value) return;
+    const sessionId = progressSessionId;
     publishStopping.value = true;
-    progressState.title = '停止中';
-    progressState.detail = '正在终止当前发布任务';
-    appendProgressStoppedLog();
     try {
-      await stopTargetDeploy(target.id, target.projectType, {
-        operator: userName.value || '',
-        role: userRole.value || '',
-      });
+      await stopTargetDeploy(target.id, target.projectType, observedTask.value);
+      if (sessionId === progressSessionId && progressState.running) {
+        progressState.title = '停止中';
+        progressState.detail = '已发出停止请求，等待任务结束';
+      }
     } catch (error: any) {
+      if (sessionId !== progressSessionId) return;
       publishStopping.value = false;
       message.error(getErrorMessage(error));
     }
@@ -911,6 +927,7 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
    */
   const openPublishConfirm = async (target: DeployTarget) => {
     if (!ensureLoggedIn()) return;
+    const loadToken = ++progressLoadToken;
     if (publishStarted.value && activePublishTarget.value?.id === target.id) {
       publishConfirmOpen.value = true;
       return;
@@ -918,12 +935,14 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
     if (!ensureCanStartOperation()) return;
     try {
       const runningTask = await getTargetDeployProgress(target.id, target.projectType);
+      if (loadToken !== progressLoadToken) return;
       if (runningTask && runningTask.running) {
         detachPublishProgressStream();
         void subscribeRunningTargetProgress(target, runningTask);
         return;
       }
     } catch (error: any) {
+      if (loadToken !== progressLoadToken) return;
       if (!isNotFoundError(error)) {
         message.error(getErrorMessage(error));
         return;
@@ -996,6 +1015,7 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
 
   /** 清空发布进度和临时态 */
   const clearProgressData = () => {
+    progressLoadToken += 1;
     detachPublishProgressStream();
     activePublishTarget.value = null;
     rollbackProgressOpen.value = false;
@@ -1008,9 +1028,9 @@ export function useNginxDeployProgress(params?: UseNginxDeployProgressParams) {
   };
 
   watch(publishConfirmOpen, (open) => {
+    if (!open) progressLoadToken += 1;
     if (!open && progressLoading.value) {
       // 加载中关闭抽屉：作废本次加载，避免返回后又自动弹开
-      progressLoadToken += 1;
       progressLoading.value = false;
       resetPublishWorkbench();
       return;

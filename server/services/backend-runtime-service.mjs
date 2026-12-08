@@ -31,6 +31,7 @@ import {
   syncBackendWorkspace,
 } from './backend-project-service.mjs';
 import { execSsh, shellQuote, uploadFile, withSsh } from './ssh-service.mjs';
+import { assertPhysicalBackendRootIsolation } from './deploy-root-lock.mjs';
 import { withTargetWorkspaceLease } from './workspace-cleanup-service.mjs';
 import { getSshFailureEventExtra, logOperationFailure } from './ssh-errors.mjs';
 import { getOrProbeBackendStatus, invalidateBackendStatus, runWithProbeLimit } from './backend-status-cache.mjs';
@@ -577,6 +578,7 @@ function getSystemdUnitName(target) {
  * @returns {Promise<{mode: 'pid'|'systemd', paths: Object, unitName: string, remoteJavaMajor: number}>} 运行控制器
  */
 async function prepareRuntimeController(conn, context, log) {
+  await assertPhysicalBackendRootIsolation(conn, context.target, Boolean(context.server.useSudo));
   const { target, server, buildJdk, environment } = context;
   const paths = getBackendRuntimePaths(target);
   await execSsh(conn, `mkdir -p ${[paths.releasesDir, paths.configDir, paths.logsDir, paths.nasDir, paths.runDir, paths.binDir].map(shellQuote).join(' ')}`, { label: '初始化后端目录' });

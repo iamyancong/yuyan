@@ -48,10 +48,16 @@ export function useSharedDeployWorkspace(_req, _res, next) {
     {
       ...context,
       teamId: SHARED_DEPLOY_WORKSPACE_ID,
+      workspaceRole: context.teamId === SHARED_DEPLOY_WORKSPACE_ID ? context.role : '',
       role: 'admin',
     },
     next,
   );
+}
+
+/** 判断账号是否拥有当前部署工作区的管理权限。 */
+export function isDeployWorkspaceAdmin(context = getRequestContext()) {
+  return !context.legacy && (context.workspaceRole ?? context.role) === 'admin';
 }
 
 /** 断言当前请求具备指定角色。 */

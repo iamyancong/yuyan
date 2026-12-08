@@ -1,12 +1,14 @@
 /** 中央部署 API 的账号资源、RBAC 与设备门禁。 */
 
+import { randomUUID } from 'node:crypto';
 import { appendCentralAudit } from './central-identity-service.mjs';
 import { getDeployDb } from './deploy-store.mjs';
+import { DEPLOY_LEASE_TTL_MS, keepDeployLeaseAlive } from './deploy-lease-heartbeat.mjs';
 import { getRequestContext } from './request-context.mjs';
 import { assertSystemAdminAccess, isPrivilegedCentralBackupPath } from './system-admin-service.mjs';
 
 /** 为中央前端发布获取跨进程目标租约（绑定任务生命周期，而非单次 HTTP 流生命周期）。 */
-export async function acquireTargetLease(context, targetId) {
+export async function acquireTargetLease(context, targetId, { onLost } = {}) {
   if (!context?.teamId || !targetId) return () => {};
   const db = await getDeployDb();
   db.exec(`
@@ -19,27 +21,58 @@ export async function acquireTargetLease(context, targetId) {
       PRIMARY KEY(team_id, target_id)
     )
   `);
-  const timestamp = new Date().toISOString();
-  const requestId = String(context.requestId || `task-${targetId}-${Date.now()}`);
-  db.prepare('DELETE FROM central_target_locks WHERE expires_at <= ?').run(timestamp);
-  try {
-    db.prepare('INSERT INTO central_target_locks (team_id, target_id, request_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(context.teamId, Number(targetId), requestId, new Date(Date.now() + 2 * 60 * 60_000).toISOString(), timestamp);
-  } catch {
+  const leaseStart = Date.now();
+  const timestamp = new Date(leaseStart).toISOString();
+  const requestId = randomUUID();
+  const key = [context.teamId, Number(targetId)];
+  const expiresAt = (time) => new Date(time + DEPLOY_LEASE_TTL_MS).toISOString();
+  const previous = db.prepare('SELECT expires_at FROM central_target_locks WHERE team_id = ? AND target_id = ?').get(...key);
+  const result = db.prepare(`INSERT INTO central_target_locks (team_id, target_id, request_id, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(team_id, target_id) DO UPDATE SET request_id = excluded.request_id,
+      expires_at = excluded.expires_at, created_at = excluded.created_at
+    WHERE central_target_locks.expires_at <= excluded.created_at`)
+    .run(...key, requestId, expiresAt(leaseStart), timestamp);
+  if (!result.changes) {
     const error = new Error('同一部署目标已有其他设备任务执行，请等待其完成');
     error.code = 'target_locked';
     error.status = 409;
     throw error;
   }
+  if (previous && previous.expires_at <= timestamp) {
+    const interrupted = '部署任务失去租约心跳，状态已收口';
+    db.prepare(`UPDATE deploy_tasks SET status = 'interrupted', error = ?, heartbeat_at = ?, finished_at = ?
+      WHERE team_id = ? AND target_id = ? AND status IN ('queued', 'running')`)
+      .run(interrupted, timestamp, timestamp, ...key);
+    db.prepare(`UPDATE deploy_records SET status = 'stopped', finished_at = ?
+      WHERE team_id = ? AND target_id = ? AND status = 'running'`).run(timestamp, ...key);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artifact_jobs'").get()) {
+      const error = JSON.stringify({ code: 'central_deploy_interrupted', message: interrupted, retryable: true });
+      const jobs = db.prepare(`SELECT operation_id FROM artifact_jobs
+        WHERE team_id = ? AND target_id = ? AND status = 'running' AND updated_at <= ?`).all(...key, previous.expires_at);
+      for (const { operation_id: operationId } of jobs) {
+        db.prepare("UPDATE artifact_jobs SET status = 'failed', error_json = ?, updated_at = ? WHERE operation_id = ?").run(error, timestamp, operationId);
+        db.prepare("UPDATE central_agent_operations SET status = 'failed', error_json = ?, updated_at = ? WHERE id = ?").run(error, timestamp, operationId);
+      }
+    }
+  }
+  const renew = db.prepare(`UPDATE central_target_locks SET expires_at = ?
+    WHERE team_id = ? AND target_id = ? AND request_id = ? AND expires_at > ?`);
+  const heartbeat = keepDeployLeaseAlive(
+    (time) => renew.run(expiresAt(time), ...key, requestId, new Date(time).toISOString()),
+    { expiresAt: leaseStart + DEPLOY_LEASE_TTL_MS, onLost }
+  );
   let released = false;
-  return () => {
+  const release = () => {
     if (released) return;
     released = true;
+    heartbeat.stop();
     try {
       db.prepare('DELETE FROM central_target_locks WHERE team_id = ? AND target_id = ? AND request_id = ?')
-        .run(context.teamId, Number(targetId), requestId);
+        .run(...key, requestId);
     } catch {}
   };
+  return Object.assign(release, { run: heartbeat.run, assertCurrent: heartbeat.assertCurrent });
 }
 
 /** 返回稳定权限错误。 */

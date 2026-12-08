@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { filterDeployTargets } from '../targetFilterPolicy.ts';
 
+test('项目筛选兼容来自路由的字符串 ID', () => {
+  const first = { ...targets[0], projectId: 100 };
+  const second = { ...targets[1], projectId: 101 };
+  assert.deepEqual(filterDeployTargets([first, second], { projectId: '100' }), [first]);
+});
+
 const targets = [
   { id: 1, projectName: 'Yss-System-Manage', projectPath: 'group/yss-system-manage', projectDescription: '新版系统管理', defaultBranch: 'dev', serverId: 1, projectType: 'frontend' as const },
   { id: 2, projectName: 'valuation', projectPath: 'group/valuation', projectDescription: '估值外包', defaultBranch: 'main', serverId: 2, projectType: 'backend' as const },

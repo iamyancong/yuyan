@@ -146,6 +146,7 @@ test('deploy_targets.application_kind: 迁移、创建、更新保留及非法�
     // 3. update 不传字段保留旧值
     const updatedMicro = await runRequestContext(context, () => store.updateTarget(microTarget.id, {
       ...microTarget,
+      expectedUpdatedAt: microTarget.updatedAt,
       projectName: 'micro-app-renamed',
       applicationKind: undefined, // 不传，保留
     }));
@@ -153,12 +154,14 @@ test('deploy_targets.application_kind: 迁移、创建、更新保留及非法�
     // 4. update 传新值则更新
     const changedToMain = await runRequestContext(context, () => store.updateTarget(microTarget.id, {
       ...updatedMicro,
+      expectedUpdatedAt: updatedMicro.updatedAt,
       applicationKind: 'main',
     }));
 
     // 5. update 传非法值则变成 ''
     const changedToInvalid = await runRequestContext(context, () => store.updateTarget(microTarget.id, {
       ...changedToMain,
+      expectedUpdatedAt: changedToMain.updatedAt,
       applicationKind: 'invalid',
     }));
 

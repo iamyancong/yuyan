@@ -160,7 +160,7 @@ test('initializeNginxInstanceRuntime: 安全防线与冲突覆写校验', async 
     callback(null, stream);
 
     process.nextTick(() => {
-      const resp = execHandler(command);
+      const resp = command.includes('nginx: master process') ? { code: 0, stdout: '4242\n' } : execHandler(command);
       if (resp.stdout) stream.write(resp.stdout);
       if (resp.stderr) stream.stderr.write(resp.stderr);
       stream.end();

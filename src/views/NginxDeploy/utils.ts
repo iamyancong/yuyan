@@ -50,7 +50,8 @@ export const isAbortError = (error: any): boolean => {
  * @returns 是否发布冲突
  */
 export const isDeployConflictError = (error: any): boolean => {
-  return Number(error?.status || error?.response?.status || 0) === 409;
+  const code = error?.response?.data?.code ?? error?.response?.data?.error?.code ?? error?.data?.code ?? error?.code;
+  return code === 'DEPLOY_TARGET_BUSY' || code === 'target_locked';
 };
 
 /**
@@ -198,7 +199,7 @@ export function createRecordProjectOptions(targetList: DeployTarget[]): RecordPr
  * @param targetList 部署目标列表
  * @returns 发布历史服务器筛选项
  */
-export function createRecordServerOptions(targetList: DeployTarget[]): RecordServerOption[] {
+export function createRecordServerOptions(targetList: Pick<DeployTarget, 'serverId' | 'serverName' | 'serverHost'>[]): RecordServerOption[] {
   const optionMap = new Map<number, RecordServerOption>();
   targetList.forEach((target) => {
     const serverId = Number(target.serverId || 0);
@@ -263,7 +264,7 @@ export function createProjectDraftFromGitLab(projectInfo: GitLabProject, project
     projectDescription: projectInfo.description || '',
     projectPath: projectInfo.path_with_namespace || '',
     repositoryUrl: projectInfo.http_url_to_repo || '',
-    defaultBranch: projectInfo.default_branch || 'dev',
+    defaultBranch: projectInfo.default_branch || '',
   };
 }
 
@@ -280,7 +281,7 @@ export function createProjectDraftFromContext(projectInfo: DeployProjectContext)
     projectDescription: projectInfo.projectDescription || '',
     projectPath: projectInfo.projectPath,
     repositoryUrl: projectInfo.repositoryUrl,
-    defaultBranch: projectInfo.defaultBranch || 'dev',
+    defaultBranch: projectInfo.defaultBranch || '',
   };
 }
 
@@ -290,7 +291,7 @@ export function createProjectDraftFromContext(projectInfo: DeployProjectContext)
  * @returns 分支选项
  */
 export function createBranchOptions(targetList: DeployTarget[]) {
-  return Array.from(new Set(targetList.map((target) => target.defaultBranch || 'dev').filter(Boolean))).map((branch) => ({
+  return Array.from(new Set(targetList.map((target) => target.defaultBranch || '').filter(Boolean))).map((branch) => ({
     label: branch,
     value: branch,
   }));

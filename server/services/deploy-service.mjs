@@ -90,7 +90,7 @@ import {
   isPathNestedOrConflicting,
   resolveTopmostLockRoot,
 } from './deploy-cleanup-policy.mjs';
-import { acquireDeployRootLock, buildDeployRootLockKey, formatDeployRootLockWait } from './deploy-root-lock.mjs';
+import { acquireDeployRootLock, assertPhysicalBackendRootIsolation, buildDeployRootLockKey, formatDeployRootLockWait, withNginxConfigWriteLock } from './deploy-root-lock.mjs';
 import {
   execSsh,
   resolveNginxConfigBackupKeep,
@@ -4074,7 +4074,7 @@ export async function testServer(serverId) {
  * @returns {boolean} 是否使用 sudo
  */
 function resolveNginxConfUseSudo(server, nginxInstance) {
-  return Boolean(nginxInstance?.useSudo || server?.useSudo);
+  return Boolean(nginxInstance?.useSudo ?? server?.useSudo);
 }
 
 /**
@@ -4299,7 +4299,7 @@ export async function saveNginxConfig(targetId, payload) {
   const confPath = requireEditableNginxConfPath(target, nginxInstance);
   const testHooks = getTestHooks();
   const effectiveWithSsh = testHooks?.withSsh || withSsh;
-  return effectiveWithSsh(server, async (conn) => {
+  return withNginxConfigWriteLock(server, () => effectiveWithSsh(server, async (conn) => {
     const result = await performNginxConfigSave(conn, { server, nginxInstance, confPath, payload });
     let snapshotContent = typeof payload?.content === 'string' ? payload.content : '';
     let finalSha256 = computeContentSha256(snapshotContent);
@@ -4330,7 +4330,7 @@ export async function saveNginxConfig(targetId, payload) {
       console.warn('[nginx-config-snapshot] 保存配置后写入中央快照失败:', snapshotError?.message || snapshotError);
     }
     return { ...result, sha256: finalSha256 };
-  });
+  }));
 }
 
 /**
@@ -4377,7 +4377,8 @@ async function deployTargetInLease(targetId, payload, emit) {
   const deployUseSudo = resolveEffectiveDeploySudo(server, nginxInstance);
   const testHooks = getTestHooks();
   const effectiveWithSsh = testHooks?.withSsh || withSsh;
-  const branch = payload.branch || target.defaultBranch || 'dev';
+  const branch = String(payload.branch || target.defaultBranch || '').trim();
+  if (!branch) throw new Error('请先选择部署分支');
   const operator = String(payload.operator || '').trim() || '未知操作人';
   const signal = payload.signal;
   const logs = [];
@@ -4425,7 +4426,7 @@ async function deployTargetInLease(targetId, payload, emit) {
   let backupCreated = false;
   let stagedRetireCreated = false;
   let deployRootRestored = false;
-  let recoveryAttempted = false;
+  let successRecord = null;
   let existingNames = [];
   let uploadStarted = false;
   let artifactManifestPath = '';
@@ -4791,6 +4792,7 @@ async function deployTargetInLease(targetId, payload, emit) {
     const uploadStageDetail = isBackend ? `上传 Jar 包到 ${server.name}:${target.deployRoot}` : `上传到 ${server.name}:${target.deployRoot}`;
     stage('upload', 66, '上传产物', uploadStageDetail);
     await effectiveWithSsh(server, async (conn) => {
+      await assertPhysicalBackendRootIsolation(conn, target, deployUseSudo, signal);
       await execSsh(conn, buildRemoteMkdirCommand(target.deployRoot, deployUseSudo), {
         label: '创建部署目录',
       });
@@ -5230,8 +5232,19 @@ async function deployTargetInLease(targetId, payload, emit) {
         } catch {
           // 可观测性统计采集异常不影响发布主流程
         }
+        successRecord = await updateRecord(record.id, {
+          status: 'success',
+          commitSha,
+          commitMessage,
+          commitAuthor,
+          releasePath,
+          backupPath,
+          restoredRecordId: record.id,
+          backupRecordId: previousSuccessRecord?.id || 0,
+          logs,
+          finishedAt: new Date().toISOString(),
+        });
       } catch (deployError) {
-        recoveryAttempted = true;
         if (stagedRetireCreated) {
           const restoreStagingRes = await execSsh(
             conn,
@@ -5296,31 +5309,25 @@ async function deployTargetInLease(targetId, payload, emit) {
     });
 
     stage('finish', 100, '发布完成', `${target.projectName} 发布成功`);
-    let successRecord = await updateRecord(record.id, {
-      status: 'success',
-      commitSha,
-      commitMessage,
-      commitAuthor,
-      releasePath,
-      backupPath,
-      restoredRecordId: record.id,
-      backupRecordId: previousSuccessRecord?.id || 0,
-      logs,
-      finishedAt: new Date().toISOString(),
-    });
-    let shouldSyncLogs = false;
-    if (backupRetentionSynced) {
-      const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
-      shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
-    }
-    const pruneResult = await pruneLocalRecords(target.projectId, log);
-    shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
-    if (shouldSyncLogs) {
-      successRecord = await updateRecord(record.id, { logs });
+    try {
+      let shouldSyncLogs = false;
+      if (backupRetentionSynced) {
+        const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
+        shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
+      }
+      const pruneResult = await pruneLocalRecords(target.projectId, log);
+      shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
+      if (shouldSyncLogs) {
+        successRecord = await updateRecord(record.id, { logs });
+      }
+
+    } catch (error) {
+      log('warn', `操作记录已保存，但清理旧记录失败：${error?.message || error}`, 'cleanup');
     }
     emit?.result(successRecord);
     return successRecord;
   } catch (error) {
+    if (successRecord) return successRecord;
     if (isDeployStoppedError(error) && !uploadStarted) {
       log('warn', error.message || '发布任务已停止', 'cancel');
       stage(currentStage, currentPercent, '已停止', '发布任务已停止，未进入上传产物阶段');
@@ -5339,16 +5346,6 @@ async function deployTargetInLease(targetId, payload, emit) {
     }
 
     logOperationFailure(log, error, 'error');
-    if (backupCreated && !deployRootRestored && !recoveryAttempted) {
-      deployRootRestored = await effectiveWithSsh(server, async (conn) =>
-        restoreDeployRootFromBackup(conn, { ...target, deployRoot: realRoot || target.deployRoot }, backupPath, '恢复失败发布前目录', protectedSubDirs, deployUseSudo, { extraRemoveNames: filteredArtifactTopNames, realRoot, log, stateLayout: activeStateLayout })
-      ).catch(() => false);
-      if (deployRootRestored) {
-        log('warn', `发布失败，已恢复部署目录到失败前状态：${backupPath}`, 'cleanup');
-      } else {
-        log('error', `发布失败，部署目录自动恢复失败，请人工检查备份目录：${backupPath}`, 'cleanup');
-      }
-    }
     if (backupPath) {
       if (!backupCreated || deployRootRestored) {
         await effectiveWithSsh(server, async (conn) => {
@@ -5463,7 +5460,7 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
   let activeStateLayout = null;
   let activeCasSupported = false;
   let rollbackRootRestored = false;
-  let rollbackRecoveryAttempted = false;
+  let successRecord = null;
   let currentStage = 'rollback';
   const logs = [];
   const log = (level, message, stage = '', source = '', extra = {}) => {
@@ -5503,6 +5500,7 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
     currentStage = 'rollback';
     emit?.stage('rollback', 40, meta.progressTitle, `恢复目录备份 ${sourceRecord.backupPath}`);
     await effectiveWithSsh(server, async (conn) => {
+      await assertPhysicalBackendRootIsolation(conn, target, deployUseSudo, payload.signal);
       await ensureDeployRootOperable(conn, server, target, deployUseSudo);
       const probe = await detectDeployRoot(conn, target.deployRoot, deployUseSudo, { nginxInstance });
       realRoot = probe.realRoot || target.deployRoot;
@@ -5671,8 +5669,17 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
           stateLayout: activeStateLayout,
         });
         backupRetentionSynced = Boolean(backupPruneOutcome?.ok);
+        successRecord = await updateRecord(restoreRecord.id, {
+          status: 'success',
+          ...restoredCommit,
+          releasePath: target.deployRoot,
+          backupPath: currentBackup,
+          restoredRecordId: restoredRecord.id,
+          backupRecordId: sourceRecord.id,
+          logs,
+          finishedAt: new Date().toISOString(),
+        });
       } catch (rollbackError) {
-        rollbackRecoveryAttempted = true;
         if (currentBackupCreated && currentBackup && !rollbackRootRestored) {
           rollbackRootRestored = await restoreDeployRootFromBackup(conn, { ...target, deployRoot: realRoot }, currentBackup, '恢复操作前目录', protectedSubDirs, deployUseSudo, {
             realRoot,
@@ -5696,57 +5703,30 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
 
     currentStage = 'finish';
     emit?.stage('finish', 100, meta.finishTitle, meta.successDetail);
-    let successRecord = await updateRecord(restoreRecord.id, {
-      status: 'success',
-      ...restoredCommit,
-      releasePath: target.deployRoot,
-      backupPath: currentBackup,
-      restoredRecordId: restoredRecord.id,
-      backupRecordId: sourceRecord.id,
-      logs,
-      finishedAt: new Date().toISOString(),
-    });
-    let shouldSyncLogs = false;
-    if (backupRetentionSynced) {
-      const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
-      shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
-    }
-    const pruneResult = await pruneLocalRecords(target.projectId, log);
-    shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
-    if (shouldSyncLogs) {
-      successRecord = await updateRecord(restoreRecord.id, { logs });
+    try {
+      let shouldSyncLogs = false;
+      if (backupRetentionSynced) {
+        const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
+        shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
+      }
+      const pruneResult = await pruneLocalRecords(target.projectId, log);
+      shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
+      if (shouldSyncLogs) {
+        successRecord = await updateRecord(restoreRecord.id, { logs });
+      }
+
+    } catch (error) {
+      log('warn', `操作记录已保存，但清理旧记录失败：${error?.message || error}`, 'cleanup');
     }
     emit?.result(successRecord);
     return successRecord;
   } catch (error) {
+    if (successRecord) return successRecord;
     logOperationFailure(log, error, 'error');
-    if (rollbackRecoveryAttempted && currentBackupCreated && currentBackup) {
-      // 持锁期间内层已执行过恢复（成功时已清理备份，失败时保留备份），锁释放后不再重复恢复
-    } else if (currentBackupCreated && currentBackup) {
-      rollbackRootRestored = await withSsh(server, async (conn) =>
-        restoreDeployRootFromBackup(conn, { ...target, deployRoot: realRoot }, currentBackup, '恢复操作前目录', protectedSubDirs, deployUseSudo, {
-          realRoot,
-          log,
-          extraRemoveNames: targetRestoreNames,
-          stateLayout: activeStateLayout,
-        })
-      ).catch(() => false);
-      if (rollbackRootRestored) {
-        log('warn', `${meta.operationText}失败，已恢复部署目录到操作前状态：${currentBackup}`, 'cleanup');
-        await effectiveWithSsh(server, async (conn) => {
-          await removeRemotePath(conn, server, currentBackup, `清理失败${meta.operationText}备份目录`, deployUseSudo);
-        }).catch(() => {});
-        log('warn', `${meta.operationText}失败，已触发失败备份清理：${currentBackup}`, 'cleanup');
-      } else {
-        log('error', `${meta.operationText}失败，部署目录自动恢复失败，请人工检查备份目录：${currentBackup}`, 'cleanup');
-      }
-    } else {
-      if (currentBackup) {
-        await effectiveWithSsh(server, async (conn) => {
-          await removeRemotePath(conn, server, currentBackup, `清理未创建完成的${meta.operationText}备份目录`, deployUseSudo);
-        }).catch(() => {});
-      }
-      log('info', `${meta.operationText === '撤销回滚' ? '撤销回滚' : '回滚'}前备份失败，部署目录没有改动`, 'cleanup');
+    if (!currentBackupCreated && currentBackup) {
+      await effectiveWithSsh(server, async (conn) => {
+        await removeRemotePath(conn, server, currentBackup, `清理未创建完成的${meta.operationText}备份目录`, deployUseSudo);
+      }).catch(() => {});
     }
     let failedRecord = await updateRecord(restoreRecord.id, {
       status: 'failed',
