@@ -25,7 +25,7 @@ RUN set -e; \
     fi; \
     npm_config_manage_package_manager_versions=false "/opt/yuyan-toolchains/pnpm/${ver}/bin/pnpm" --version; \
   done
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile --network-concurrency=8 --fetch-retries=5 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=20000
 COPY . .
 # 仅执行 vite build 产出前端静态资源，跳过 vue-tsc 类型检查
 # （yuyan-app 从桌面端迁移而来，部分模块的类型声明包未纳入 devDependencies，

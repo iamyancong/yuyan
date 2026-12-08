@@ -44,7 +44,7 @@
     "@vue/compiler-dom": "^3.5.46",
     "@vue/compiler-sfc": "^3.5.46",
     "@xyflow/vue": "^2.0.3",
-    "@yss-ui/components": "^1.13.0",
+    "@yss-ui/components": "^1.13.1",
     "@yss-ui/hooks": "^1.2.1",
     "@yss-ui/utils": "^1.0.6",
     "ant-design-vue": "^4.2.6",
