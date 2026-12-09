@@ -19,18 +19,19 @@ const IGNORED_DIRS = new Set(['node_modules', 'dist', 'target', '.git', '.yuyan-
  * @param {string} baseDir 搜索根目录（绝对路径）
  * @param {RegExp} pattern 文件名匹配正则
  * @param {string} [rootDir=ROOT_DIR] 仓库根目录，用于输出相对路径
+ * @param {{ maxDepth?: number }} [options]
  * @returns {string[]} 排序后的相对路径列表
  */
-export function discoverTestFiles(baseDir, pattern, rootDir = ROOT_DIR) {
+export function discoverTestFiles(baseDir, pattern, rootDir = ROOT_DIR, { maxDepth = Infinity } = {}) {
   if (!fs.existsSync(baseDir)) return [];
   const results = [];
 
-  const walk = (currentDir) => {
+  const walk = (currentDir, depth) => {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        walk(path.join(currentDir, entry.name));
+        if (depth >= maxDepth || IGNORED_DIRS.has(entry.name)) continue;
+        walk(path.join(currentDir, entry.name), depth + 1);
       } else if (entry.isFile() && pattern.test(entry.name)) {
         const rel = path.relative(rootDir, path.join(currentDir, entry.name)).split(path.sep).join('/');
         results.push(rel);
@@ -38,19 +39,28 @@ export function discoverTestFiles(baseDir, pattern, rootDir = ROOT_DIR) {
     }
   };
 
-  walk(baseDir);
+  walk(baseDir, 0);
   return results.sort();
 }
 
 /**
  * 各测试套件的定义配置。
+ * - `scripts` 仅包含零外部依赖的顶层工程/发版脚本单测，可在 `pnpm install` 前于 preflight/prepare 阶段运行；
+ * - `integration` 包含位于 `scripts/tests/` 下依赖 esbuild/vue 等 `node_modules` 的集成韧性测试。
  * @param {string} [rootDir=ROOT_DIR]
  */
 export function getSuiteDefinitions(rootDir = ROOT_DIR) {
   return {
     scripts: {
-      label: '打包与工程脚本单测 (scripts)',
+      label: '零依赖打包与发版脚本单测 (scripts/*.test.js)',
       baseDir: path.join(rootDir, 'scripts'),
+      pattern: /\.test\.(?:js|mjs)$/,
+      maxDepth: 0,
+      nodeArgs: ['--test'],
+    },
+    integration: {
+      label: '脚本级集成与韧性测试 (scripts/tests)',
+      baseDir: path.join(rootDir, 'scripts', 'tests'),
       pattern: /\.test\.(?:js|mjs)$/,
       nodeArgs: ['--test'],
     },
@@ -88,7 +98,9 @@ export function runSuite(suiteName, { rootDir = ROOT_DIR, dryRun = false } = {})
     throw new Error(`未知测试套件: ${suiteName}（可选: ${Object.keys(suites).join(', ')}, all）`);
   }
 
-  const files = discoverTestFiles(suite.baseDir, suite.pattern, rootDir);
+  const files = discoverTestFiles(suite.baseDir, suite.pattern, rootDir, {
+    maxDepth: suite.maxDepth ?? Infinity,
+  });
   if (files.length === 0) {
     throw new Error(`测试套件 [${suiteName}] 未发现任何测试文件，请检查目录: ${suite.baseDir}`);
   }
@@ -115,7 +127,7 @@ function main() {
   const dryRun = rawArgs.includes('--dry-run');
   const requested = rawArgs.filter((arg) => !arg.startsWith('--'));
   const targets = requested.length === 0 || requested.includes('all')
-    ? ['scripts', 'frontend', 'server', 'mcp']
+    ? ['scripts', 'integration', 'frontend', 'server', 'mcp']
     : requested;
 
   for (const suiteName of targets) {

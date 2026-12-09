@@ -154,6 +154,9 @@ jobs:
       - name: Run all frontend unit tests
         run: pnpm test:frontend
 
+      - name: Run script integration & deploy resilience tests
+        run: node scripts/run-tests.mjs integration
+
       - name: Run all server unit tests
         run: pnpm test:server
 
