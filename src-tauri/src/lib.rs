@@ -1435,6 +1435,8 @@ pub fn run() {
 
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let _ = (window, api);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 {
                     if window.label() == "main" || window.label() == "floating-notification" {
@@ -1555,6 +1557,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |app_handle, event| {
+            #[cfg(not(target_os = "macos"))]
+            let _ = &app_handle;
             match event {
                 // 3. 应用退出时杀死 Node.js 子进程
                 tauri::RunEvent::Exit => {
