@@ -10,48 +10,191 @@ on:
       - feat/github-actions-build
       - main
   workflow_dispatch:
+    inputs:
+      force_rust:
+        description: '强制执行 Rust 格式化、Clippy 与单元测试（即使未改动 src-tauri）'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  # GitHub 美区 Runner 覆盖 .npmrc 中的国内镜像，消除跨洋慢下载与超时风险
+  npm_config_registry: https://registry.npmjs.org
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+  FORCE_COLOR: '1'
+
 jobs:
-  quality:
-    name: Code Quality & Build Verification
+  preflight:
+    name: Preflight, Path Scope & Script Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      rust_changed: ${{ steps.scope.outputs.rust_changed }}
+      scope_reason: ${{ steps.scope.outputs.scope_reason }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      - name: Install Pnpm
-        run: npm install -g pnpm@9.15.9
+      - name: Detect Rust change scope
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.force_rust }}" = "false" ]; then
+              echo "rust_changed=false" >> "$GITHUB_OUTPUT"
+              echo "scope_reason=workflow_dispatch (force_rust=false)" >> "$GITHUB_OUTPUT"
+            else
+              echo "rust_changed=true" >> "$GITHUB_OUTPUT"
+              echo "scope_reason=workflow_dispatch (force_rust=true)" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+          if [ "${{ github.ref_name }}" = "main" ] && [ "${{ github.event_name }}" = "push" ]; then
+            echo "rust_changed=true" >> "$GITHUB_OUTPUT"
+            echo "scope_reason=main branch full gate" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          DIFF_RANGE=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            DIFF_RANGE="${BASE_SHA}...HEAD"
+          else
+            BEFORE_SHA="${{ github.event.before }}"
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              DIFF_RANGE="${BEFORE_SHA}..HEAD"
+            fi
+          fi
+
+          if [ -z "$DIFF_RANGE" ]; then
+            echo "rust_changed=true" >> "$GITHUB_OUTPUT"
+            echo "scope_reason=fallback full gate (no base commit)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES=$(git diff --name-only "$DIFF_RANGE")
+          echo "Changed files in ${DIFF_RANGE}:"
+          echo "$CHANGED_FILES"
+          if echo "$CHANGED_FILES" | grep -Eq '^(src-tauri/|\.github/workflows/ci\.yml)$'; then
+            echo "rust_changed=true" >> "$GITHUB_OUTPUT"
+            echo "scope_reason=src-tauri or ci.yml changed" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust_changed=false" >> "$GITHUB_OUTPUT"
+            echo "scope_reason=no src-tauri changes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Lint scoped styles
+        run: node scripts/check-scoped-global.mjs
+
+      - name: Run packaging and engineering script tests
+        run: node scripts/run-tests.mjs scripts
+
+  web-build:
+    name: Typecheck & Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          components: rustfmt
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Vue TypeScript check
+        run: pnpm typecheck
+
+      - name: Build frontend production bundle
+        run: pnpm frontend:build:ci
+
+  unit-tests:
+    name: Frontend, Server & MCP Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Run all frontend unit tests
+        run: pnpm test:frontend
+
+      - name: Run all server unit tests
+        run: pnpm test:server
+
+      - name: Build and test MCP Sidecar
+        run: pnpm test:mcp
+
+  rust-quality:
+    name: Rust Format, Clippy & Tests
+    needs: [preflight]
+    if: needs.preflight.outputs.rust_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Check Rust formatting (fast fail)
+        working-directory: src-tauri
+        run: cargo fmt --check
 
       - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: './src-tauri -> target'
+          shared-key: ci-linux
 
       - name: Cache Tauri Linux apt packages
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/apt-cache
-          key: ${{ runner.os }}-tauri-apt-v1
+          key: ${{ runner.os }}-tauri-apt-v2
 
       - name: Install Tauri Linux dependencies
         run: |
+          set -euo pipefail
           mkdir -p /tmp/apt-cache/partial
           sudo rm -f /var/lib/man-db/auto-update /etc/apt/apt.conf.d/docker-clean
           if [ -f /etc/apt/apt-mirrors.txt ]; then
@@ -72,32 +215,54 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev
+          # 清理 root 权限锁文件并放开读取权限，修复 actions/cache 打包时报 Permission denied 导致缓存失效
+          sudo rm -rf /tmp/apt-cache/lock /tmp/apt-cache/partial
+          sudo chmod -R a+rX /tmp/apt-cache
 
-      - name: Test packaging and release scripts
-        run: node --test scripts/*.test.js
-
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
-        env:
-          GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-
-      - name: Verify frontend, server and MCP
+      - name: Prepare Tauri build resource stubs
         run: |
-          pnpm typecheck
-          pnpm lint
-          pnpm test:central-url
-          pnpm test:server
-          pnpm test:mcp
-          pnpm frontend:build:ci
+          mkdir -p dist mcp/dist src-tauri/resources/bin
+          touch dist/index.html mcp/dist/index.js src-tauri/resources/bin/placeholder.txt
 
-      - name: Prepare Tauri resource directory
-        run: |
-          mkdir -p src-tauri/resources/bin
-          touch src-tauri/resources/bin/placeholder.txt
-
-      - name: Verify Rust
+      - name: Run Rust Clippy & Unit Tests
         working-directory: src-tauri
         run: |
-          cargo fmt --check
-          cargo check
+          cargo clippy --all-targets -- -D warnings
           cargo test
+
+  ci-gate:
+    name: CI Gate Summary
+    needs: [preflight, web-build, unit-tests, rust-quality]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate gate & write summary
+        shell: bash
+        env:
+          RES_PREFLIGHT: ${{ needs.preflight.result }}
+          RES_WEB_BUILD: ${{ needs.web-build.result }}
+          RES_UNIT_TESTS: ${{ needs.unit-tests.result }}
+          RES_RUST: ${{ needs.rust-quality.result }}
+          SCOPE_REASON: ${{ needs.preflight.outputs.scope_reason }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### CI / CD Pipeline Quality Gate"
+            echo ""
+            echo "| 检查项 | 结果 | 说明 |"
+            echo "| --- | --- | --- |"
+            echo "| Preflight & Script Tests | \`${RES_PREFLIGHT}\` | 样式门禁 + 全部工程脚本单测 |"
+            echo "| Typecheck & Production Build | \`${RES_WEB_BUILD}\` | vue-tsc + vite build |"
+            echo "| Frontend, Server & MCP Tests | \`${RES_UNIT_TESTS}\` | 全量前端/后端/MCP 单元测试 |"
+            echo "| Rust Format, Clippy & Tests | \`${RES_RUST}\` | ${SCOPE_REASON:-N/A} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$RES_PREFLIGHT" != "success" ] || [ "$RES_WEB_BUILD" != "success" ] || [ "$RES_UNIT_TESTS" != "success" ]; then
+            echo "::error::核心前端/后端/脚本质量门禁未通过"
+            exit 1
+          fi
+          if [ "$RES_RUST" != "success" ] && [ "$RES_RUST" != "skipped" ]; then
+            echo "::error::Rust 质量门禁未通过 (${RES_RUST})"
+            exit 1
+          fi

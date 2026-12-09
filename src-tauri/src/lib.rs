@@ -573,11 +573,9 @@ fn pipe_output<R: std::io::Read + Send + 'static>(
 ) {
     thread::spawn(move || {
         let reader = BufReader::new(reader);
-        for line in reader.lines() {
-            if let Ok(l) = line {
-                println!("[Node Server {}] {}", prefix, l);
-                server_manager.record_output(prefix, &l);
-            }
+        for l in reader.lines().map_while(Result::ok) {
+            println!("[Node Server {}] {}", prefix, l);
+            server_manager.record_output(prefix, &l);
         }
     });
 }
@@ -610,13 +608,11 @@ fn terminate_child_tree(child: &mut Child, force: bool) {
         let mut command = Command::new("taskkill");
         hide_background_command_window(&mut command);
         let _ = command.args(args).output();
-        return;
     }
 
     #[cfg(unix)]
     {
         process_cleanup::terminate_unix_process_tree(pid, force);
-        return;
     }
 
     #[cfg(not(any(target_os = "windows", unix)))]

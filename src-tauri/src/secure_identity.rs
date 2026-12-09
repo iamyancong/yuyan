@@ -546,13 +546,13 @@ pub fn sign_device_challenge(payload: String) -> Result<DeviceSignature, String>
 pub fn save_secure_account(state: SecureAccountState) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        return update_secure_vault(|vault| {
+        update_secure_vault(|vault| {
             if state.device_id != vault.device.device_id {
                 return Err("账号会话绑定设备与当前设备身份不一致".to_string());
             }
             vault.active_account = Some(state);
             Ok(())
-        });
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -579,7 +579,7 @@ pub fn save_secure_account(state: SecureAccountState) -> Result<(), String> {
 pub fn load_active_secure_account() -> Result<Option<SecureAccountState>, String> {
     #[cfg(target_os = "macos")]
     {
-        return read_secure_vault(|vault| Ok(vault.active_account.clone()));
+        read_secure_vault(|vault| Ok(vault.active_account.clone()))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -606,10 +606,10 @@ pub fn load_active_secure_account() -> Result<Option<SecureAccountState>, String
 pub fn clear_active_secure_account() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        return update_secure_vault(|vault| {
+        update_secure_vault(|vault| {
             vault.active_account = None;
             Ok(())
-        });
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -638,7 +638,7 @@ pub fn clear_active_secure_account() -> Result<(), String> {
 pub(crate) fn get_or_create_local_master_key() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        return read_secure_vault(|vault| Ok(vault.local_master_key.clone()));
+        read_secure_vault(|vault| Ok(vault.local_master_key.clone()))
     }
 
     #[cfg(not(target_os = "macos"))]

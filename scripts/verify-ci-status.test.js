@@ -243,3 +243,25 @@ test('verifyCiStatus: 仅有被取消的 CI 记录且无成功记录时仍拦截
   assert.equal(result.success, false);
   assert.equal(result.run?.conclusion, 'cancelled');
 });
+
+test('verifyCiStatus: 无 CI 记录且 Commit 含 [skip ci] 时立即拦截避免盲等超时', async () => {
+  const logs = [];
+  const mockFetch = async () => ({
+    ok: true,
+    json: async () => ({ workflow_runs: [] }),
+  });
+
+  const result = await verifyCiStatus({
+    targetSha: 'c0e06261234567890abcdef1234567890abcdef1',
+    repo: 'iamyancong/yuyan',
+    token: 'test-token',
+    commitMessage: 'chore(release): bump version to 1.3.31 [skip ci]',
+    pollIntervalMs: 10,
+    maxWaitSeconds: 5,
+    fetchFn: mockFetch,
+    logger: (msg) => logs.push(msg),
+  });
+
+  assert.equal(result.success, false);
+  assert.ok(result.message?.includes('[skip ci]'));
+});

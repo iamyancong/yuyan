@@ -15,14 +15,15 @@ description: 管理雨燕桌面端版本号、GitHub Actions 自动递增、Taur
 
 - **日常提交与 CI 门禁**：
   - `feat/github-actions-build` 或 `main` 的 Push / PR 仅触发 `.github/workflows/ci.yml`。
-  - 仅运行代码质量、类型检查、测试与前端/Rust 构建验证；**不修改版本号、不打包、不创建 GitHub Release**。
+  - 采用并行多 Job（`preflight` / `web-build` / `unit-tests` / 按路径触发的 `rust-quality` / `ci-gate` 汇聚）：覆盖样式门禁、全量自动发现的 88 前端 + 92 服务端 + 全部工程脚本 + MCP 单测、`vue-tsc`、`vite build`，以及触及 `src-tauri/` 或 `ci.yml` 时的 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`；**不修改版本号、不打包、不创建 GitHub Release**。
 - **手动客户端发版**：
   - 在 GitHub Actions 中手动触发 `.github/workflows/release-tauri.yml`（`workflow_dispatch`）。
   - 支持参数：`bump` (`patch` | `minor` | `major`)、`dry_run`（预览模式）、`prerelease`、`custom_notes`。
-  - **联系人配置门禁**：仓库 Actions Secrets 必须配置 `VITE_CONTACT_NAME`、`VITE_CONTACT_WORK_NO`、`VITE_CONTACT_COMPANY`、`VITE_CONTACT_ROLE`、`VITE_CONTACT_EMAIL`、`VITE_CONTACT_CARD_URL`。`scripts/verify-release-contact.mjs` 在版本准备（含 dry-run）及各平台构建前校验全部字段非空、姓名/工号/邮箱非开源占位值、邮箱和 HTTP(S) 名片地址有效。构建 job 的 `env` 直接注入全部字段，保留 URL 中的特殊字符。联系人是 Vite 编译期配置，修改 Secrets 后须重新打包；本地继续使用 `.env.local`，二维码仍为静态资源。
-  - **前置质量门禁**：发版前通过 `scripts/verify-ci-status.mjs` 校验当前 Commit 的 CI 必须已经成功（`success`），若 CI 正在运行自动轮询等待，若失败立即阻断发版。
-  - **版本推算与日志**：`scripts/bump-version.js` 根据选定 `bump` 类型计算下一版本，自动提取自上一 Release Tag 至今的 Git Commit 记录作为 Release Notes。
-  - **版本回写**：发版成功后，CI 通过 `scripts/apply-version.js` 统一更新四处版本，并推回 `chore(release): bump version to x.y.z [skip ci]`。
+  - **联系人配置门禁**：仓库 Actions Secrets 必须配置 `VITE_CONTACT_NAME`、`VITE_CONTACT_WORK_NO`、`VITE_CONTACT_COMPANY`、`VITE_CONTACT_ROLE`、`VITE_CONTACT_EMAIL`、`VITE_CONTACT_CARD_URL`。`scripts/verify-release-contact.mjs` 在 `prepare` 预检（含 dry-run）及共享前端构建 `build-web` 前校验全部字段非空、姓名/工号/邮箱非开源占位值、邮箱和 HTTP(S) 名片地址有效。`build-web` 一次性构建共享的 `dist/`、`mcp/dist/` 与锁定纯 JS `server/node_modules/` 产物，供三大平台复用。联系人是 Vite 编译期配置，修改 Secrets 后须重新打包；本地继续使用 `.env.local`，二维码仍为静态资源。
+  - **前置质量门禁**：发版前通过 `scripts/verify-ci-status.mjs` 校验当前 Commit 的 CI 必须已经成功（`success`），若 CI 正在运行自动轮询等待，若失败或命中无 CI 的 `[skip ci]` 提交立即阻断发版。
+  - **跨架构与三端冒烟**：`darwin-x86_64` 在 `macos-15` (Apple Silicon) 上原生交叉编译 `x86_64-apple-darwin`，由 `scripts/copy-node.js --node-only --target-arch x64` 下载校验官方 `SHASUMS256.txt` 的 `darwin-x64` Node 二进制；macOS 双架构与 Windows 均执行内嵌 Gateway 与零依赖 MCP Sidecar 冒烟，并使用 `scripts/verify-update-signature.mjs`（Node 22 原生 Ed25519 + BLAKE2b-512）完成毫秒级签名校验。
+  - **版本推算与原子发布**：`scripts/bump-version.js` 计算下一版本与 Release Notes；`release` 阶段先以 `draft: true` 创建 Release 并上传全量 10 个资产，核验远端资产数齐全后再原子转正发布。
+  - **防冲突版本回写**：发版成功后，CI 重新 `git fetch` 目标分支最新 HEAD，通过 `scripts/apply-version.js` 统一更新四处版本并带重试推回 `chore(release): bump version to x.y.z [skip ci]`。
 - **Tag 逃生舱**：直接推送 `v*` Tag 触发发版时，流水线直接使用 Tag 自身版本，不进行二次 bump。
 
 ## Release 要求

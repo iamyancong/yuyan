@@ -52,3 +52,7 @@ lto = true            # 开启全局链接时优化 (Link Time Optimization)
 codegen-units = 1     # 限制编译单元为 1，生成更高效的机器码，且体积更小
 panic = "abort"       # 发生 panic 时直接中止进程而不展开调用栈，显著减小体积
 strip = true          # 自动剥离符号表与调试信息，大幅压缩最终发布的包体积
+
+[lints.rust]
+# 兼容旧版 objc/sel_impl 宏展开时生成的 cfg(feature = "cargo-clippy") 检查
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }

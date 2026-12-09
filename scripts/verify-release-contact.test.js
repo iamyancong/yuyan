@@ -57,7 +57,7 @@ test('CLI 失败返回非零状态，成功和失败日志均不输出联系人�
   }
 });
 
-test('预检（含 dry-run）及所有平台构建均接入全部联系人 Secrets 和门禁', (t) => {
+test('预检（含 dry-run）及共享前端构建均接入全部联系人 Secrets 和门禁，且全平台构建强依赖之', (t) => {
   const workflowUrl = new URL('../.github/workflows/release-tauri.yml', import.meta.url);
   if (!existsSync(workflowUrl)) {
     t.skip('release-tauri.yml 仅在 GitHub Actions 客户端主线存在，当前分支跳过此测试');
@@ -67,17 +67,22 @@ test('预检（含 dry-run）及所有平台构建均接入全部联系人 Secre
   const preflight = workflow.match(
     /      - name: Validate release contact configuration\n([\s\S]*?)(?=\n      - name:)/
   )?.[1];
+  const buildWeb = workflow.match(/\n  build-web:\n([\s\S]*?)(?=\n  build:)/)?.[1];
+  const buildWebEnv = buildWeb?.match(/\n    env:\n([\s\S]*?)(?=\n    steps:)/)?.[1];
   const build = workflow.match(/\n  build:\n([\s\S]*?)(?=\n  release:)/)?.[1];
-  const buildEnv = build?.match(/\n    env:\n([\s\S]*?)(?=\n    steps:)/)?.[1];
-  assert.ok(preflight && build && buildEnv);
+  assert.ok(preflight && buildWeb && buildWebEnv && build);
   for (const key of Object.keys(contactEnv)) {
     const mapping = `${key}: \${{ secrets.${key} }}`;
     assert.ok(preflight.includes(mapping), `预检缺少 ${key}`);
-    assert.ok(buildEnv.includes(mapping), `构建缺少 ${key}`);
+    assert.ok(buildWebEnv.includes(mapping), `共享前端构建缺少 ${key}`);
   }
   assert.ok(!preflight.includes('if:'), 'dry-run 也必须检查联系人');
   assert.ok(preflight.includes('node scripts/verify-release-contact.mjs'));
-  assert.ok(build.includes('needs: [verify-ci, prep-version]'));
-  assert.ok(build.includes('node scripts/verify-release-contact.mjs'));
-  assert.ok(build.indexOf('node scripts/verify-release-contact.mjs') < build.indexOf('- name: Build Tauri App'));
+  assert.ok(buildWeb.includes('needs: [prepare]'));
+  assert.ok(buildWeb.includes('node scripts/verify-release-contact.mjs'));
+  assert.ok(
+    buildWeb.indexOf('node scripts/verify-release-contact.mjs') <
+      buildWeb.indexOf('- name: Build Frontend & MCP Sidecar'),
+  );
+  assert.ok(build.includes('needs: [prepare, build-web]'));
 });

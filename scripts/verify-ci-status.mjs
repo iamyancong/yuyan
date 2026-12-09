@@ -57,6 +57,19 @@ export async function fetchWorkflowRuns({ repo, targetSha, token, fetchFn = fetc
 }
 
 /**
+ * 获取当前本地仓库 HEAD 的 Commit 标题，用于识别 [skip ci] 提交并避免无效长等待。
+ * @param {string} targetSha 目标 Commit SHA
+ * @returns {string}
+ */
+export function getCommitMessage(targetSha) {
+  try {
+    return execSync(`git log -1 --pretty=%B ${targetSha}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
  * 校验目标 Commit SHA 的 CI 门禁状态。
  * @param {object} options
  * @param {string} [options.targetSha] 待验证的 Git SHA
@@ -66,6 +79,7 @@ export async function fetchWorkflowRuns({ repo, targetSha, token, fetchFn = fetc
  * @param {number} [options.pollIntervalMs=15000] 轮询间隔（毫秒，默认 15 秒）
  * @param {typeof fetch} [options.fetchFn=fetch] 用于网络请求的 fetch 函数
  * @param {(msg: string) => void} [options.logger=console.log] 日志打印函数
+ * @param {string} [options.commitMessage] 可选提交信息（测试注入用）
  * @returns {Promise<{ success: boolean; run?: object; message?: string }>} 校验结果
  */
 export async function verifyCiStatus({
@@ -76,6 +90,7 @@ export async function verifyCiStatus({
   pollIntervalMs = 15000,
   fetchFn = fetch,
   logger = (msg) => console.log(`[verify-ci] ${msg}`),
+  commitMessage,
 } = {}) {
   if (!targetSha) {
     throw new Error('未指定待验证的目标 Commit SHA (TARGET_SHA)');
@@ -113,6 +128,14 @@ export async function verifyCiStatus({
 
     if (ciRuns.length === 0) {
       notFoundCount += 1;
+      if (notFoundCount === 1) {
+        const message = commitMessage ?? getCommitMessage(targetSha);
+        if (/\[(skip ci|ci skip|no ci)\]/i.test(message)) {
+          const msg = `❌ 严正拦截：当前 Commit (${targetSha.slice(0, 7)}) 包含 [skip ci] 标记且无已通过的 CI 记录，请先手动触发一次 CI / CD Pipeline 或在业务提交上发版。`;
+          logger(msg);
+          return { success: false, message: msg };
+        }
+      }
       if (notFoundCount > 6) {
         logger('⚠️ 未在当前 Commit 上检索到 CI 门禁（ci.yml）记录。');
         logger('可能此 Commit 未触发 CI 或处于调度队列最前端，将继续等待...');

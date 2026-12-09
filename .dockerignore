@@ -1,12 +1,31 @@
 node_modules
 .pnpm-store
+dist
+dist-release
+update-artifact
+.yuyan-deploy
 .git
 .gitignore
+.github
+.claude
+.agents
+.agent
 .vscode
 .DS_Store
 coverage
 *.log
 /tmp
+# 桌面端 Rust 工程、MCP Sidecar、文档与测试目录不参与 Web/API 镜像构建，排除以防止击穿 Docker 缓存
+src-tauri
+mcp
+docs
+scripts
+server/services/tests
+src/**/tests
+**/*.test.ts
+**/*.test.js
+**/*.test.mjs
+**/*.md
 # 本地/开发环境文件可能含个人令牌（如 VITE_DEV_ACCESS_TOKEN），不进镜像。
 # 生产构建会读取的 .env、.env.production、.env.production.local 保留，兼容内网分支已有的注入方式。
 .env.*

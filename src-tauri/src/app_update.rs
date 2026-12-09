@@ -192,6 +192,7 @@ impl AppUpdateManager {
     }
 
     /** 将状态切换为下载中并绑定目标资源。 */
+    #[allow(clippy::too_many_arguments)]
     fn mark_downloading(
         &self,
         version: String,
@@ -755,7 +756,7 @@ fn updater_url_matches_filename(url: &reqwest::Url, filename: &str) -> bool {
         .any(|(key, value)| key == "filename" && value == filename)
         || url
             .path_segments()
-            .and_then(|segments| segments.last())
+            .and_then(|mut segments| segments.next_back())
             .is_some_and(|segment| segment == filename)
 }
 
@@ -1194,7 +1195,7 @@ pub async fn check_public_app_update(
         };
         let filename = parsed_download
             .path_segments()
-            .and_then(|segments| segments.last())
+            .and_then(|mut segments| segments.next_back())
             .unwrap_or("")
             .to_string();
         if validate_filename(&filename).is_err()
@@ -1235,6 +1236,7 @@ pub async fn check_public_app_update(
 }
 
 /** 将更新安装包经多源候选列表下载到临时文件，完成完整性与 Minisign 强验签后原子替换正式文件。 */
+#[allow(clippy::too_many_arguments)]
 async fn download_update(
     app: AppHandle,
     manager: AppUpdateManager,
@@ -1579,6 +1581,7 @@ async fn download_to_partial(
 
 /** 启动 Tauri 原生后台下载任务（支持主源 + 可选公网多源自动回退）。 */
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_app_update_download(
     app: AppHandle,
     manager: State<'_, AppUpdateManager>,
@@ -1737,6 +1740,7 @@ pub fn get_app_update_target() -> AppUpdateTarget {
 }
 
 /** 单次安装前远端软复核结果。 */
+#[allow(clippy::large_enum_variant)]
 enum SoftRevalidationOutcome {
     /** 远端已确认与本机安装包一致，可直接复用官方 Update 实例。 */
     Confirmed(tauri_plugin_updater::Update),
@@ -2070,9 +2074,7 @@ pub async fn install_app_update(
     })
     .await
     .map_err(|error| format!("安装前进程清理任务异常: {error}"))?;
-    if let Err(error) = preflight_result {
-        return Err(error);
-    }
+    preflight_result?;
 
     manager.mark_installing();
     persist_update_state(&app, &manager.snapshot()).await?;
@@ -2233,8 +2235,9 @@ mod tests {
         );
         let mirrors = vec!["https://gh-proxy.org/".to_string()];
 
-        let candidates = expand_download_candidates(&intranet, &[public.clone()], &mirrors)
-            .expect("应成功展开多源下载候选");
+        let candidates =
+            expand_download_candidates(&intranet, std::slice::from_ref(&public), &mirrors)
+                .expect("应成功展开多源下载候选");
         assert_eq!(candidates.len(), 3);
         assert!(candidates[0].is_intranet);
         assert!(candidates[1].is_mirror);

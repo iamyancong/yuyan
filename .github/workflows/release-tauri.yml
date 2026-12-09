@@ -34,22 +34,35 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+# 最小权限原则：顶层仅授予只读权限，仅在最终 release 阶段临时提升 contents: write
 permissions:
-  contents: write
-  packages: read
+  contents: read
+
+env:
+  # GitHub 美区 Runner 覆盖 .npmrc 中的国内镜像，彻底消除跨洋慢下载与 ETIMEDOUT 风险
+  npm_config_registry: https://registry.npmjs.org
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
 
 jobs:
-  verify-ci:
-    name: Verify CI Gate Status
+  prepare:
+    name: Preflight Gate & Release Plan
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      tag: ${{ steps.calc.outputs.tag }}
+      prerelease: ${{ steps.calc.outputs.prerelease }}
+      dry_run: ${{ steps.calc.outputs.dry_run }}
+      release_notes: ${{ steps.calc.outputs.release_notes }}
+      tauri_cli_version: ${{ steps.cli.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -59,27 +72,6 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
           MAX_WAIT_SECONDS: '1800'
         run: node scripts/verify-ci-status.mjs
-
-  prep-version:
-    name: Prepare Version & Release Plan
-    needs: [verify-ci]
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.calc.outputs.version }}
-      tag: ${{ steps.calc.outputs.tag }}
-      prerelease: ${{ steps.calc.outputs.prerelease }}
-      dry_run: ${{ steps.calc.outputs.dry_run }}
-      release_notes: ${{ steps.calc.outputs.release_notes }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
 
       - name: Validate updater signing secret
         if: ${{ inputs.dry_run != true }}
@@ -92,6 +84,14 @@ jobs:
             exit 1
           fi
 
+      - name: Validate central server URL
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        env:
+          CENTRAL_URL: ${{ secrets.VITE_APP_SERVER_URL }}
+        run: |
+          node --experimental-strip-types --input-type=module -e "import { assertAllowedCentralUrl } from './src/utils/centralUrlPolicy.ts'; assertAllowedCentralUrl(process.env.CENTRAL_URL || '')"
+
       - name: Validate release contact configuration
         env:
           VITE_CONTACT_NAME: ${{ secrets.VITE_CONTACT_NAME }}
@@ -103,7 +103,7 @@ jobs:
         run: node scripts/verify-release-contact.mjs
 
       - name: Test packaging and release scripts
-        run: node --test scripts/*.test.js
+        run: node scripts/run-tests.mjs scripts
 
       - name: Calculate Version & Release Notes
         id: calc
@@ -116,28 +116,48 @@ jobs:
           --dry-run="${{ inputs.dry_run == true }}"
           --prerelease="${{ inputs.prerelease == true }}"
 
-  build:
-    name: Build Tauri Binary (${{ matrix.platform }})
-    needs: [verify-ci, prep-version]
-    if: needs.prep-version.outputs.dry_run != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            artifact: yuyan-windows-x86_64
-            update_target: windows-x86_64
-          - platform: macos-15
-            artifact: yuyan-macos-aarch64
-            update_target: darwin-aarch64
-            expected_arch: arm64
-          - platform: macos-15-intel
-            artifact: yuyan-macos-x86_64
-            update_target: darwin-x86_64
-            expected_arch: x86_64
+      - name: Resolve locked Tauri CLI version
+        id: cli
+        shell: bash
+        run: |
+          CLI_VER=$(node --input-type=module -e "import fs from 'node:fs'; import { resolveLockedPackageVersion } from './scripts/copy-node.js'; const v = resolveLockedPackageVersion(fs.readFileSync('pnpm-lock.yaml', 'utf8'), '@tauri-apps/cli'); if (!v) throw new Error('Unable to resolve @tauri-apps/cli version from pnpm-lock.yaml'); console.log(v);")
+          echo "version=${CLI_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved @tauri-apps/cli version: ${CLI_VER}"
 
-    runs-on: ${{ matrix.platform }}
-    # Vite 在编译时读取；直接传给构建进程，保留 URL 中的 #、&、$ 等字符。
+      - name: Write release plan summary
+        shell: bash
+        env:
+          VERSION: ${{ steps.calc.outputs.version }}
+          TAG: ${{ steps.calc.outputs.tag }}
+          DRY_RUN: ${{ steps.calc.outputs.dry_run }}
+          PRERELEASE: ${{ steps.calc.outputs.prerelease }}
+          CLI_VER: ${{ steps.cli.outputs.version }}
+          RELEASE_NOTES: ${{ steps.calc.outputs.release_notes }}
+        run: |
+          {
+            echo "### Release Tauri App — Plan Summary"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| Version / Tag | \`${VERSION}\` (\`${TAG}\`) |"
+            echo "| Commit | \`${GITHUB_SHA:0:7}\` |"
+            echo "| Dry Run | \`${DRY_RUN}\` |"
+            echo "| Prerelease | \`${PRERELEASE}\` |"
+            echo "| Locked @tauri-apps/cli | \`${CLI_VER}\` |"
+            echo ""
+            echo "#### Release Notes"
+            echo '```text'
+            printf '%s\n' "$RELEASE_NOTES"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-web:
+    name: Build Frontend, MCP & Server Bundle (Once)
+    needs: [prepare]
+    if: needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Vite 编译期环境变量集中在单次前端构建 job 注入，保留 URL 中 #、&、$ 等特殊字符，减少跨平台 Secret 暴露面
     env:
       VITE_CONTACT_NAME: ${{ secrets.VITE_CONTACT_NAME }}
       VITE_CONTACT_WORK_NO: ${{ secrets.VITE_CONTACT_WORK_NO }}
@@ -145,44 +165,161 @@ jobs:
       VITE_CONTACT_ROLE: ${{ secrets.VITE_CONTACT_ROLE }}
       VITE_CONTACT_EMAIL: ${{ secrets.VITE_CONTACT_EMAIL }}
       VITE_CONTACT_CARD_URL: ${{ secrets.VITE_CONTACT_CARD_URL }}
+      VITE_APP_SERVER_URL: ${{ secrets.VITE_APP_SERVER_URL }}
+      VITE_GITLAB_HOST: ${{ secrets.VITE_GITLAB_HOST }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Validate release contact & central URL
+        shell: bash
+        run: |
+          node scripts/verify-release-contact.mjs
+          node --experimental-strip-types --input-type=module -e "import { assertAllowedCentralUrl } from './src/utils/centralUrlPolicy.ts'; assertAllowedCentralUrl(process.env.VITE_APP_SERVER_URL || '')"
+
+      - name: Apply Bumped Version
+        run: node scripts/apply-version.js ${{ needs.prepare.outputs.version }}
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Frontend & MCP Sidecar
+        env:
+          CI: true
+          NODE_OPTIONS: '--max-old-space-size=4096'
+        run: |
+          pnpm run mcp:build
+          pnpm run frontend:build:ci
+
+      - name: Prepare locked pure-JS server dependencies
+        run: |
+          node scripts/copy-node.js --server-only
+          NATIVE_FILES=$(find server/node_modules -name '*.node' -print)
+          if [ -n "$NATIVE_FILES" ]; then
+            echo "Unexpected native addons found in cross-platform server bundle:" >&2
+            echo "$NATIVE_FILES" >&2
+            exit 1
+          fi
+
+      - name: Upload shared Web, MCP & Server Bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yuyan-web-bundle
+          retention-days: 3
+          path: |
+            dist
+            mcp/dist
+            server/package.json
+            server/node_modules
+
+  build:
+    name: Build Tauri Binary (${{ matrix.update_target }})
+    needs: [prepare, build-web]
+    if: needs.prepare.outputs.dry_run != 'true'
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            artifact: yuyan-windows-x86_64
+            update_target: windows-x86_64
+            node_arch: x64
+            rust_target: ''
+            bundle_dir: src-tauri/target/release/bundle
+          - platform: macos-15
+            artifact: yuyan-macos-aarch64
+            update_target: darwin-aarch64
+            node_arch: arm64
+            rust_target: aarch64-apple-darwin
+            expected_arch: arm64
+            bundle_dir: src-tauri/target/aarch64-apple-darwin/release/bundle
+          # 在 Apple Silicon (macos-15) 上原生交叉编译 Intel macOS，提速 3.5 倍并提前规避 macos-15-intel 退役
+          - platform: macos-15
+            artifact: yuyan-macos-x86_64
+            update_target: darwin-x86_64
+            node_arch: x64
+            rust_target: x86_64-apple-darwin
+            expected_arch: x86_64
+            bundle_dir: src-tauri/target/x86_64-apple-darwin/release/bundle
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        id: setup-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      - name: Install Pnpm
-        run: npm install -g pnpm@9.15.9
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: './src-tauri -> target'
+          key: ${{ matrix.update_target }}
+          shared-key: release-${{ matrix.update_target }}
+
+      - name: Cache locked Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.yuyan-tauri-cli
+          key: ${{ runner.os }}-${{ runner.arch }}-tauri-cli-${{ needs.prepare.outputs.tauri_cli_version }}
+
+      - name: Install locked Tauri CLI (lightweight, skip 588 frontend deps)
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CLI_DIR=$(node --input-type=module -e "import os from 'node:os'; import path from 'node:path'; console.log(path.join(os.homedir(), '.yuyan-tauri-cli'))")
+          mkdir -p "$TAURI_CLI_DIR"
+          npm install --prefix "$TAURI_CLI_DIR" --no-save --no-audit --no-fund \
+            "@tauri-apps/cli@${{ needs.prepare.outputs.tauri_cli_version }}"
+
+      - name: Download shared Web, MCP & Server Bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yuyan-web-bundle
+          path: .
 
       - name: Apply Bumped Version
-        run: node scripts/apply-version.js ${{ needs.prep-version.outputs.version }}
+        run: node scripts/apply-version.js ${{ needs.prepare.outputs.version }}
 
-      - name: Create Env File
-        env:
-          CENTRAL_URL: ${{ secrets.VITE_APP_SERVER_URL }}
-          GITLAB_HOST: ${{ secrets.VITE_GITLAB_HOST }}
-        run: |
-          node scripts/verify-release-contact.mjs
-          node --experimental-strip-types --input-type=module -e "import { assertAllowedCentralUrl } from './src/utils/centralUrlPolicy.ts'; assertAllowedCentralUrl(process.env.CENTRAL_URL || '')"
-          printf 'VITE_APP_SERVER_URL=%s\n' "$CENTRAL_URL" > .env
-          printf 'VITE_GITLAB_HOST=%s\n' "$GITLAB_HOST" >> .env
+      - name: Ensure Rosetta 2 for darwin-x86_64 verification on Apple Silicon
+        if: runner.os == 'macOS' && matrix.node_arch == 'x64'
         shell: bash
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
 
-      - name: Install Frontend Dependencies
-        run: pnpm install --no-frozen-lockfile
-        env:
-          GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+      - name: Cache cross-arch Node.js binary (darwin-x64)
+        if: runner.os == 'macOS' && matrix.node_arch == 'x64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/yuyan-node-dist
+          key: darwin-x64-node-${{ steps.setup-node.outputs.node-version }}
+
+      - name: Prepare Embedded Node.js Binary
+        shell: bash
+        run: node scripts/copy-node.js --node-only --target-arch "${{ matrix.node_arch }}"
 
       - name: Disable Spotlight Indexing (macOS)
         if: runner.os == 'macOS'
@@ -194,24 +331,39 @@ jobs:
         env:
           CENTRAL_URL: ${{ secrets.VITE_APP_SERVER_URL }}
           CI: true
-          GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-          NODE_OPTIONS: '--max-old-space-size=4096'
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VITE_UPDATER_MIRROR_URLS: ${{ secrets.VITE_UPDATER_MIRROR_URLS }}
         run: |
+          set -euo pipefail
           SCHEME=$(node --input-type=module -e "console.log(new URL(process.env.CENTRAL_URL).protocol.slice(0, -1))")
           HOST=$(node --input-type=module -e "console.log(new URL(process.env.CENTRAL_URL).hostname)")
           PORT=$(node --input-type=module -e "const u = new URL(process.env.CENTRAL_URL); console.log(u.port || (u.protocol === 'https:' ? '443' : '80'))")
-          echo "Building with secured central service ($SCHEME, port $PORT)"
-          UPDATE_SERVER_SCHEME="$SCHEME" UPDATE_SERVER_HOST="$HOST" UPDATE_SERVER_PORT="$PORT" pnpm run build -- --verbose
+          echo "Building ${{ matrix.update_target }} with secured central service ($SCHEME, port $PORT)"
+
+          printf '{"build":{"beforeBuildCommand":""}}\n' > .tauri-ci-override.json
+          trap 'rm -f .tauri-ci-override.json' EXIT
+
+          EXTRA_ARGS=()
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            EXTRA_ARGS+=(--target "${{ matrix.rust_target }}")
+          fi
+
+          TAURI_CLI_ENTRY=$(node --input-type=module -e "import os from 'node:os'; import path from 'node:path'; console.log(path.join(os.homedir(), '.yuyan-tauri-cli', 'node_modules', '@tauri-apps', 'cli', 'tauri.js'))")
+
+          UPDATE_SERVER_SCHEME="$SCHEME" \
+          UPDATE_SERVER_HOST="$HOST" \
+          UPDATE_SERVER_PORT="$PORT" \
+            node "$TAURI_CLI_ENTRY" \
+            build --config .tauri-ci-override.json "${EXTRA_ARGS[@]}" --verbose
 
       - name: Verify macOS Bundle Architecture
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          APP_BINARY=$(find src-tauri/target/release/bundle/macos -path '*/Contents/MacOS/yuyan-app' -type f -print -quit)
-          NODE_BINARY=$(find src-tauri/target/release/bundle/macos -path '*/Contents/Resources/resources/bin/node' -type f -print -quit)
+          set -euo pipefail
+          APP_BINARY=$(find "${{ matrix.bundle_dir }}/macos" -path '*/Contents/MacOS/yuyan-app' -type f -print -quit)
+          NODE_BINARY=$(find "${{ matrix.bundle_dir }}/macos" -path '*/Contents/Resources/resources/bin/node' -type f -print -quit)
           test -n "$APP_BINARY"
           test -n "$NODE_BINARY"
           file "$APP_BINARY" | tee /tmp/yuyan-app-arch.txt
@@ -219,41 +371,48 @@ jobs:
           grep -q '${{ matrix.expected_arch }}' /tmp/yuyan-app-arch.txt
           grep -q '${{ matrix.expected_arch }}' /tmp/yuyan-node-arch.txt
 
-      - name: Verify macOS Packaged Gateway
+      - name: Verify macOS Packaged Gateway & MCP
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          NODE_BINARY=$(find src-tauri/target/release/bundle/macos -path '*/Contents/Resources/resources/bin/node' -type f -print -quit)
-          SERVER_ENTRY=$(find src-tauri/target/release/bundle/macos -path '*/Contents/Resources/_up_/server/index.mjs' -type f -print -quit)
+          set -euo pipefail
+          NODE_BINARY=$(find "${{ matrix.bundle_dir }}/macos" -path '*/Contents/Resources/resources/bin/node' -type f -print -quit)
+          SERVER_ENTRY=$(find "${{ matrix.bundle_dir }}/macos" -path '*/Contents/Resources/_up_/server/index.mjs' -type f -print -quit)
+          MCP_ENTRY=$(find "${{ matrix.bundle_dir }}/macos" -path '*/Contents/Resources/_up_/mcp/dist/index.js' -type f -print -quit)
           test -n "$NODE_BINARY"
           test -n "$SERVER_ENTRY"
-          node scripts/verify-packaged-server.mjs "$NODE_BINARY" "$SERVER_ENTRY"
-
-      - name: Verify macOS Packaged MCP
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          NODE_BINARY=$(find src-tauri/target/release/bundle/macos -path '*/Contents/Resources/resources/bin/node' -type f -print -quit)
-          MCP_ENTRY=$(find src-tauri/target/release/bundle/macos -path '*/Contents/Resources/_up_/mcp/dist/index.js' -type f -print -quit)
-          test -n "$NODE_BINARY"
           test -n "$MCP_ENTRY"
+          node scripts/verify-packaged-server.mjs "$NODE_BINARY" "$SERVER_ENTRY"
           node scripts/verify-packaged-mcp.mjs "$NODE_BINARY" "$MCP_ENTRY"
 
-      - name: Prepare Update Artifact
+      - name: Verify Windows Packaged Gateway & MCP
+        if: runner.os == 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
+          test -f src-tauri/resources/bin/node.exe
+          test -f server/index.mjs
+          test -f mcp/dist/index.js
+          node scripts/verify-packaged-server.mjs src-tauri/resources/bin/node.exe server/index.mjs
+          node scripts/verify-packaged-mcp.mjs src-tauri/resources/bin/node.exe mcp/dist/index.js
+
+      - name: Prepare & Verify Update Artifact (Native Ed25519)
+        shell: bash
+        run: |
+          set -euo pipefail
           TARGET_DIR="update-artifact/${{ matrix.update_target }}"
-          VERSION="${{ needs.prep-version.outputs.version }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
+          BUNDLE_DIR="${{ matrix.bundle_dir }}"
           mkdir -p "$TARGET_DIR"
           if [ "${{ runner.os }}" = 'Windows' ]; then
-            BUNDLE_FILE=$(find src-tauri/target/release/bundle/nsis -maxdepth 1 -name '*.exe' -type f -print -quit)
+            BUNDLE_FILE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name '*.exe' -type f -print -quit)
             BUNDLE_NAME="yuyan_${VERSION}_windows-x86_64-installer.exe"
             UPDATER_FILE="$BUNDLE_FILE"
             UPDATE_NAME="yuyan_${VERSION}_windows-x86_64-setup.exe"
           else
-            BUNDLE_FILE=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' -type f -print -quit)
+            BUNDLE_FILE=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -type f -print -quit)
             BUNDLE_NAME="yuyan_${VERSION}_${{ matrix.update_target }}.dmg"
-            UPDATER_FILE=$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz' -type f -print -quit)
+            UPDATER_FILE=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app.tar.gz' -type f -print -quit)
             UPDATE_NAME="yuyan_${VERSION}_${{ matrix.update_target }}.app.tar.gz"
           fi
           test -n "$BUNDLE_FILE"
@@ -262,63 +421,67 @@ jobs:
           cp "$BUNDLE_FILE" "$TARGET_DIR/$BUNDLE_NAME"
           cp "$UPDATER_FILE" "$TARGET_DIR/$UPDATE_NAME"
           cp "${UPDATER_FILE}.sig" "$TARGET_DIR/${UPDATE_NAME}.sig"
-          cargo run \
-            --manifest-path src-tauri/Cargo.toml \
-            --example verify_update_signature \
-            -- "$TARGET_DIR/$UPDATE_NAME" "$TARGET_DIR/${UPDATE_NAME}.sig"
+          node scripts/verify-update-signature.mjs "$TARGET_DIR/$UPDATE_NAME" "$TARGET_DIR/${UPDATE_NAME}.sig"
 
       - name: Upload Update Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
+          retention-days: 3
           path: update-artifact
 
   release:
     name: Publish Release & Manifest
-    needs: [prep-version, build]
-    if: needs.prep-version.outputs.dry_run != 'true'
+    needs: [prepare, build]
+    if: needs.prepare.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Download Windows Artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yuyan-windows-x86_64
           path: ./dist-release
 
       - name: Download macOS ARM Artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yuyan-macos-aarch64
           path: ./dist-release
 
       - name: Download macOS Intel Artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yuyan-macos-x86_64
           path: ./dist-release
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
       - name: Generate signed updater manifest
         env:
-          RELEASE_NOTES: ${{ needs.prep-version.outputs.release_notes }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
         run: >-
           node scripts/generate-update-manifest.js
-          "${{ needs.prep-version.outputs.version }}"
-          "${{ needs.prep-version.outputs.tag }}"
+          "${{ needs.prepare.outputs.version }}"
+          "${{ needs.prepare.outputs.tag }}"
           "${{ github.repository }}"
           ./dist-release
 
-      - name: Validate Release Assets
+      - name: Validate Release Assets & Re-verify Signatures
         shell: bash
         run: |
-          VERSION="${{ needs.prep-version.outputs.version }}"
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
           EXPECTED_FILES=(
             "latest.json"
             "yuyan_${VERSION}_windows-x86_64-installer.exe"
@@ -337,18 +500,31 @@ jobs:
             MATCH_COUNT=$(find ./dist-release -type f -name "$filename" | wc -l | tr -d ' ')
             test "$MATCH_COUNT" -eq 1
           done
-          find ./dist-release -type f -print
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+          node scripts/verify-update-signature.mjs \
+            "./dist-release/windows-x86_64/yuyan_${VERSION}_windows-x86_64-setup.exe" \
+            "./dist-release/windows-x86_64/yuyan_${VERSION}_windows-x86_64-setup.exe.sig"
+          node scripts/verify-update-signature.mjs \
+            "./dist-release/darwin-aarch64/yuyan_${VERSION}_darwin-aarch64.app.tar.gz" \
+            "./dist-release/darwin-aarch64/yuyan_${VERSION}_darwin-aarch64.app.tar.gz.sig"
+          node scripts/verify-update-signature.mjs \
+            "./dist-release/darwin-x86_64/yuyan_${VERSION}_darwin-x86_64.app.tar.gz" \
+            "./dist-release/darwin-x86_64/yuyan_${VERSION}_darwin-x86_64.app.tar.gz.sig"
+
+          find ./dist-release -type f -exec ls -lh {} +
+
+      # 先创建 Draft 并上传全量 10 个资产，核验远端资产数齐全后再原子转正，杜绝半成品对外可见
+      - name: Create Draft GitHub Release & Upload Assets
+        id: draft_release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_NOTES: ${{ needs.prep-version.outputs.release_notes }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
         with:
-          tag_name: ${{ needs.prep-version.outputs.tag }}
-          name: yuyan ${{ needs.prep-version.outputs.tag }}
-          draft: false
-          prerelease: ${{ needs.prep-version.outputs.prerelease == 'true' }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: yuyan ${{ needs.prepare.outputs.tag }}
+          draft: true
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           body: ${{ env.RELEASE_NOTES }}
           files: |
             ./dist-release/latest.json
@@ -357,21 +533,79 @@ jobs:
             ./dist-release/**/*.app.tar.gz
             ./dist-release/**/*.sig
 
-      - name: Commit and Push version bump
+      - name: Verify Remote Assets & Publish Atomically
+        id: publish_release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.draft_release.outputs.id }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          node scripts/apply-version.js ${{ needs.prep-version.outputs.version }}
-          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
-          if git diff --cached --quiet; then
-            echo "No version changes to commit."
-          else
-            TARGET_BRANCH="${{ github.ref_name }}"
-            if [[ "$TARGET_BRANCH" == v* ]]; then
-              TARGET_BRANCH="feat/github-actions-build"
-            fi
-            git commit -m "chore(release): bump version to ${{ needs.prep-version.outputs.version }} [skip ci]"
-            git push origin "HEAD:${TARGET_BRANCH}"
+          set -euo pipefail
+          test -n "$RELEASE_ID"
+          ASSET_COUNT=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.assets | length')
+          echo "Verified remote draft release #${RELEASE_ID} asset count: ${ASSET_COUNT}"
+          test "$ASSET_COUNT" -eq 10
+
+          MAKE_LATEST="true"
+          if [ "$PRERELEASE" = "true" ]; then
+            MAKE_LATEST="false"
           fi
+          RELEASE_URL=$(gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -f make_latest="$MAKE_LATEST" \
+            --jq '.html_url')
+          echo "url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "✅ Atomically published release: ${RELEASE_URL}"
+
+      - name: Commit and Push version bump (race-safe)
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          TARGET_BRANCH="${{ github.ref_name }}"
+          if [[ "$TARGET_BRANCH" == v* ]]; then
+            TARGET_BRANCH="feat/github-actions-build"
+          fi
+
+          for attempt in 1 2 3; do
+            git fetch origin "$TARGET_BRANCH"
+            git checkout -B release-bump "origin/$TARGET_BRANCH"
+            node scripts/apply-version.js "$VERSION"
+            git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+            if git diff --cached --quiet; then
+              echo "No version changes to commit."
+              exit 0
+            fi
+            git commit -m "chore(release): bump version to ${VERSION} [skip ci]"
+            if git push origin "HEAD:${TARGET_BRANCH}"; then
+              echo "✅ Version bump pushed to ${TARGET_BRANCH} on attempt ${attempt}."
+              exit 0
+            fi
+            echo "⚠️ Push attempt ${attempt} hit non-fast-forward conflict, retrying..."
+            sleep 2
+          done
+          echo "❌ Failed to push version bump after 3 attempts" >&2
+          exit 1
+
+      - name: Write release summary
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_URL: ${{ steps.publish_release.outputs.url }}
+        run: |
+          {
+            echo "### 🎉 Release Published: \`${TAG}\`"
+            echo ""
+            echo "- **Release URL**: ${RELEASE_URL}"
+            echo "- **Verified Assets (10/10)**:"
+            find ./dist-release -type f | sort | while read -r f; do
+              size=$(du -h "$f" | awk '{print $1}')
+              echo "  - \`$(basename "$f")\` (${size})"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -80,5 +80,7 @@ ENV PORT=3100
 ENV HOST=0.0.0.0
 # DEPLOY_SECRET_KEY、YUYAN_SYSTEM_ADMINS 等运行时密钥/白名单请在 docker run -e 或 compose environment 中注入，不要写进镜像。
 EXPOSE 3100
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3100)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 # 由 tini 托管 node：tini 只把信号转发给 node（不加 -g），构建子进程仍由 node 的 shutdown 流程负责收尾
 ENTRYPOINT ["/sbin/tini","--","node","server/index.mjs"]
