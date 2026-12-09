@@ -1,20 +1,40 @@
 import type { DeployServer, NginxInstance } from '@/api/deploy';
 import { getVisibleNginxInstances } from '../../../../utils';
-export { resolveBindingPreviewInfo, type BindingPreviewSnapshot } from '../../../NginxBindingPreviewCard/constant';
 
-/** Nginx 实例下拉项数据结构 */
-export interface NginxInstanceOptionItem {
-  label: string;
-  title: string;
-  value: number;
-  searchKey: string;
-  instanceType: 'managed' | 'external';
-  typeLabel: string;
-  typeColor: string;
-  status: string;
-  statusColor: string;
-  statusLabel: string;
-  description: string;
+function describeInstanceStatus(status: NginxInstance['status']) {
+  switch (status) {
+    case 'running': return { statusLabel: '运行中', statusColor: '#52c41a' };
+    case 'stopped': return { statusLabel: '已停止', statusColor: '#faad14' };
+    case 'error': return { statusLabel: '异常', statusColor: '#ff4d4f' };
+    default: return { statusLabel: '未就绪', statusColor: '#8c8c8c' };
+  }
+}
+
+/** 计算当前绑定实例的拓扑和路径展示信息。 */
+export function resolveBindingPreviewInfo(server?: DeployServer | null, instance?: NginxInstance | null) {
+  if (!server || !instance) return null;
+
+  const serverName = server.name || '未知服务器';
+  const isManaged = instance.instanceType === 'managed';
+  const instanceName = instance.name || (isManaged ? 'yuyan托管' : '外部实例');
+  const instanceTypeLabel = isManaged ? '平台托管' : '已有外部';
+  const status = describeInstanceStatus(instance.status);
+  const defaultRoot = instance.htmlRoot || instance.defaultDeployRoot || server.defaultDeployRoot || '/opt/yuyan/html';
+  const fallbackConfPath = isManaged ? `${instance.baseRoot || '/opt/yuyan'}/nginx/conf/conf.d/*.conf` : '/etc/nginx/conf.d/*.conf';
+
+  return {
+    serverName,
+    serverHost: server.host || '',
+    instanceName,
+    instanceVersion: instance.runtimeVersion ? `v${instance.runtimeVersion}` : '',
+    instanceType: instance.instanceType,
+    instanceTypeLabel,
+    instanceTypeColor: isManaged ? 'blue' : 'purple',
+    ...status,
+    defaultRoot,
+    confPath: instance.defaultNginxConfPath || server.defaultNginxConfPath || fallbackConfPath,
+    tooltipText: `该目标将通过【${serverName}】上的 Nginx 实例【${instanceName}】（${instanceTypeLabel} · ${status.statusLabel}）进行静态代理。发布时自动在该实例下生成站点配置与路由。`,
+  };
 }
 
 /**
@@ -33,34 +53,23 @@ export function formatPathForDisplay(value: string, maxLength = 34): string {
   return `${text.slice(0, headLength)}…${text.slice(-tailLength)}`;
 }
 
-/**
- * 构造服务器下可见 Nginx 实例的选项列表。
- * @param server 关联服务器
- * @returns 下拉选项列表
- */
-export function buildNginxInstanceOptions(server?: DeployServer | null): NginxInstanceOptionItem[] {
+/** 构造服务器下可见的 Nginx 实例选项。 */
+export function buildNginxInstanceOptions(server?: DeployServer | null) {
   if (!server) return [];
-  return getVisibleNginxInstances(server).map((instance: NginxInstance) => {
+  return getVisibleNginxInstances(server).map((instance) => {
     const isManaged = instance.instanceType === 'managed';
     const typeLabel = isManaged ? '系统托管' : '外部已有';
-    const typeColor = isManaged ? 'blue' : 'purple';
-    const isRunning = instance.status === 'running';
-    const statusLabel = isRunning ? '运行中' : instance.status === 'stopped' ? '已停止' : instance.status === 'error' ? '异常' : '未就绪';
-    const statusColor = isRunning ? '#52c41a' : instance.status === 'stopped' ? '#faad14' : instance.status === 'error' ? '#ff4d4f' : '#8c8c8c';
-    const desc = `${typeLabel} · ${statusLabel} · 绑定 ${instance.targetCount || 0} 个站点`;
+    const { statusLabel, statusColor } = describeInstanceStatus(instance.status);
+    const description = `${typeLabel} · ${statusLabel} · 绑定 ${instance.targetCount || 0} 个站点`;
 
     return {
-      label: instance.name,
       title: instance.name,
       value: instance.id,
-      searchKey: `${instance.name} ${desc}`,
-      instanceType: instance.instanceType,
+      searchKey: `${instance.name} ${description}`,
       typeLabel,
-      typeColor,
-      status: instance.status,
+      typeColor: isManaged ? 'blue' : 'purple',
       statusColor,
-      statusLabel,
-      description: desc,
+      description,
     };
   });
 }

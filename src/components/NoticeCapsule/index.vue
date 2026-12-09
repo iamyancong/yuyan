@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { CloudDownloadOutlined, LoadingOutlined } from '@ant-design/icons-vue';
 import { useNoticeCarousel } from './hooks/useNoticeCarousel';
-import './style.less';
 
 defineOptions({ name: 'NoticeCapsule' });
 

@@ -33,12 +33,14 @@ const parseCiImageRepo = (ciText: string): { repo: string } => {
 export const useCiImageRepo = () => {
   const sourceImageRepo = ref<string>('');
 
-  const resolveFromProjectPath = async (fullPath: string, defaultBranch = 'dev'): Promise<string> => {
+  const resolveFromProjectPath = async (fullPath: string, defaultBranch = ''): Promise<string> => {
     sourceImageRepo.value = '';
     if (!fullPath) return '';
     try {
       const src = await getProjectByPath(fullPath);
-      const ci = await getFileContent(src.id, '.gitlab-ci.yml', src.default_branch || defaultBranch);
+      const refBranch = String(src.default_branch || defaultBranch || '').trim();
+      if (!refBranch) return '';
+      const ci = await getFileContent(src.id, '.gitlab-ci.yml', refBranch);
       const ciText = ci.content || '';
       const { repo } = parseCiImageRepo(ciText);
       sourceImageRepo.value = repo;

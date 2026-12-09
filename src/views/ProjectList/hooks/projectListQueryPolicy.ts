@@ -1,4 +1,6 @@
-import type { ProjectSearchParams } from '../../../api/gitlab';
+import type { GitLabProject, ProjectSearchParams } from '../../../api/gitlab';
+
+const PLATFORM_TOPIC = 'yuyan-ops';
 
 /**
  * GitLab 仓库列表的项目范围。
@@ -55,7 +57,8 @@ export const createDefaultProjectListSearchForm = (): ProjectListSearchForm => (
  */
 export const buildProjectListQueryParams = (
   form: Partial<ProjectListSearchForm>,
-  paging: { page: number; pageSize: number }
+  paging: { page: number; pageSize: number },
+  platformOnly = false
 ): ProjectSearchParams => {
   const params: ProjectSearchParams = {
     page: paging.page,
@@ -64,23 +67,48 @@ export const buildProjectListQueryParams = (
     sort: form.sort || 'desc',
   };
 
-  if (form.scope === 'owned') {
+  if (platformOnly) {
+    params.membership = true;
+    params.topic = PLATFORM_TOPIC;
+  } else if (form.scope === 'owned') {
     params.owned = true;
   } else {
     params.membership = true;
   }
 
-  params.archived = typeof form.archived === 'boolean' ? form.archived : false;
-
   const search = typeof form.search === 'string' ? form.search.trim() : '';
-  const creator = typeof form.creator === 'string' ? form.creator.trim() : '';
+  const creator = !platformOnly && typeof form.creator === 'string' ? form.creator.trim() : '';
   // creator 客户端拼到 search 里（GitLab API 不直接支持）
   const mergedSearch = [search, creator].filter(Boolean).join(' ');
   if (mergedSearch) params.search = mergedSearch;
 
   if (form.id) params.id = form.id;
   if (form.visibility) params.visibility = form.visibility;
-  if (typeof form.starred === 'boolean') params.starred = form.starred;
+  if (!platformOnly) {
+    params.archived = typeof form.archived === 'boolean' ? form.archived : false;
+    if (typeof form.starred === 'boolean') params.starred = form.starred;
+  }
 
   return params;
 };
+
+/** 应用 GitLab 列表接口无法完整执行的过滤规则，并同步分页总数。 */
+export function filterProjectListPage<T extends Pick<GitLabProject, 'id' | 'topics' | 'tag_list'>>(
+  projects: T[],
+  total: number,
+  form: Pick<ProjectListSearchForm, 'id' | 'tagList'>,
+  platformOnly: boolean
+): { items: T[]; total: number } {
+  const tagList = platformOnly ? '' : String(form.tagList || '').trim();
+  const tags = tagList.split(',').map((tag) => tag.trim()).filter(Boolean);
+  const items = projects.filter((project) => {
+    if (form.id && project.id !== form.id) return false;
+    if (platformOnly) {
+      return [project.topics, project.tag_list].some(
+        (values) => Array.isArray(values) && values.includes(PLATFORM_TOPIC)
+      );
+    }
+    return !tags.length || tags.some((tag) => project.topics?.includes(tag) || project.tag_list?.includes(tag));
+  });
+  return { items, total: form.id || tagList ? items.length : total };
+}

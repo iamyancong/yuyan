@@ -220,6 +220,48 @@ export const getDeployRecordStatusColor = (status?: DeployRecord['status'] | nul
   return status ? DEPLOY_RECORD_STATUS_META[status]?.color || 'default' : 'default';
 };
 
+/** 发布记录状态列的完整展示（结合生效分界状态） */
+export interface DeployRecordStatusPresentation {
+  label: string;
+  color: string;
+  /** 悬浮说明；为空表示无需提示 */
+  tooltip: string;
+}
+
+/** reload 执行中租约丢失的提示文案（与服务端日志一致） */
+export const RELOAD_OUTCOME_UNKNOWN_TIP = 'Nginx reload 执行期间部署租约丢失，reload 结果未知，请人工确认线上版本';
+
+/**
+ * 获取发布记录状态列展示：在 status 基础上识别「已生效补记」「reload 结果未知」等分界状态。
+ * @description 旧数据没有 releaseState，展示与以前完全一致。
+ * @param record 发布记录
+ * @returns 状态文案、颜色与悬浮说明
+ */
+export const getDeployRecordStatusPresentation = (
+  record?: Pick<DeployRecord, 'status'> & Partial<Pick<DeployRecord, 'releaseState'>> | null
+): DeployRecordStatusPresentation => {
+  const status = record?.status;
+  const releaseState = record?.releaseState || '';
+  if (releaseState === 'reload_unknown' && status !== 'success' && status !== 'running') {
+    return { label: '结果未知', color: 'warning', tooltip: RELOAD_OUTCOME_UNKNOWN_TIP };
+  }
+  if (releaseState === 'reconciled' && status === 'success') {
+    return {
+      label: '成功（补记）',
+      color: 'success',
+      tooltip: '本次操作在 Nginx reload 成功后已生效，但成功状态未能按常规流程落库，已由任务兜底、接管或服务重启补记为成功；请核对收尾日志',
+    };
+  }
+  if (releaseState === 'effective' && (status === 'stopped' || status === 'failed')) {
+    return {
+      label: '已生效·待确认',
+      color: 'warning',
+      tooltip: '本次操作在 Nginx reload 成功后已生效，但最终状态未能确认，请核对线上版本与操作日志',
+    };
+  }
+  return { label: getDeployRecordStatusLabel(status), color: getDeployRecordStatusColor(status), tooltip: '' };
+};
+
 /** 运行中任务阶段展示文案 */
 export const DEPLOY_PROGRESS_STAGE_LABEL_MAP: Record<string, string> = {
   queued: '排队等待',

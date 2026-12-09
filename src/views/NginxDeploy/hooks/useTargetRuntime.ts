@@ -1,4 +1,4 @@
-import { onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowRef, type Ref } from 'vue';
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowRef, watch, type Ref } from 'vue';
 import message from 'ant-design-vue/es/message';
 import { getAgentReconnectDelay } from '@/api/agentStream';
 import {
@@ -13,11 +13,13 @@ import {
 import { getDeployProgressActionLabel } from '../constant';
 import { getErrorMessage, isNotFoundError } from '../utils';
 import {
+  getTargetRuntimeKey,
   getTargetRuntimePollDelay,
   isTargetRuntimeBatchUnsupported,
   isTargetRuntimeSseUnsupported,
   mapWithConcurrency,
   resolveRuntimeRefreshFollowUp,
+  shouldRefreshRuntimeForVisibleTargets,
   shouldScheduleRuntimePoll,
   TARGET_RUNTIME_FALLBACK_CONCURRENCY,
 } from './targetRuntimePolicy';
@@ -300,7 +302,7 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
       targetRuntimeLoading.value = false;
       return;
     }
-    const targetKey = targetList.map((target) => `${target.id}:${target.projectType}`).sort().join(',');
+    const targetKey = getTargetRuntimeKey(targetList);
     if (targetKey !== requestedTargetKey) {
       requestedTargetKey = targetKey;
       runtimeRefreshSequence += 1;
@@ -385,6 +387,25 @@ export function useTargetRuntime(targets: Ref<DeployTarget[]>, options: UseTarge
     runtimeAbortController = null;
     targetRuntimeLoading.value = false;
   }
+
+  /**
+   * 可见目标集合变化（切换服务器 / 实例 / 关键字等本地筛选，或列表被外部替换）时补一次运行态确认。
+   * 本地筛选不会重新请求列表，也就不会走 refreshTargetList 里的运行态刷新；SSE 连接期间定时轮询又被暂停，
+   * 不补的话新出现的行永远停在「待确认」，发布等按钮被禁用且 Network 里没有任何请求。
+   */
+  watch(
+    () => getTargetRuntimeKey(targets.value),
+    (targetKey) => {
+      if (!shouldRefreshRuntimeForVisibleTargets({
+        pollingEnabled: runtimePollingEnabled,
+        pageHidden: isPageHidden(),
+        visibleTargetIds: targets.value.map((target) => target.id),
+        confirmedTargetIds: confirmedRuntimeTargetIds.value,
+        requestInFlightForSameTargets: runtimeRefreshPromise !== null && requestedTargetKey === targetKey,
+      })) return;
+      void refreshTargetRuntimeSnapshots();
+    },
+  );
 
   onMounted(() => {
     runtimePollingEnabled = true;

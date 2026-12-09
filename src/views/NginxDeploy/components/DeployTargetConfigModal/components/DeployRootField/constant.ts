@@ -4,7 +4,7 @@
 
 import type { DeployServer } from '@/api/deploy';
 import type { DeployRootSelectOption } from '../../../../hooks/useDeployRootRecommendation';
-import { normalizePosix, isSubPathOrEqual } from '../../../RemoteFsSelectModal/constant.ts';
+import { normalizePosix, isSubPathOrEqual } from '../../../../hooks/remoteFsSelectionPolicy.ts';
 
 export interface DeployRootFieldProps {
   /** 所属弹窗是否处于打开状态（关闭时暂停目录识别与远端扫描） */

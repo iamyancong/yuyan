@@ -6,23 +6,29 @@ import { getProjectsWithTotal, type GitLabProject, type GroupTreeNode } from '@/
 import {
   buildProjectListQueryParams,
   createDefaultProjectListSearchForm,
+  filterProjectListPage,
   type ProjectListSearchForm,
 } from './projectListQueryPolicy';
 
-export const useProjectList = () => {
+/** 管理 GitLab 仓库与平台应用列表各自的查询和分页状态。 */
+export const useProjectList = (platformOnly: boolean) => {
   // 认证
   const { isLoggedIn, authLoading, authState } = useAuth();
 
   // 表格列
+  const overflow = platformOnly ? {} : { showOverflow: false };
   const columns: YTableColumn[] = [
-    { title: '项目名称', field: 'name', minWidth: 260, fixed: 'left', showOverflow: false },
+    { title: '项目名称', field: 'name', minWidth: 260, fixed: 'left', ...overflow },
     { title: '项目ID', field: 'id', width: 95, sortable: true, align: 'center' },
-    { title: '仓库路径', field: 'path_with_namespace', minWidth: 240, showOverflow: false },
-    { title: '默认分支', field: 'default_branch', width: 120, align: 'center', showOverflow: false },
-    { title: '可见性', field: 'visibility', width: 90, align: 'center', showOverflow: false },
+    { title: '仓库路径', field: 'path_with_namespace', minWidth: 240, ...overflow },
+    { title: '默认分支', field: 'default_branch', width: 120, align: 'center', ...overflow },
+    { title: '可见性', field: 'visibility', width: 90, align: 'center', ...overflow },
     { title: '最后活动', field: 'last_activity_at', width: 135, sortable: true },
     { title: '创建时间', field: 'created_at', width: 135, sortable: true },
   ];
+  if (platformOnly) {
+    columns.push({ title: '操作', field: 'actions', width: 140, fixed: 'right', align: 'center' });
+  }
 
   // 状态
   const loading = ref(false);
@@ -31,6 +37,7 @@ export const useProjectList = () => {
   const gitopsVisible = ref(false);
   const gitopsAppName = ref('');
   const gitopsDescription = ref('');
+  const gitopsSourceDefaultBranch = ref('');
   const gitopsSourceProjectPath = ref('');
   const gitopsSourceProjectId = ref<number | null>(null);
 
@@ -64,35 +71,17 @@ export const useProjectList = () => {
       const params = buildProjectListQueryParams(searchForm, {
         page: pagination.current,
         pageSize: pagination.pageSize,
-      });
+      }, platformOnly);
 
       const { items: projects, total: headerTotal } = await getProjectsWithTotal(params);
       if (seq !== searchSeq) return; // 已有更新的请求发出，丢弃本次过期响应
 
-      let filtered = projects;
-      if (searchForm.id) {
-        filtered = filtered.filter((p) => p.id === searchForm.id);
-      }
+      const page = filterProjectListPage(projects, headerTotal, searchForm, platformOnly);
+      dataSource.value = page.items;
+      pagination.total = page.total;
 
-      if (searchForm.tagList && String(searchForm.tagList).trim()) {
-        const tags = String(searchForm.tagList)
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean);
-        if (tags.length > 0) {
-          filtered = filtered.filter((p) => tags.some((t) => p.topics?.includes(t) || p.tag_list?.includes(t)));
-        }
-      }
-
-      dataSource.value = filtered;
-      // 总数取自 GitLab x-total 响应头；存在客户端二次过滤（id 精确匹配 / tagList）时退化为本页数量，
-      // 否则 total 会按未过滤口径高估（GitLab 列表接口不支持 id 精确过滤参数）
-      const hasClientSideFilter =
-        Boolean(searchForm.id) || Boolean(searchForm.tagList && String(searchForm.tagList).trim());
-      pagination.total = hasClientSideFilter ? filtered.length : headerTotal;
-
-      if (filtered.length === 0) {
-        message.info('未找到符合条件的项目');
+      if (page.items.length === 0) {
+        message.info(platformOnly ? '暂无由平台创建的项目' : '未找到符合条件的项目');
       }
     } catch (error: any) {
       if (seq !== searchSeq) return;
@@ -133,6 +122,7 @@ export const useProjectList = () => {
   };
 
   const toggleGroupExpand = (record: GroupTreeNode) => {
+    if (platformOnly) return;
     const index = expandedRowKeys.value.indexOf(record.id);
     if (index > -1) {
       expandedRowKeys.value.splice(index, 1);
@@ -143,21 +133,12 @@ export const useProjectList = () => {
     }
   };
 
-  const loadGroupProjects = async (_group: GroupTreeNode) => {
-    // 预留：按需加载分组项目
-  };
-
-  const handleExpand = (expanded: boolean, record: GitLabProject | GroupTreeNode) => {
-    if ('isGroup' in record && record.isGroup && expanded) {
-      loadGroupProjects(record as GroupTreeNode);
-    }
-  };
-
   const onOpenGitOps = (record: GitLabProject | GroupTreeNode) => {
     if ('isGroup' in record) return;
     const repo = record as GitLabProject;
     gitopsAppName.value = repo.path || '';
     gitopsDescription.value = repo.description || '';
+    gitopsSourceDefaultBranch.value = String(repo.default_branch || '').trim();
     gitopsSourceProjectPath.value = repo.path_with_namespace || '';
     gitopsSourceProjectId.value = repo.id || null;
     gitopsVisible.value = true;
@@ -202,6 +183,7 @@ export const useProjectList = () => {
     gitopsVisible,
     gitopsAppName,
     gitopsDescription,
+    gitopsSourceDefaultBranch,
     gitopsSourceProjectPath,
     gitopsSourceProjectId,
 
@@ -212,10 +194,7 @@ export const useProjectList = () => {
     clearData,
     handleTableChange,
     toggleGroupExpand,
-    handleExpand,
     onOpenGitOps,
     initAuthCheck,
   };
 };
-
-export type UseProjectListReturn = ReturnType<typeof useProjectList>;

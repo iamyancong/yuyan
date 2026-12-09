@@ -29,6 +29,9 @@ import {
   updateTargetStateRoot,
   getManagedNginxInstanceByServerId,
   getJdk,
+  finalizeEffectiveRecord,
+  markRecordReleaseState,
+  RECORD_RELEASE_STATES,
 } from './deploy-store.mjs';
 import {
   DEPLOY_BACKUP_KEEP_PER_TARGET,
@@ -4361,6 +4364,58 @@ export async function deployTarget(targetId, payload, emit) {
   return withTargetWorkspaceLease(targetId, () => deployTargetInLease(targetId, payload, emit));
 }
 
+/** reload 执行期间租约丢失时写入日志与记录的统一提示。 */
+const RELOAD_OUTCOME_UNKNOWN_MESSAGE = 'Nginx reload 执行期间部署租约丢失，reload 结果未知，请人工确认线上版本';
+
+/**
+ * 判断 reload 命令失败是否意味着「结果未知」：租约丢失或远端命令被取消时，命令可能已在服务器执行完毕。
+ * @param {unknown} error - reload 抛出的错误
+ * @returns {boolean} 是否无法确认 reload 结果
+ */
+export function isReloadOutcomeUnknownError(error) {
+  const candidate = /** @type {{ code?: string, name?: string } | null} */ (error);
+  return candidate?.code === 'deploy_lease_lost' || candidate?.name === 'AbortError' || candidate?.code === 'ERR_CANCELED';
+}
+
+/**
+ * 尽力写入发布记录的生效分界状态，失败只记告警，绝不影响发布主流程。
+ * @param {number} recordId - 发布记录 ID
+ * @param {'effective'|'reload_unknown'} releaseState - 生效分界状态
+ * @param {Object} fields - 同步落库的成功字段
+ * @param {Function} log - 日志函数
+ * @returns {Promise<boolean>} 是否写入成功
+ */
+async function markReleaseStateSafely(recordId, releaseState, fields, log) {
+  try {
+    const marked = await markRecordReleaseState(recordId, releaseState, fields);
+    if (!marked) log('warn', `未能写入发布记录 #${recordId} 的生效标记（记录不存在或已补记）`, 'cleanup');
+    return marked;
+  } catch (error) {
+    log('warn', `写入发布记录 #${recordId} 的生效标记失败：${error?.message || error}`, 'cleanup');
+    return false;
+  }
+}
+
+/**
+ * 任务本身写成功状态失败时，按「已生效」兜底补记成功（不校验租约，只作用于本记录）。
+ * @param {number} recordId - 发布记录 ID
+ * @param {Object} payload - 成功字段
+ * @param {Function} log - 日志函数
+ * @returns {Promise<Object|null>} 补记后的记录
+ */
+async function finalizeEffectiveRecordSafely(recordId, payload, log) {
+  // 先记日志再落库：payload.logs 与 log 共用同一数组，补记写入的日志里就包含这条说明
+  log('warn', '成功状态改为按「已生效」补记落库（release_state=reconciled），请核对收尾日志', 'cleanup');
+  try {
+    const finalized = await finalizeEffectiveRecord(recordId, payload);
+    if (!finalized) log('warn', '按「已生效」补记成功状态未生效（记录未标记生效或状态已变化），记录将在接管或服务重启时自动收口', 'cleanup');
+    return finalized;
+  } catch (error) {
+    log('warn', `按「已生效」补记成功状态也失败，记录将在接管或服务重启时自动补记：${error?.message || error}`, 'cleanup');
+    return null;
+  }
+}
+
 /**
  * 在工作区租约内执行发布。
  * @param {number} targetId - 部署目标 ID
@@ -4377,6 +4432,7 @@ async function deployTargetInLease(targetId, payload, emit) {
   const deployUseSudo = resolveEffectiveDeploySudo(server, nginxInstance);
   const testHooks = getTestHooks();
   const effectiveWithSsh = testHooks?.withSsh || withSsh;
+  const effectiveUpdateRecord = testHooks?.updateRecord || updateRecord;
   const branch = String(payload.branch || target.defaultBranch || '').trim();
   if (!branch) throw new Error('请先选择部署分支');
   const operator = String(payload.operator || '').trim() || '未知操作人';
@@ -4426,6 +4482,9 @@ async function deployTargetInLease(targetId, payload, emit) {
   let backupCreated = false;
   let stagedRetireCreated = false;
   let deployRootRestored = false;
+  let releaseEffective = false;
+  /** reload 命令是否正在执行（用于识别「租约在 reload 中丢失、结果未知」） */
+  let reloadInFlight = false;
   let successRecord = null;
   let existingNames = [];
   let uploadStarted = false;
@@ -4791,7 +4850,8 @@ async function deployTargetInLease(targetId, payload, emit) {
     throwIfDeployStopped(signal);
     const uploadStageDetail = isBackend ? `上传 Jar 包到 ${server.name}:${target.deployRoot}` : `上传到 ${server.name}:${target.deployRoot}`;
     stage('upload', 66, '上传产物', uploadStageDetail);
-    await effectiveWithSsh(server, async (conn) => {
+    try {
+      await effectiveWithSsh(server, async (conn) => {
       await assertPhysicalBackendRootIsolation(conn, target, deployUseSudo, signal);
       await execSsh(conn, buildRemoteMkdirCommand(target.deployRoot, deployUseSudo), {
         label: '创建部署目录',
@@ -4831,7 +4891,8 @@ async function deployTargetInLease(targetId, payload, emit) {
       uploadStarted = true;
 
       try {
-        if (isBackend) {
+        try {
+          if (isBackend) {
           throw new Error('后端目标必须使用版本化后端发布流程');
         } else {
           // 拿到锁之后、探测之前，清理过期的暂存与垃圾箱目录（超过 60 分钟）
@@ -5138,44 +5199,129 @@ async function deployTargetInLease(targetId, payload, emit) {
 
           if (target.enableNginxReload) {
             stage('reload', 92, '重载 Nginx', `执行 ${getNginxCommandLabel(server, nginxInstance, 'reload')}`);
+            reloadInFlight = true;
             await reloadNginx(conn, server, nginxInstance);
+            reloadInFlight = false;
             log('success', 'Nginx 重载完成', 'reload');
           }
+          releaseEffective = true;
+          await markReleaseStateSafely(record.id, RECORD_RELEASE_STATES.effective, {
+            commitSha,
+            commitMessage,
+            commitAuthor,
+            releasePath,
+            backupPath,
+            restoredRecordId: record.id,
+            backupRecordId: previousSuccessRecord?.id || 0,
+          }, log);
+        }
+        } catch (deployError) {
+          if (!releaseEffective && reloadInFlight && isReloadOutcomeUnknownError(deployError)) {
+            // reload 可能已在服务器执行完毕：不自动恢复目录（租约已失效，恢复会覆盖接管方的操作），只留证据请人工确认
+            log('error', `${RELOAD_OUTCOME_UNKNOWN_MESSAGE}；本次不自动恢复部署目录${backupPath ? `，发布前备份保留在：${backupPath}` : ''}`, 'reload');
+            await markReleaseStateSafely(record.id, RECORD_RELEASE_STATES.reloadUnknown, { backupPath }, log);
+            throw deployError;
+          }
+          if (!releaseEffective) {
+            if (stagedRetireCreated) {
+              const restoreStagingRes = await execSsh(
+                conn,
+                buildRestoreFromStagingCommand(realRoot, releaseName, cleanupPlan?.deleteNames || [], deployUseSudo),
+                {
+                  allowFailure: true,
+                  label: '从暂存区还原旧条目',
+                }
+              ).catch((err) => ({ code: 1, stderr: err?.message || String(err) }));
+              if (restoreStagingRes.code === 0) {
+                stagedRetireCreated = false;
+                log('info', `发布失败，已成功从暂存区还原旧版本条目（.yuyan-retiring-${releaseName}）`, 'cleanup');
 
-          if (stagedRetireCreated) {
-            const purgeResult = await execSsh(conn, buildPurgeStagedRetireCommand(realRoot, releaseName, deployUseSudo), {
-              allowFailure: true,
-              label: '清理暂存旧版本条目',
-            }).catch((err) => ({ code: 1, stderr: err?.message || String(err) }));
-            stagedRetireCreated = false;
-            if (purgeResult.code !== 0) {
-              const stagingPath = path.posix.join(realRoot, `.yuyan-retiring-${releaseName}`);
-              log('warn', `清理暂存区失败，目录已保留：${stagingPath}（${purgeResult.stderr || '未知错误'}）`, 'cleanup');
+                const candidateNames = (filteredArtifactTopNames || []).filter(
+                  (name) => !cleanupPlan?.deleteNames?.includes(name) && !existingNames.includes(name)
+                );
+                let clearSuccess = true;
+                if (candidateNames.length > 0) {
+                  const clearRes = await execSsh(
+                    conn,
+                    buildClearDeployRootCommand(realRoot, candidateNames, deployUseSudo),
+                    {
+                      allowFailure: true,
+                      label: '清理新增条目',
+                    }
+                  ).catch((err) => ({ code: 1, stderr: err?.message || String(err) }));
+                  if (clearRes.code !== 0) {
+                    clearSuccess = false;
+                    log('warn', `清理本次新增条目失败（${candidateNames.join('、')}），退回备份恢复流程：${clearRes.stderr || '未知错误'}`, 'cleanup');
+                  }
+                }
+                if (clearSuccess) {
+                  deployRootRestored = true;
+                  log('warn', '发布失败，已从暂存区还原旧版本并移除本次新增条目', 'cleanup');
+                }
+              } else {
+                const stagingPath = path.posix.join(realRoot, `.yuyan-retiring-${releaseName}`);
+                log('warn', `发布失败，暂存区还原失败，目录已保留以供排查：${stagingPath}（${restoreStagingRes.stderr || '未知错误'}）`, 'cleanup');
+              }
+            }
+
+            if (backupCreated && !deployRootRestored) {
+              deployRootRestored = await restoreDeployRootFromBackup(
+                conn,
+                { ...target, deployRoot: realRoot || target.deployRoot },
+                backupPath,
+                '恢复失败发布前目录',
+                protectedSubDirs,
+                deployUseSudo,
+                { extraRemoveNames: filteredArtifactTopNames, realRoot, log, stateLayout: activeStateLayout }
+              ).catch(() => false);
+              if (deployRootRestored) {
+                log('warn', `发布失败，已恢复部署目录到失败前状态：${backupPath}`, 'cleanup');
+              } else {
+                log('error', `发布失败，部署目录自动恢复失败，请人工检查备份目录：${backupPath}`, 'cleanup');
+              }
             }
           }
+          throw deployError;
+        }
 
-          if (artifactManifestPath) {
-            try {
-              const remoteManifestPath = await uploadArtifactManifest(
-                conn,
-                artifactManifestPath,
-                { ...target, deployRoot: realRoot },
-                releaseName,
-                deployUseSudo,
-                { manifestDir: activeStateLayout?.manifestDir || '' }
-              );
-              log('info', `已写入发布产物清单：${remoteManifestPath}`, 'cleanup');
-            } catch (manifestError) {
-              log('warn', `发布产物清单写入失败，本次发布不回滚：${manifestError.message || manifestError}`, 'cleanup');
-            }
+        // === 以下为生效后收尾阶段（reload 成功后）：任意异常或租约失效只记告警，绝不恢复远端目录 ===
+        if (stagedRetireCreated) {
+          const purgeResult = await execSsh(conn, buildPurgeStagedRetireCommand(realRoot, releaseName, deployUseSudo), {
+            allowFailure: true,
+            label: '清理暂存旧版本条目',
+          }).catch((err) => ({ code: 1, stderr: err?.message || String(err) }));
+          stagedRetireCreated = false;
+          if (purgeResult.code !== 0) {
+            const stagingPath = path.posix.join(realRoot, `.yuyan-retiring-${releaseName}`);
+            log('warn', `清理暂存区失败，目录已保留：${stagingPath}（${purgeResult.stderr || '未知错误'}）`, 'cleanup');
+          }
+        }
+
+        if (artifactManifestPath) {
+          try {
+            const remoteManifestPath = await uploadArtifactManifest(
+              conn,
+              artifactManifestPath,
+              { ...target, deployRoot: realRoot },
+              releaseName,
+              deployUseSudo,
+              { manifestDir: activeStateLayout?.manifestDir || '' }
+            );
+            log('info', `已写入发布产物清单：${remoteManifestPath}`, 'cleanup');
+          } catch (manifestError) {
+            log('warn', `发布产物清单写入失败，本次发布不回滚：${manifestError.message || manifestError}`, 'cleanup');
           }
         }
 
         // 1. 先按三维策略清理旧备份（外置仓 + 存量内嵌统一排序淘汰，硬保底留 1 份）并触发轻量对象池 GC
-        backupPruneOutcome = await pruneRemoteBackups(conn, { ...target, deployRoot: realRoot }, log, deployUseSudo, {
-          stateLayout: activeStateLayout,
-        });
-        backupRetentionSynced = Boolean(backupPruneOutcome?.ok);
+        try {
+          backupPruneOutcome = await pruneRemoteBackups(conn, { ...target, deployRoot: realRoot }, log, deployUseSudo, {
+            stateLayout: activeStateLayout,
+          });
+          backupRetentionSynced = Boolean(backupPruneOutcome?.ok);
+        } catch (pruneError) {
+          log('warn', `远端发布已生效，但清理旧备份失败，本次不再恢复远端目录：${pruneError?.message || pruneError}`, 'cleanup');
+        }
 
         // 2. 再按现存备份目录下的 .manifest.txt（外置+内嵌双扫）以及最近清单清理静态资源，确保所有存活备份依赖的 chunk 绝不误删
         if (artifactManifestPath) {
@@ -5232,102 +5378,88 @@ async function deployTargetInLease(targetId, payload, emit) {
         } catch {
           // 可观测性统计采集异常不影响发布主流程
         }
-        successRecord = await updateRecord(record.id, {
-          status: 'success',
-          commitSha,
-          commitMessage,
-          commitAuthor,
-          releasePath,
-          backupPath,
-          restoredRecordId: record.id,
-          backupRecordId: previousSuccessRecord?.id || 0,
-          logs,
-          finishedAt: new Date().toISOString(),
-        });
-      } catch (deployError) {
-        if (stagedRetireCreated) {
-          const restoreStagingRes = await execSsh(
-            conn,
-            buildRestoreFromStagingCommand(realRoot, releaseName, cleanupPlan?.deleteNames || [], deployUseSudo),
-            {
-              allowFailure: true,
-              label: '从暂存区还原旧条目',
-            }
-          ).catch((err) => ({ code: 1, stderr: err?.message || String(err) }));
-          if (restoreStagingRes.code === 0) {
-            stagedRetireCreated = false;
-            log('info', `发布失败，已成功从暂存区还原旧版本条目（.yuyan-retiring-${releaseName}）`, 'cleanup');
-
-            const candidateNames = (filteredArtifactTopNames || []).filter(
-              (name) => !cleanupPlan?.deleteNames?.includes(name) && !existingNames.includes(name)
-            );
-            let clearSuccess = true;
-            if (candidateNames.length > 0) {
-              const clearRes = await execSsh(
-                conn,
-                buildClearDeployRootCommand(realRoot, candidateNames, deployUseSudo),
-                {
-                  allowFailure: true,
-                  label: '清理新增条目',
-                }
-              ).catch((err) => ({ code: 1, stderr: err?.message || String(err) }));
-              if (clearRes.code !== 0) {
-                clearSuccess = false;
-                log('warn', `清理本次新增条目失败（${candidateNames.join('、')}），退回备份恢复流程：${clearRes.stderr || '未知错误'}`, 'cleanup');
-              }
-            }
-            if (clearSuccess) {
-              deployRootRestored = true;
-              log('warn', '发布失败，已从暂存区还原旧版本并移除本次新增条目', 'cleanup');
-            }
-          } else {
-            const stagingPath = path.posix.join(realRoot, `.yuyan-retiring-${releaseName}`);
-            log('warn', `发布失败，暂存区还原失败，目录已保留以供排查：${stagingPath}（${restoreStagingRes.stderr || '未知错误'}）`, 'cleanup');
-          }
-        }
-
-        if (backupCreated && !deployRootRestored) {
-          deployRootRestored = await restoreDeployRootFromBackup(
-            conn,
-            { ...target, deployRoot: realRoot || target.deployRoot },
-            backupPath,
-            '恢复失败发布前目录',
-            protectedSubDirs,
-            deployUseSudo,
-            { extraRemoveNames: filteredArtifactTopNames, realRoot, log, stateLayout: activeStateLayout }
-          ).catch(() => false);
-          if (deployRootRestored) {
-            log('warn', `发布失败，已恢复部署目录到失败前状态：${backupPath}`, 'cleanup');
-          } else {
-            log('error', `发布失败，部署目录自动恢复失败，请人工检查备份目录：${backupPath}`, 'cleanup');
-          }
-        }
-        throw deployError;
       } finally {
         await deployRootLock.release();
       }
-    });
+      });
+    } catch (sshTailError) {
+      if (!releaseEffective) throw sshTailError;
+      log('warn', `远端发布已生效，但远端收尾阶段异常，本次不再恢复远端目录：${sshTailError?.message || sshTailError}`, 'cleanup');
+    }
+
+    const finishedAt = new Date().toISOString();
+    const successPayload = {
+      status: 'success',
+      commitSha,
+      commitMessage,
+      commitAuthor,
+      releasePath,
+      backupPath,
+      restoredRecordId: record.id,
+      backupRecordId: previousSuccessRecord?.id || 0,
+      logs,
+      finishedAt,
+    };
+    let recordPersisted = false;
+    try {
+      const updated = await effectiveUpdateRecord(record.id, successPayload);
+      if (updated) {
+        successRecord = updated;
+        recordPersisted = true;
+      } else {
+        log('warn', '远端发布已生效，但未找到对应发布记录，跳过成功状态落库，本次不再恢复远端目录', 'cleanup');
+        successRecord = { ...record, ...successPayload };
+      }
+    } catch (persistError) {
+      log(
+        'warn',
+        `远端发布已生效，但写入成功发布记录失败，本次不再恢复远端目录：${persistError?.message || persistError}`,
+        'cleanup'
+      );
+      successRecord = (await finalizeEffectiveRecordSafely(record.id, successPayload, log))
+        || { ...record, ...successPayload, releaseState: RECORD_RELEASE_STATES.effective };
+    }
 
     stage('finish', 100, '发布完成', `${target.projectName} 发布成功`);
-    try {
-      let shouldSyncLogs = false;
-      if (backupRetentionSynced) {
-        const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
-        shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
+    if (recordPersisted) {
+      try {
+        let shouldSyncLogs = false;
+        if (backupRetentionSynced) {
+          const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
+          shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
+        }
+        const pruneResult = await pruneLocalRecords(target.projectId, log);
+        shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
+        if (shouldSyncLogs) {
+          successRecord = (await effectiveUpdateRecord(record.id, { logs })) || successRecord;
+        }
+      } catch (error) {
+        log('warn', `操作记录已保存，但清理旧记录失败：${error?.message || error}`, 'cleanup');
       }
-      const pruneResult = await pruneLocalRecords(target.projectId, log);
-      shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
-      if (shouldSyncLogs) {
-        successRecord = await updateRecord(record.id, { logs });
-      }
-
-    } catch (error) {
-      log('warn', `操作记录已保存，但清理旧记录失败：${error?.message || error}`, 'cleanup');
     }
     emit?.result(successRecord);
     return successRecord;
   } catch (error) {
     if (successRecord) return successRecord;
+    if (releaseEffective) {
+      log('warn', `远端发布已生效，后续收尾异常，本次不再恢复远端目录：${error?.message || error}`, 'cleanup');
+      const fallbackPayload = {
+        status: 'success',
+        commitSha,
+        commitMessage,
+        commitAuthor,
+        releasePath,
+        backupPath,
+        restoredRecordId: record.id,
+        backupRecordId: previousSuccessRecord?.id || 0,
+        logs,
+        finishedAt: new Date().toISOString(),
+      };
+      const fallbackRecord = (await finalizeEffectiveRecordSafely(record.id, fallbackPayload, log))
+        || { ...record, ...fallbackPayload, releaseState: RECORD_RELEASE_STATES.effective };
+      emit?.result(fallbackRecord);
+      return fallbackRecord;
+    }
     if (isDeployStoppedError(error) && !uploadStarted) {
       log('warn', error.message || '发布任务已停止', 'cancel');
       stage(currentStage, currentPercent, '已停止', '发布任务已停止，未进入上传产物阶段');
@@ -5450,6 +5582,9 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
   const uploadStrategy = normalizeUploadStrategy(target.uploadStrategy);
   const isOverlayUpload = uploadStrategy === DEPLOY_UPLOAD_STRATEGIES.overlayKeepAssets;
   const deployUseSudo = resolveEffectiveDeploySudo(server, nginxInstance);
+  const testHooks = getTestHooks();
+  const effectiveWithSsh = testHooks?.withSsh || withSsh;
+  const effectiveUpdateRecord = testHooks?.updateRecord || updateRecord;
   const operator = String(payload.operator || '').trim() || '未知操作人';
   let realRoot = target.deployRoot;
   let currentBackup = '';
@@ -5460,6 +5595,9 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
   let activeStateLayout = null;
   let activeCasSupported = false;
   let rollbackRootRestored = false;
+  let rollbackEffective = false;
+  /** 回滚 reload 命令是否正在执行 */
+  let reloadInFlight = false;
   let successRecord = null;
   let currentStage = 'rollback';
   const logs = [];
@@ -5499,7 +5637,8 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
   try {
     currentStage = 'rollback';
     emit?.stage('rollback', 40, meta.progressTitle, `恢复目录备份 ${sourceRecord.backupPath}`);
-    await effectiveWithSsh(server, async (conn) => {
+    try {
+      await effectiveWithSsh(server, async (conn) => {
       await assertPhysicalBackendRootIsolation(conn, target, deployUseSudo, payload.signal);
       await ensureDeployRootOperable(conn, server, target, deployUseSudo);
       const probe = await detectDeployRoot(conn, target.deployRoot, deployUseSudo, { nginxInstance });
@@ -5534,7 +5673,8 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
       if (deployRootLock.waited) emit?.stage('rollback', 40, meta.progressTitle, `恢复目录备份 ${sourceRecord.backupPath}`);
 
       try {
-        // 拿到锁之后、探测之前，清理过期暂存与垃圾箱
+        try {
+          // 拿到锁之后、探测之前，清理过期暂存与垃圾箱
         await cleanupExpiredStagingAndTrash(conn, realRoot, deployUseSudo, log);
 
         // 回滚/撤销回滚对探测到的真实路径做风险分级校验，block 即中止
@@ -5663,65 +5803,130 @@ async function restoreRecordVersion(recordId, payload, emit, action) {
 
         const testResult = await runNginxTest(conn, server, nginxInstance);
         log('success', `${testResult.stderr || testResult.stdout}`.trim() || 'nginx -t 校验通过', 'nginx');
+        reloadInFlight = true;
         await reloadNginx(conn, server, nginxInstance);
+        reloadInFlight = false;
         log('success', 'Nginx 重载完成', 'reload');
-        backupPruneOutcome = await pruneRemoteBackups(conn, { ...target, deployRoot: realRoot }, log, deployUseSudo, {
-          stateLayout: activeStateLayout,
-        });
-        backupRetentionSynced = Boolean(backupPruneOutcome?.ok);
-        successRecord = await updateRecord(restoreRecord.id, {
-          status: 'success',
+        rollbackEffective = true;
+        await markReleaseStateSafely(restoreRecord.id, RECORD_RELEASE_STATES.effective, {
           ...restoredCommit,
           releasePath: target.deployRoot,
           backupPath: currentBackup,
           restoredRecordId: restoredRecord.id,
           backupRecordId: sourceRecord.id,
-          logs,
-          finishedAt: new Date().toISOString(),
-        });
-      } catch (rollbackError) {
-        if (currentBackupCreated && currentBackup && !rollbackRootRestored) {
-          rollbackRootRestored = await restoreDeployRootFromBackup(conn, { ...target, deployRoot: realRoot }, currentBackup, '恢复操作前目录', protectedSubDirs, deployUseSudo, {
-            realRoot,
-            log,
-            extraRemoveNames: targetRestoreNames,
-            stateLayout: activeStateLayout,
-          }).catch(() => false);
-          if (rollbackRootRestored) {
-            log('warn', `${meta.operationText}失败，已恢复部署目录到操作前状态：${currentBackup}`, 'cleanup');
-            await removeRemotePath(conn, server, currentBackup, `清理失败${meta.operationText}备份目录`, deployUseSudo).catch(() => {});
-            log('warn', `${meta.operationText}失败，已触发失败备份清理：${currentBackup}`, 'cleanup');
-          } else {
-            log('error', `${meta.operationText}失败，部署目录自动恢复失败，请人工检查备份目录：${currentBackup}`, 'cleanup');
+        }, log);
+        } catch (rollbackError) {
+          if (!rollbackEffective && reloadInFlight && isReloadOutcomeUnknownError(rollbackError)) {
+            log('error', `${RELOAD_OUTCOME_UNKNOWN_MESSAGE}；本次不自动恢复操作前目录${currentBackup ? `，操作前备份保留在：${currentBackup}` : ''}`, 'reload');
+            await markReleaseStateSafely(restoreRecord.id, RECORD_RELEASE_STATES.reloadUnknown, { backupPath: currentBackup }, log);
+            throw rollbackError;
           }
+          if (!rollbackEffective && currentBackupCreated && currentBackup && !rollbackRootRestored) {
+            rollbackRootRestored = await restoreDeployRootFromBackup(conn, { ...target, deployRoot: realRoot }, currentBackup, '恢复操作前目录', protectedSubDirs, deployUseSudo, {
+              realRoot,
+              log,
+              extraRemoveNames: targetRestoreNames,
+              stateLayout: activeStateLayout,
+            }).catch(() => false);
+            if (rollbackRootRestored) {
+              log('warn', `${meta.operationText}失败，已恢复部署目录到操作前状态：${currentBackup}`, 'cleanup');
+              await removeRemotePath(conn, server, currentBackup, `清理失败${meta.operationText}备份目录`, deployUseSudo).catch(() => {});
+              log('warn', `${meta.operationText}失败，已触发失败备份清理：${currentBackup}`, 'cleanup');
+            } else {
+              log('error', `${meta.operationText}失败，部署目录自动恢复失败，请人工检查备份目录：${currentBackup}`, 'cleanup');
+            }
+          }
+          throw rollbackError;
         }
-        throw rollbackError;
+
+        // === 以下为生效后收尾阶段（reload 成功后）：任意异常或租约失效只记告警，绝不恢复操作前目录 ===
+        try {
+          backupPruneOutcome = await pruneRemoteBackups(conn, { ...target, deployRoot: realRoot }, log, deployUseSudo, {
+            stateLayout: activeStateLayout,
+          });
+          backupRetentionSynced = Boolean(backupPruneOutcome?.ok);
+        } catch (pruneError) {
+          log('warn', `远端${meta.operationText}已生效，但清理旧备份失败，本次不再恢复操作前目录：${pruneError?.message || pruneError}`, 'cleanup');
+        }
       } finally {
         await deployRootLock.release();
       }
-    });
+      });
+    } catch (sshTailError) {
+      if (!rollbackEffective) throw sshTailError;
+      log('warn', `远端${meta.operationText}已生效，但远端收尾阶段异常，本次不再恢复操作前目录：${sshTailError?.message || sshTailError}`, 'cleanup');
+    }
+
+    const finishedAt = new Date().toISOString();
+    const successPayload = {
+      status: 'success',
+      ...restoredCommit,
+      releasePath: target.deployRoot,
+      backupPath: currentBackup,
+      restoredRecordId: restoredRecord.id,
+      backupRecordId: sourceRecord.id,
+      logs,
+      finishedAt,
+    };
+    let recordPersisted = false;
+    try {
+      const updated = await effectiveUpdateRecord(restoreRecord.id, successPayload);
+      if (updated) {
+        successRecord = updated;
+        recordPersisted = true;
+      } else {
+        log('warn', `远端${meta.operationText}已生效，但未找到对应恢复记录，跳过成功状态落库，本次不再恢复操作前目录`, 'cleanup');
+        successRecord = { ...restoreRecord, ...successPayload };
+      }
+    } catch (persistError) {
+      log(
+        'warn',
+        `远端${meta.operationText}已生效，但写入成功记录失败，本次不再恢复操作前目录：${persistError?.message || persistError}`,
+        'cleanup'
+      );
+      successRecord = (await finalizeEffectiveRecordSafely(restoreRecord.id, successPayload, log))
+        || { ...restoreRecord, ...successPayload, releaseState: RECORD_RELEASE_STATES.effective };
+    }
 
     currentStage = 'finish';
     emit?.stage('finish', 100, meta.finishTitle, meta.successDetail);
-    try {
-      let shouldSyncLogs = false;
-      if (backupRetentionSynced) {
-        const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
-        shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
+    if (recordPersisted) {
+      try {
+        let shouldSyncLogs = false;
+        if (backupRetentionSynced) {
+          const backupReferenceResult = await pruneLocalBackupReferences(target.id, log, target, backupPruneOutcome);
+          shouldSyncLogs = shouldSyncLogs || backupReferenceResult.clearedRecords > 0;
+        }
+        const pruneResult = await pruneLocalRecords(target.projectId, log);
+        shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
+        if (shouldSyncLogs) {
+          successRecord = (await effectiveUpdateRecord(restoreRecord.id, { logs })) || successRecord;
+        }
+      } catch (error) {
+        log('warn', `操作记录已保存，但清理旧记录失败：${error?.message || error}`, 'cleanup');
       }
-      const pruneResult = await pruneLocalRecords(target.projectId, log);
-      shouldSyncLogs = shouldSyncLogs || pruneResult.deletedRecords > 0;
-      if (shouldSyncLogs) {
-        successRecord = await updateRecord(restoreRecord.id, { logs });
-      }
-
-    } catch (error) {
-      log('warn', `操作记录已保存，但清理旧记录失败：${error?.message || error}`, 'cleanup');
     }
     emit?.result(successRecord);
     return successRecord;
   } catch (error) {
     if (successRecord) return successRecord;
+    if (rollbackEffective) {
+      log('warn', `远端${meta.operationText}已生效，后续收尾异常，本次不再恢复操作前目录：${error?.message || error}`, 'cleanup');
+      const fallbackPayload = {
+        status: 'success',
+        ...restoredCommit,
+        releasePath: target.deployRoot,
+        backupPath: currentBackup,
+        restoredRecordId: restoredRecord.id,
+        backupRecordId: sourceRecord.id,
+        logs,
+        finishedAt: new Date().toISOString(),
+      };
+      const fallbackRecord = (await finalizeEffectiveRecordSafely(restoreRecord.id, fallbackPayload, log))
+        || { ...restoreRecord, ...fallbackPayload, releaseState: RECORD_RELEASE_STATES.effective };
+      emit?.result(fallbackRecord);
+      return fallbackRecord;
+    }
     logOperationFailure(log, error, 'error');
     if (!currentBackupCreated && currentBackup) {
       await effectiveWithSsh(server, async (conn) => {

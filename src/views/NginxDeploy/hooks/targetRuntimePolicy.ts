@@ -69,6 +69,35 @@ export function shouldScheduleRuntimePoll(state: {
 }
 
 /**
+ * 生成可见部署目标集合的稳定 key（与顺序无关），用于识别「可见集合是否变化」。
+ * @param targets 当前可见部署目标
+ * @returns 形如 `1:frontend,2:backend` 的排序后字符串
+ */
+export function getTargetRuntimeKey(targets: ReadonlyArray<{ id: number; projectType?: string }>): string {
+  return targets.map((target) => `${target.id}:${target.projectType}`).sort().join(',');
+}
+
+/**
+ * 可见部署目标变化后，是否需要重新拉取运行态。
+ * @description 下拉切换服务器 / 实例 / 关键字走本地 0ms 过滤，列表请求不会触发；
+ * 新进入可见集合的目标尚未被运行态确认时（按钮被「状态确认前禁用」逻辑锁住），必须补一次运行态请求。
+ * @param state 轮询开关、页面可见性、可见目标、已确认目标及同集合请求是否已在途
+ * @returns 是否需要发起一次运行态刷新
+ */
+export function shouldRefreshRuntimeForVisibleTargets(state: {
+  pollingEnabled: boolean;
+  pageHidden: boolean;
+  visibleTargetIds: readonly number[];
+  confirmedTargetIds: ReadonlySet<number>;
+  requestInFlightForSameTargets: boolean;
+}): boolean {
+  if (!state.pollingEnabled || state.pageHidden) return false;
+  if (!state.visibleTargetIds.length) return false;
+  if (state.requestInFlightForSameTargets) return false;
+  return state.visibleTargetIds.some((id) => !state.confirmedTargetIds.has(id));
+}
+
+/**
  * 决策一轮部署运行态快照刷新完成后的后续动作。
  * @param state 当前排队、轮询开关、页面可见性及过期状态
  * @returns 'refresh' 立即补刷 | 'schedule' 安排下一次轮询 | 'none' 不做后续动作

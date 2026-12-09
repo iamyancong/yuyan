@@ -32,10 +32,10 @@ export interface GitHubReleaseInfo {
 }
 
 /** GitHub Releases API 基础地址 */
-const GITHUB_RELEASES_API = 'https://api.github.com/repos/ycwang-dev/yuyan/releases';
+const GITHUB_RELEASES_API = 'https://api.github.com/repos/iamyancong/yuyan/releases';
 
 /** GitHub Releases 页面地址（用于最终兜底跳转） */
-export const GITHUB_RELEASES_PAGE = 'https://github.com/ycwang-dev/yuyan/releases';
+export const GITHUB_RELEASES_PAGE = 'https://github.com/iamyancong/yuyan/releases';
 
 /**
  * 从 GitHub Releases API 获取最新发布版本信息

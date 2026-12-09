@@ -204,14 +204,6 @@ export interface ProjectSearchParams {
   [key: string]: any;
 }
 
-// API响应接口
-export interface GitLabAPIResponse<T> {
-  data: T;
-  status: number;
-  statusText: string;
-  headers: any;
-}
-
 // 分组树形结构接口
 export interface GroupTreeNode {
   id: number;
@@ -477,39 +469,10 @@ export const getProject = async (projectId: number): Promise<GitLabProject> => {
 };
 
 /**
- * 根据ID获取项目（返回数组格式，与getProjects保持一致）
- * @param projectId 项目ID
- * @returns 项目数组
- */
-export const getProjectById = async (projectId: number): Promise<GitLabProject[]> => {
-  const project = await getProject(projectId);
-  return [project];
-};
-
-/**
- * 获取分组列表
- * @param params 搜索参数
- * @returns 分组列表
- */
-export const getGroups = async (params: GitLabGroupSearchParams = {}): Promise<GitLabGroup[]> => {
-  const response = await gitlabClient.get<GitLabGroup[]>('/groups', { params });
-  return response.data;
-};
-
-/**
  * 获取指定分组详情
  */
 export const getGroupById = async (groupId: number): Promise<GitLabGroup> => {
   const response = await gitlabClient.get<GitLabGroup>(`/groups/${groupId}`);
-  return response.data as unknown as GitLabGroup;
-};
-
-/**
- * 通过 full_path 获取分组详情（GitLab 支持用路径作为 id）
- */
-export const getGroupByPath = async (fullPath: string): Promise<GitLabGroup> => {
-  const encoded = encodeURIComponent(fullPath);
-  const response = await gitlabClient.get<GitLabGroup>(`/groups/${encoded}`);
   return response.data as unknown as GitLabGroup;
 };
 
@@ -562,17 +525,6 @@ export const searchNamespacesPaged = async (
 };
 
 /**
- * 关键字搜索命名空间（Group 与 User 均会返回）。
- * @param keyword 搜索关键词
- * @param params 查询参数
- * @returns 命名空间列表
- */
-export const searchNamespaces = async (keyword: string, params: GitLabNamespaceSearchParams = {}): Promise<GitLabNamespace[]> => {
-  const result = await searchNamespacesPaged(keyword, params);
-  return result.items;
-};
-
-/**
  * 分页搜索 GitLab 分组。
  * @param keyword 搜索关键词
  * @param params 查询参数
@@ -598,68 +550,6 @@ export const searchGroupsPaged = async (
 };
 
 /**
- * 根据 ID 获取命名空间详情
- */
-export const getNamespaceById = async (id: number): Promise<GitLabNamespace> => {
-  const response = await gitlabClient.get<GitLabNamespace>(`/namespaces/${id}`);
-  return response.data;
-};
-
-/**
- * 获取分组树形结构
- * @returns 分组树形结构
- */
-export const getGroupTree = async (): Promise<GroupTreeNode[]> => {
-  const response = await gitlabClient.get<GroupTreeNode[]>('/groups', {
-    params: { all_available: true, top_level_only: true },
-  });
-
-  // 构建树形结构
-  const buildTree = (groups: GroupTreeNode[], parentId: number | null = null, level = 0): GroupTreeNode[] => {
-    return groups
-      .filter((group) => group.parent_id === parentId)
-      .map((group) => ({
-        ...group,
-        level,
-        isGroup: true,
-        children: buildTree(groups, group.id, level + 1),
-        isExpanded: level < 2, // 前两级默认展开
-        hasChildren: groups.some((g) => g.parent_id === group.id),
-      }));
-  };
-
-  const treeData = buildTree(response.data);
-
-  // 为每个分组添加项目
-  for (const group of treeData) {
-    await addProjectsToGroup(group);
-  }
-
-  return treeData;
-};
-
-/**
- * 为分组添加项目
- * @param group 分组节点
- */
-const addProjectsToGroup = async (group: GroupTreeNode): Promise<void> => {
-  try {
-    const projects = await getProjects({
-      search: undefined,
-      // 可以根据需要添加更多筛选条件
-    });
-
-    // 筛选属于当前分组的项目
-    group.projects = projects.filter((project) => {
-      // 这里需要根据项目的命名空间路径来判断是否属于当前分组
-      return project.namespace.full_path.startsWith(group.full_path);
-    });
-  } catch {
-    // 忽略单分组项目补齐失败，不阻断整棵树展示
-  }
-};
-
-/**
  * 搜索项目（带关键词高亮）
  * @param keyword 搜索关键词
  * @returns 匹配的项目列表
@@ -668,16 +558,6 @@ export const searchProjects = async (keyword: string): Promise<GitLabProject[]> 
   const response = await gitlabClient.get<GitLabProject[]>('/projects', {
     params: { search: keyword },
   });
-  return response.data;
-};
-
-/**
- * 获取项目统计信息
- * @param projectId 项目ID
- * @returns 项目统计信息
- */
-export const getProjectStatistics = async (projectId: number) => {
-  const response = await gitlabClient.get(`/projects/${projectId}/statistics`);
   return response.data;
 };
 
@@ -694,24 +574,8 @@ export const setGitLabToken = (token: string): void => {
   }
 };
 
-/**
- * 获取当前GitLab认证状态
- * @returns 是否已认证
- */
-export const getGitLabAuthStatus = (): boolean => {
-  return Boolean(activeGitlabToken);
-};
-
 /** 获取仅存在当前进程内存中的 GitLab PAT。 */
 export const getGitLabToken = (): string => activeGitlabToken;
-
-/**
- * 获取GitLab配置实例
- * @returns GitLab配置实例
- */
-export const getGitLabConfig = (): GitLabConfig => {
-  return GitLabConfig.getInstance();
-};
 
 /**
  * 设置GitLab服务器地址

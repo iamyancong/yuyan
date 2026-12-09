@@ -31,6 +31,7 @@ export interface CreateMicroAppResponse {
       webUrl: string;
       id: number;
       path_with_namespace?: string;
+      branch?: string;
     } | null;
     downloadPath?: string | null;
   };

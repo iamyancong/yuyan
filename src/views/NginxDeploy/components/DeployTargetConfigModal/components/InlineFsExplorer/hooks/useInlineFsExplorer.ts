@@ -16,10 +16,8 @@ import {
   isPathWithinAnyRoot,
   isSubPathOrEqual,
   getEntryOccupant,
-  type InlineFsExplorerProps,
-  type SelectBreadcrumbSegment,
-  type SelectFsEntry,
-} from '../constant.ts';
+} from '../../../../../hooks/remoteFsSelectionPolicy.ts';
+import type { InlineFsExplorerProps, SelectBreadcrumbSegment, SelectFsEntry } from '../constant.ts';
 
 /**
  * 行内文件浏览器状态逻辑

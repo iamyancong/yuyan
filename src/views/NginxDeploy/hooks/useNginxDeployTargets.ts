@@ -2132,6 +2132,9 @@ export function useNginxDeployTargets(params?: UseNginxDeployTargetsParams) {
     );
     const filteredList = filterDeployTargets(allTargets.value, getTargetQueryParams());
     targets.value = filteredList;
+    /** 运行态确认由 useTargetRuntime 监听可见目标变化后自动补请求；后端服务状态没有这层监听，这里只补探测从未探测过的后端目标。 */
+    const unprobedBackendTargets = filteredList.filter((target) => target.projectType === 'backend' && !target.serviceStatusAt);
+    if (unprobedBackendTargets.length) void refreshBackendServiceStatuses(unprobedBackendTargets);
   };
 
   /** 按当前筛选条件查询部署目标（下拉切换走 0ms 本地筛选；主动点击「查询」可传 forceRefresh 刷新远端） */

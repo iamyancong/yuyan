@@ -18,6 +18,9 @@ export type DeployAuthType = 'password' | 'privateKey';
 /** 发布状态 */
 export type DeployRecordStatus = 'running' | 'success' | 'failed' | 'stopped';
 
+/** 发布记录生效分界状态（见 DeployRecord.releaseState） */
+export type DeployRecordReleaseState = '' | 'effective' | 'reconciled' | 'reload_unknown';
+
 /** 发布记录操作类型 */
 export type DeployRecordAction = 'deploy' | 'promote' | 'rollback' | 'undoRollback';
 
@@ -553,6 +556,15 @@ export interface DeployRecord {
   commitMessage: string;
   commitAuthor: string;
   status: DeployRecordStatus;
+  /**
+   * 生效分界状态（旧数据为空字符串）：
+   * - effective：reload 已成功，线上已是本次版本；
+   * - reconciled：已生效但成功状态由接管 / 中断恢复补记；
+   * - reload_unknown：reload 执行期间租约丢失，结果未知，需要人工确认线上版本。
+   */
+  releaseState?: DeployRecordReleaseState;
+  /** 生效分界状态写入时间 */
+  releaseStateAt?: string;
   stopReason?: 'timeout' | 'cancelled';
   message?: string;
   releasePath: string;
@@ -1145,59 +1157,6 @@ export const getNginxInstanceStatus = (id: number) => client.get(`/nginx-instanc
 
 /** 获取托管 Nginx 运行时状态 */
 export const getNginxRuntimeStatus = (serverId: number) => client.get(`/servers/${serverId}/nginx-runtime`).then(unwrap<NginxRuntimeStatus>);
-
-/** 初始化托管 Nginx 运行时 */
-export const initNginxRuntime = (serverId: number, payload: NginxRuntimePayload) =>
-  client.post(`/servers/${serverId}/nginx-runtime/init`, payload).then(unwrap<NginxRuntimeStatus>);
-
-/** 流式初始化托管 Nginx 运行时 */
-export async function initNginxRuntimeWithProgress(serverId: number, payload: NginxRuntimePayload, options: NginxRuntimeProgressOptions = {}) {
-  const response = await fetch(await getActiveDeployApiUrl(`/servers/${serverId}/nginx-runtime/init?stream=1`), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson', ...getDeployApiAuthHeaders() },
-    body: JSON.stringify(payload),
-    signal: options.signal,
-  });
-  if (!response.ok) {
-    const data = await parseJsonOrText(response);
-    throw new Error(typeof data === 'string' ? data : data?.error || data?.message || '初始化 Nginx 失败');
-  }
-  if (!response.body) {
-    const data = await parseJsonOrText(response);
-    return data?.data as NginxRuntimeStatus;
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let result: NginxRuntimeStatus | null = null;
-
-  const consumeLine = (rawLine: string) => {
-    const line = rawLine.trim();
-    if (!line) return;
-    const event = JSON.parse(line) as DeployProgressEvent & { data?: NginxRuntimeStatus };
-    options.onEvent?.(event);
-    if (event.type === 'result') result = event.data || null;
-    if (event.type === 'error') throw new Error(event.message || '初始化 Nginx 失败');
-  };
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let newlineIndex = buffer.indexOf('\n');
-    while (newlineIndex >= 0) {
-      const rawLine = buffer.slice(0, newlineIndex);
-      buffer = buffer.slice(newlineIndex + 1);
-      consumeLine(rawLine);
-      newlineIndex = buffer.indexOf('\n');
-    }
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) consumeLine(buffer);
-  if (!result) throw new Error('初始化 Nginx 未返回状态');
-  return result;
-}
 
 /** 流式初始化 Nginx 实例 */
 export async function initNginxInstanceWithProgress(
@@ -1872,10 +1831,6 @@ export const runCentralBackup = () =>
 /** 启动后台中央库备份并取得任务标识。 */
 export const startCentralBackup = () =>
   client.post('/central-backup/run', {}, { params: { background: 1 } }).then(unwrap<{ runId: string }>);
-
-/** 手动触发一次 Nginx 配置与证书到期巡检 */
-export const runNginxConfigPatrol = () =>
-  client.post('/central-backup/patrol', {}, { timeout: 180_000 }).then(unwrap<NginxConfigPatrolSummary>);
 
 /** 启动后台巡检并取得任务标识。 */
 export const startNginxConfigPatrol = () =>
@@ -2765,11 +2720,6 @@ export const listDeployJdks = (): Promise<BuildJdk[]> => {
 /** 新增 JDK 配置 */
 export const createDeployJdk = (payload: BuildJdkPayload): Promise<BuildJdk> => {
   return getLocalDeployApiUrl('/jdks').then((url) => axios.post(url, payload).then(unwrap<BuildJdk>));
-};
-
-/** 更新 JDK 配置 */
-export const updateDeployJdk = (id: number, payload: BuildJdkPayload): Promise<BuildJdk> => {
-  return getLocalDeployApiUrl(`/jdks/${id}`).then((url) => axios.put(url, payload).then(unwrap<BuildJdk>));
 };
 
 /** 删除 JDK 配置 */

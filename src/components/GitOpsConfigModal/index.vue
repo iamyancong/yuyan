@@ -18,8 +18,11 @@ const props = defineProps<{
   description?: string;
   gitopsProjectPath?: string;
   templateDir?: string;
+  /** GitOps 仓库优先选中的目标分支（不传时在 GitOps 仓库存在 dev 分支时优先选 dev） */
   defaultBranch?: string;
   sourceProjectPath?: string;
+  /** 源项目仓库默认分支（仅用于读取 .gitlab-ci.yml，不用于选择 GitOps 仓库目标分支） */
+  sourceDefaultBranch?: string;
   sourceProjectId?: number;
 }>();
 
@@ -34,7 +37,8 @@ const emit = defineEmits<{
 const V_GITOPS_PROJECT_PATH = computed(
   () => props.gitopsProjectPath || 'Data-Middleground-Develop-Area/product-code/web/vue/basic-component/yss-datamiddle-gitops'
 );
-const V_DEFAULT_BRANCH = computed(() => props.defaultBranch || 'dev');
+const V_DEFAULT_BRANCH = computed(() => String(props.defaultBranch || '').trim());
+const V_SOURCE_DEFAULT_BRANCH = computed(() => String(props.sourceDefaultBranch || '').trim());
 const V_APP_NAME_ZH = computed(() => (props.appNameZh || '').trim());
 const V_DESCRIPTION = computed(() => (props.description || '').trim());
 const V_SOURCE_PROJECT_PATH = computed(() => (props.sourceProjectPath || '').trim());
@@ -95,6 +99,7 @@ const formState = useGitOpsForm({
   gitopsProjectPath: V_GITOPS_PROJECT_PATH,
   defaultBranch: V_DEFAULT_BRANCH,
   sourceProjectPath: V_SOURCE_PROJECT_PATH,
+  sourceDefaultBranch: V_SOURCE_DEFAULT_BRANCH,
   templateDirResolved,
   frontendDirName,
   targetDirPrefix,

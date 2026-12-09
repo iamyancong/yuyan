@@ -44,6 +44,11 @@ export async function acquireTargetLease(context, targetId, { onLost } = {}) {
     db.prepare(`UPDATE deploy_tasks SET status = 'interrupted', error = ?, heartbeat_at = ?, finished_at = ?
       WHERE team_id = ? AND target_id = ? AND status IN ('queued', 'running')`)
       .run(interrupted, timestamp, timestamp, ...key);
+    // reload 已成功（release_state=effective）的记录线上已是新版本：补记为成功而不是「已停止」
+    if (hasColumn(db, 'deploy_records', 'release_state')) {
+      db.prepare(`UPDATE deploy_records SET status = 'success', release_state = 'reconciled', release_state_at = ?, finished_at = ?, error_summary = NULL
+        WHERE team_id = ? AND target_id = ? AND status = 'running' AND release_state = 'effective'`).run(timestamp, timestamp, ...key);
+    }
     db.prepare(`UPDATE deploy_records SET status = 'stopped', finished_at = ?
       WHERE team_id = ? AND target_id = ? AND status = 'running'`).run(timestamp, ...key);
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artifact_jobs'").get()) {
@@ -73,6 +78,15 @@ export async function acquireTargetLease(context, targetId, { onLost } = {}) {
     } catch {}
   };
   return Object.assign(release, { run: heartbeat.run, assertCurrent: heartbeat.assertCurrent });
+}
+
+/** 判断表是否存在指定列（兼容尚未迁移的旧库）。 */
+function hasColumn(db, table, column) {
+  try {
+    return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+  } catch {
+    return false;
+  }
 }
 
 /** 返回稳定权限错误。 */

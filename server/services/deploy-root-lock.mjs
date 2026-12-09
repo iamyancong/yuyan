@@ -13,34 +13,34 @@ import { execSsh, shellQuote, withSsh } from './ssh-service.mjs';
 /** 在首次远程写入前比较前后端运行目录及其祖先的真实目录身份。 */
 export async function assertPhysicalBackendRootIsolation(conn, target, useSudo, signal) {
   const candidates = await listRootCandidates(target);
-  return assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, signal);
+  return assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, signal, target.teamId || '');
 }
 
-async function listRootCandidates(target, teamId) {
+async function listRootCandidates(target, { includeAllFrontend = false } = {}) {
   const { listPhysicalServerTargets } = await import('./deploy-store.mjs');
   return (await listPhysicalServerTargets({ serverId: target.serverId })).filter((other) =>
     other.id !== Number(target.id) && String(other.deployRoot || '').startsWith('/') &&
-    (teamId ? other.teamId === teamId : target.projectType === 'backend' || other.projectType === 'backend'));
+    (includeAllFrontend || target.projectType === 'backend' || other.projectType === 'backend'));
 }
 
-/** 在同一服务器的保存流程中串行校验和写入目标配置。 */
+/** 在同一服务器的保存流程中串行校验和写入目标配置（覆盖同物理机全部工作区目标）。 */
 export async function withVerifiedDeployRoot(server, target, teamId, useSudo, save, sshRunner = withSsh) {
   return withHostWriteLease(server, 'target-config', async () => {
-    const candidates = await listRootCandidates(target, teamId);
+    const candidates = await listRootCandidates(target, { includeAllFrontend: true });
     if (candidates.length) {
-      await sshRunner(server, (conn) => assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo), { persist: false });
+      await sshRunner(server, (conn) => assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, undefined, teamId), { persist: false });
     }
     getDeployLeaseSignal();
     return save();
   });
 }
 
-async function assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, signal) {
+async function assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, signal, requestTeamId = '') {
   if (!candidates.length) return;
   const script = [
     'physical() { p="$1"; suffix=; while [ ! -d "$p" ] && [ "$p" != / ]; do',
     '  [ ! -e "$p" ] && [ ! -L "$p" ] || return 1; suffix="/${p##*/}$suffix"; p="${p%/*}"; [ -n "$p" ] || p=/;',
-    'done; real=$(cd -P -- "$p" && pwd -P) || return 1; printf "%s%s" "${real%/}" "$suffix"; }',
+    'done; real=$(cd -P -- "$p" 2>/dev/null && pwd -P) || return 1; printf "%s%s" "${real%/}" "$suffix"; }',
     'fold() { printf "%s" "$1" | LC_ALL=C tr "[:upper:]" "[:lower:]"; }',
     'ignores_case() { p="$1"; while [ ! -d "$p" ] && [ "$p" != / ]; do p="${p%/*}"; [ -n "$p" ] || p=/; done;',
     '  [ "$p" != / ] || return 1; name=${p##*/}; alt=$(fold "$name");',
@@ -52,23 +52,49 @@ async function assertPhysicalDeployRootIsolation(conn, target, candidates, useSu
     '  [ "$item" != / ] || return 1; item="${item%/*}"; [ -n "$item" ] || item=/;',
     'done; }',
     'current=$(physical "$1") || exit 2; current=${current:-/}; shift; i=0;',
-    'for item do other=$(physical "$item") || exit 2; other=${other:-/};',
-    '  if contains "$current" "$other" || contains "$other" "$current"; then printf "%s\\n" "$i"; exit 0; fi; i=$((i + 1));',
+    'for item do',
+    '  if other=$(physical "$item"); then',
+    '    other=${other:-/};',
+    '    if contains "$current" "$other" || contains "$other" "$current"; then printf "%s\\n" "$i"; exit 0; fi;',
+    '  fi;',
+    '  i=$((i + 1));',
     'done; exit 0',
   ].join('\n');
   const args = [target.deployRoot, ...candidates.map((other) => other.deployRoot)]
     .map((root) => normalizeLockRootPath(root));
-  const result = await execSsh(conn, `${useSudo ? 'sudo -n ' : ''}sh -c ${shellQuote(script)} sh ${args.map(shellQuote).join(' ')}`, {
-    label: '检查实际部署目录', signal, timeoutMs: 15_000,
-  });
+  let result;
+  try {
+    result = await execSsh(conn, `${useSudo ? 'sudo -n ' : ''}sh -c ${shellQuote(script)} sh ${args.map(shellQuote).join(' ')}`, {
+      label: '检查实际部署目录', signal, timeoutMs: 15_000, allowFailure: true,
+    });
+  } catch (error) {
+    // 停止 / 租约丢失 / 取消必须原样抛出，交给发布流程按停止语义收口；DeployStoppedError 的 code 是 DEPLOY_STOPPED
+    if (error?.name === 'AbortError' || error?.code === 'deploy_lease_lost' || error?.name === 'DeployStoppedError' || error?.code === 'DEPLOY_STOPPED') {
+      throw error;
+    }
+    throw Object.assign(new Error('检查服务器部署目录失败，请确认服务器连接与访问权限'), {
+      status: 400, code: 'deploy_root_check_failed',
+    });
+  }
+  if (result.code === 2) {
+    throw Object.assign(new Error('无法访问当前部署目录或其父目录，请检查服务器路径及访问权限'), {
+      status: 400, code: 'deploy_root_inaccessible',
+    });
+  }
+  if (result.code !== 0) {
+    throw Object.assign(new Error('检查服务器部署目录失败，请确认服务器环境与访问权限'), {
+      status: 400, code: 'deploy_root_check_failed',
+    });
+  }
   const output = result.stdout.trim();
   if (!/^\d+$/.test(output)) return;
   const other = candidates[Number(output)];
   if (other) {
     const backendConflict = target.projectType === 'backend' || other.projectType === 'backend';
+    const sameWorkspace = !requestTeamId || other.teamId === requestTeamId;
     throw Object.assign(new Error('实际部署目录与同服务器的其他目标重叠，请选择独立目录'), {
       status: 409, code: backendConflict ? 'backend_deploy_root_conflict' : 'deploy_root_occupied',
-      details: { occupiedTargetId: other.id },
+      details: sameWorkspace ? { occupiedTargetId: other.id } : { crossWorkspace: true },
     });
   }
 }

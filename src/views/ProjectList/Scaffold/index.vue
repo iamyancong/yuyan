@@ -68,7 +68,7 @@ const handleGotoDeploy = () => {
       projectDescription: result.value?.description || form.description || '',
       projectPath: gitlab?.path_with_namespace || '',
       repositoryUrl: gitlab?.httpUrl || '',
-      defaultBranch: 'dev',
+      defaultBranch: gitlab?.branch || '',
     },
   });
 };
@@ -181,7 +181,7 @@ const handleGitOpsUpdateOpen = (visible: boolean) => {
       :appName="result?.appName || form.appName"
       :appNameZh="result?.appNameZh || form.appNameZh"
       :description="result?.description || form.description"
-      :defaultBranch="'dev'"
+      :sourceDefaultBranch="result?.gitlab?.branch || ''"
       :sourceProjectPath="result?.gitlab?.path_with_namespace || ''"
       @success="handleGitOpsSuccess"
       @update:open="handleGitOpsUpdateOpen"

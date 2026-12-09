@@ -150,7 +150,7 @@ const { tableAreaRef, tableHeight, getRowMeta } = useDeployRecordTab({
         </template>
         <template #status="{ row }">
           <a-tag
-            v-if="row.status === 'failed'"
+            v-if="getRowMeta(row).failureTipPayload"
             v-fast-tip="getRowMeta(row).failureTipPayload"
             :color="getRowMeta(row).statusColor"
             class="record-status-tag-failed"

@@ -492,7 +492,7 @@ export function useDeployProjectOptions() {
       let result = mergeBranches(firstPage);
       if (truncated) {
         const project = findProject(projectSource.value, normalizedProjectId);
-        const missingNames = collectMissingBranchNames(result, [project?.default_branch, ...(options.ensure || []), 'dev']);
+        const missingNames = collectMissingBranchNames(result, [project?.default_branch, ...(options.ensure || [])]);
         if (missingNames.length) {
           const extras = await Promise.all(missingNames.map((name) => getBranch(normalizedProjectId, name).catch(() => null)));
           result = mergeBranches(extras.filter((branch): branch is GitLabBranch => Boolean(branch)), result);

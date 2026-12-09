@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { useAuth } from '@/composables/useAuth';
 import UpdateCapsule from '@/components/UpdateCapsule/index.vue';
-// import NoticeCapsule from '@/components/NoticeCapsule/index.vue';
 import { useAppUpdate } from '@/components/UpdateCapsule/hooks/useAppUpdate';
 import { useTheme } from '@/hooks/useTheme';
 import AiIntegrationTrigger from '@/components/AiIntegrationDrawer/components/AiIntegrationTrigger.vue';
@@ -53,9 +52,8 @@ const handleLogout = async () => {
 
 <template>
   <a-layout-header class="yuyan-layout-header" :class="{ 'is-dark': isDark }">
-    <div class="yuyan-layout-header-left" :class="{ 'has-notice': !isTauriClient }">
+    <div class="yuyan-layout-header-left">
       <UpdateCapsule v-if="isTauriClient && capsuleVisible" />
-      <!-- <NoticeCapsule v-if="!isTauriClient" /> -->
     </div>
 
     <div v-if="isTauriClient" class="yuyan-layout-header-drag" data-tauri-drag-region />

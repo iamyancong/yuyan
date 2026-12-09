@@ -61,9 +61,6 @@ const {
             :model-value="value ?? formModel.nginxInstanceId"
             :server="selectedServer"
             :instance="selectedInstance"
-            :domain="formModel.serverName"
-            :port="formModel.listenPort"
-            :deploy-root="formModel.deployRoot"
             :disabled="disabled || formModel.projectType === 'backend'"
             @update:model-value="(val) => {
               const nextId = val || 0;

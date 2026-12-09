@@ -26,6 +26,16 @@ let dbInstance = null;
 
 /** 服务重启后写入遗留发布记录的说明日志 */
 const DEPLOY_INTERRUPTED_LOG_MESSAGE = '雨燕服务重启，上一次发布任务未正常结束，已自动标记为停止';
+/** 发布记录的生效分界状态（deploy_records.release_state）。 */
+export const RECORD_RELEASE_STATES = Object.freeze({
+  /** Nginx reload（或无需 reload 时上传）已成功，线上已是本次版本 */
+  effective: 'effective',
+  /** 已生效但成功状态未能由任务本身落库，由接管 / 中断恢复补记为成功 */
+  reconciled: 'reconciled',
+  /** reload 执行期间租约丢失，reload 是否生效未知，需要人工确认线上版本 */
+  reloadUnknown: 'reload_unknown',
+});
+const DEPLOY_RECONCILED_LOG_MESSAGE = '本次操作在 Nginx reload 成功后已生效，但成功状态未能由任务本身落库；已按「已生效」补记为成功，请核对线上版本与收尾日志';
 
 /** 服务重启后写入遗留中央任务的错误信息 */
 const CENTRAL_DEPLOY_INTERRUPTED_ERROR = JSON.stringify({
@@ -1043,6 +1053,8 @@ function mapRecord(row, options = {}) {
     commitAuthor: row.commit_author || '',
     commitMetaCheckedAt: row.commit_meta_checked_at || '',
     status: row.status,
+    releaseState: String(row.release_state || ''),
+    releaseStateAt: row.release_state_at || '',
     releasePath: row.release_path || '',
     backupPath: row.backup_path || '',
     action,
@@ -1993,15 +2005,16 @@ async function reconcileInterruptedDeployExecutions(db) {
     ? ` AND NOT EXISTS (SELECT 1 FROM central_target_locks lease WHERE lease.target_id = ${targetId} AND lease.expires_at > '${interruptedAt}')`
     : '';
   const runningRecords = db
-    .prepare(`SELECT id, logs, log_path FROM deploy_records WHERE status = 'running'${withoutLiveLease('deploy_records.target_id')}`)
+    .prepare(`SELECT id, logs, log_path, release_state FROM deploy_records WHERE status = 'running'${withoutLiveLease('deploy_records.target_id')}`)
     .all();
 
   for (const row of runningRecords) {
     const storedLogs = await readRecordLogs(row);
     const logs = Array.isArray(storedLogs) ? storedLogs : [];
+    const alreadyEffective = row.release_state === RECORD_RELEASE_STATES.effective;
     logs.push({
       level: 'warn',
-      message: DEPLOY_INTERRUPTED_LOG_MESSAGE,
+      message: alreadyEffective ? DEPLOY_RECONCILED_LOG_MESSAGE : DEPLOY_INTERRUPTED_LOG_MESSAGE,
       stage: 'interrupted',
       timestamp: interruptedAt,
     });
@@ -2015,6 +2028,14 @@ async function reconcileInterruptedDeployExecutions(db) {
       console.warn(`[deploy-store] 写入中断发布记录 #${row.id} 的恢复日志失败:`, error);
     }
 
+    if (alreadyEffective) {
+      db.prepare(
+        `UPDATE deploy_records
+         SET status = 'success', release_state = ?, release_state_at = ?, logs = ?, log_path = ?, finished_at = ?, error_summary = NULL
+         WHERE id = ? AND status = 'running' AND release_state = ?`
+      ).run(RECORD_RELEASE_STATES.reconciled, interruptedAt, inlineLogs, logPath, interruptedAt, Number(row.id), RECORD_RELEASE_STATES.effective);
+      continue;
+    }
     db.prepare(
       `UPDATE deploy_records
        SET status = 'stopped', logs = ?, log_path = ?, finished_at = ?
@@ -2407,6 +2428,14 @@ export async function getDeployDb() {
   if (!recordColumns.includes('commit_meta_checked_at')) {
     dbInstance.exec('ALTER TABLE deploy_records ADD COLUMN commit_meta_checked_at TEXT');
   }
+  // 发布 / 回滚的「不可逆分界点」标记：reload 成功即记 effective，接管或中断恢复时据此补记为成功；
+  // reload 执行中丢失租约记 reload_unknown。旧数据默认为空字符串，语义与以前完全一致（幂等：列已存在则跳过）。
+  if (!recordColumns.includes('release_state')) {
+    dbInstance.exec("ALTER TABLE deploy_records ADD COLUMN release_state TEXT NOT NULL DEFAULT ''");
+  }
+  if (!recordColumns.includes('release_state_at')) {
+    dbInstance.exec('ALTER TABLE deploy_records ADD COLUMN release_state_at TEXT');
+  }
   const hadRecordActionColumn = recordColumns.includes('action');
   if (!hadRecordActionColumn) {
     dbInstance.exec("ALTER TABLE deploy_records ADD COLUMN action TEXT NOT NULL DEFAULT 'deploy'");
@@ -2668,14 +2697,17 @@ function assertFrontendDeployRootAvailable(db, payload, excludeId = 0, requireIn
   if (!targetNormalized) return;
 
   const sql = `
-    SELECT id, project_name, deploy_root
+    SELECT t.id, t.team_id, t.project_name, t.deploy_root
     FROM deploy_targets t
-    WHERE t.team_id = ? AND (t.project_type != 'backend' OR t.project_type IS NULL)
-      AND t.server_id IN (SELECT candidate.id FROM deploy_servers candidate JOIN deploy_servers selected ON selected.id = ?
-        WHERE LOWER(candidate.host) = LOWER(selected.host) AND candidate.port = selected.port)
+    JOIN deploy_servers candidate ON candidate.id = t.server_id
+    JOIN deploy_servers selected ON selected.id = ?
+    WHERE t.team_id = candidate.team_id
+      AND (t.project_type != 'backend' OR t.project_type IS NULL)
+      AND LOWER(candidate.host) = LOWER(selected.host)
+      AND candidate.port = selected.port
       ${excludeId ? 'AND t.id != ?' : ''}
   `;
-  const queryParams = [teamId, serverId];
+  const queryParams = [serverId];
   if (excludeId) queryParams.push(Number(excludeId));
 
   const rows = db.prepare(sql).all(...queryParams);
@@ -2687,31 +2719,42 @@ function assertFrontendDeployRootAvailable(db, payload, excludeId = 0, requireIn
       rowNormalized = String(row.deploy_root || '').trim();
     }
     const nested = requireIndependentRoot && rowNormalized &&
-      (rowNormalized.startsWith(`${targetNormalized}/`) || targetNormalized.startsWith(`${rowNormalized}/`));
+      (targetNormalized === '/' || rowNormalized === '/' ||
+        rowNormalized.startsWith(`${targetNormalized}/`) || targetNormalized.startsWith(`${rowNormalized}/`));
     if (rowNormalized === targetNormalized || nested) {
-      const error = new Error(`当前服务器的部署根目录 ${targetNormalized} 已被项目「${row.project_name}」占用，请更换独立的部署根目录`);
+      const sameWorkspace = row.team_id === teamId;
+      const error = new Error(
+        sameWorkspace
+          ? `当前服务器的部署根目录 ${targetNormalized} 已被项目「${row.project_name}」占用，请更换独立的部署根目录`
+          : `当前服务器的部署根目录 ${targetNormalized} 已被同服务器其他工作区的部署目标占用，请更换独立的部署根目录`
+      );
       error.code = 'deploy_root_occupied';
       error.status = 409;
-      error.details = {
-        occupiedTargetId: Number(row.id),
-        occupiedProjectName: row.project_name,
-      };
+      error.details = sameWorkspace
+        ? {
+            occupiedTargetId: Number(row.id),
+            occupiedProjectName: row.project_name,
+          }
+        : { crossWorkspace: true };
       throw error;
     }
   }
-  const backendRoots = db.prepare(`SELECT t.project_name, t.deploy_root
+  const backendRoots = db.prepare(`SELECT t.team_id, t.project_name, t.deploy_root
     FROM deploy_targets t
     JOIN deploy_servers candidate ON candidate.id = t.server_id
     JOIN deploy_servers selected ON selected.id = ?
-    WHERE t.team_id = ? AND t.project_type = 'backend' AND t.id != ?
+    WHERE t.team_id = candidate.team_id AND t.project_type = 'backend' AND t.id != ?
       AND LOWER(candidate.host) = LOWER(selected.host) AND candidate.port = selected.port`)
-    .all(serverId, teamId, Number(excludeId));
+    .all(serverId, Number(excludeId));
   const backendConflict = backendRoots.find((row) => {
     const root = path.posix.normalize(row.deploy_root || '').replace(/\/+$/, '');
     return root === targetNormalized || root.startsWith(`${targetNormalized}/`) || targetNormalized.startsWith(`${root}/`);
   });
   if (backendConflict) {
-    throw Object.assign(new Error(`部署目录与后端目标「${backendConflict.project_name}」冲突，请使用独立目录`), {
+    const message = backendConflict.team_id === teamId
+      ? `部署目录与后端目标「${backendConflict.project_name}」冲突，请使用独立目录`
+      : '部署目录与同服务器其他工作区的后端目标冲突，请使用独立目录';
+    throw Object.assign(new Error(message), {
       status: 409,
       code: 'backend_deploy_root_conflict',
     });
@@ -3651,20 +3694,8 @@ export async function deleteServer(id, options = {}) {
   }
 }
 
-/**
- * 获取部署目标列表
- * @param {Object} query - 查询参数
- * @returns {Promise<Object[]>} 部署目标列表
- */
-export async function listTargets(query = {}) {
-  const db = await getDeployDb();
-  const { conditions, params } = createProjectFilters(query, 't');
-  const whereParts = ['t.team_id = ?'];
-  const queryParams = [getRequestTeamId(), ...params];
-  const projectKeyword = String(query.projectKeyword || query.keyword || query.search || '').trim();
-  const branch = String(query.branch || query.defaultBranch || '').trim();
-  const serverId = Number(query.serverId || 0);
-  let sql = `
+/** 部署目标的完整查询投影，列表和详情共享。 */
+const SELECT_DEPLOY_TARGETS = `
     SELECT t.*, b.*, t.created_at AS target_created_at, t.updated_at AS target_updated_at, s.name AS deploy_server_name,
            s.host AS deploy_server_host,
            e.name AS environment_name,
@@ -3681,7 +3712,22 @@ export async function listTargets(query = {}) {
     LEFT JOIN nginx_instances i ON i.id = t.nginx_instance_id
     LEFT JOIN backend_target_configs b ON b.target_id = t.id
     LEFT JOIN deploy_environments e ON e.id = b.environment_id
-  `;
+`;
+
+/**
+ * 获取部署目标列表
+ * @param {Object} query - 查询参数
+ * @returns {Promise<Object[]>} 部署目标列表
+ */
+export async function listTargets(query = {}) {
+  const db = await getDeployDb();
+  const { conditions, params } = createProjectFilters(query, 't');
+  const whereParts = ['t.team_id = ?'];
+  const queryParams = [getRequestTeamId(), ...params];
+  const projectKeyword = String(query.projectKeyword || query.keyword || query.search || '').trim();
+  const branch = String(query.branch || query.defaultBranch || '').trim();
+  const serverId = Number(query.serverId || 0);
+  let sql = SELECT_DEPLOY_TARGETS;
   if (conditions.length) {
     whereParts.push(`(${conditions.join(' OR ')})`);
   }
@@ -3746,7 +3792,12 @@ export async function listPhysicalServerTargets(params = {}) {
 
   if (!host) {
     if (params.serverId) {
-      const rows = db.prepare('SELECT id, server_id, team_id, deploy_root, project_name, project_type FROM deploy_targets WHERE server_id = ?').all(Number(params.serverId));
+      const rows = db.prepare(
+        `SELECT t.id, t.server_id, t.team_id, t.deploy_root, t.project_name, t.project_type
+         FROM deploy_targets t
+         INNER JOIN deploy_servers s ON s.id = t.server_id
+         WHERE t.server_id = ? AND t.team_id = s.team_id`
+      ).all(Number(params.serverId));
       return rows.map((r) => ({
         id: Number(r.id),
         serverId: Number(r.server_id),
@@ -3759,16 +3810,12 @@ export async function listPhysicalServerTargets(params = {}) {
     return [];
   }
 
-  const serverRows = db.prepare('SELECT id FROM deploy_servers WHERE LOWER(host) = LOWER(?) AND port = ?').all(host, port);
-  const serverIds = serverRows.map((r) => Number(r.id)).filter(Boolean);
-  if (!serverIds.length) return [];
-
-  const placeholders = serverIds.map(() => '?').join(', ');
   const targetRows = db.prepare(
-    `SELECT id, server_id, team_id, deploy_root, project_name, project_type
-     FROM deploy_targets
-     WHERE server_id IN (${placeholders})`
-  ).all(...serverIds);
+    `SELECT t.id, t.server_id, t.team_id, t.deploy_root, t.project_name, t.project_type
+     FROM deploy_targets t
+     INNER JOIN deploy_servers s ON s.id = t.server_id
+     WHERE LOWER(s.host) = LOWER(?) AND s.port = ? AND t.team_id = s.team_id`
+  ).all(host, port);
 
   return targetRows.map((r) => ({
     id: Number(r.id),
@@ -3866,25 +3913,7 @@ export async function getTarget(id) {
   const db = await getDeployDb();
   return mapTarget(
     db
-      .prepare(
-        `SELECT t.*, b.*, t.created_at AS target_created_at, t.updated_at AS target_updated_at, s.name AS deploy_server_name,
-                s.host AS deploy_server_host,
-                e.name AS environment_name,
-                e.nacos_server_addr AS environment_nacos_server_addr,
-                e.nacos_console_url AS environment_nacos_console_url,
-                e.nacos_namespace AS environment_nacos_namespace,
-                e.nacos_group AS environment_nacos_group,
-                e.gateway_public_url AS environment_gateway_public_url,
-                e.status AS environment_status,
-                i.name AS nginx_instance_name,
-                i.instance_type AS nginx_instance_type
-         FROM deploy_targets t
-         LEFT JOIN deploy_servers s ON s.id = t.server_id
-         LEFT JOIN nginx_instances i ON i.id = t.nginx_instance_id
-         LEFT JOIN backend_target_configs b ON b.target_id = t.id
-         LEFT JOIN deploy_environments e ON e.id = b.environment_id
-         WHERE t.id = ? AND t.team_id = ?`
-      )
+      .prepare(`${SELECT_DEPLOY_TARGETS} WHERE t.id = ? AND t.team_id = ?`)
       .get(Number(id), getRequestTeamId())
   );
 }
@@ -3936,20 +3965,24 @@ function validateBackendTargetBeforeWrite(db, payload) {
 
 /** 后端目录有固定的运行文件，同机目标之间须保持目录隔离。 */
 function assertBackendDeployRootAvailable(db, payload, excludeTargetId = 0) {
+  const teamId = getRequestTeamId();
   const root = payload.deployRoot;
-  const candidates = db.prepare(`SELECT t.id, t.project_type, t.project_name, t.deploy_root
+  const candidates = db.prepare(`SELECT t.id, t.team_id, t.project_type, t.project_name, t.deploy_root
     FROM deploy_targets t
     JOIN deploy_servers candidate ON candidate.id = t.server_id
     JOIN deploy_servers selected ON selected.id = ?
-    WHERE t.team_id = ? AND t.id != ?
+    WHERE t.team_id = candidate.team_id AND t.id != ?
       AND LOWER(candidate.host) = LOWER(selected.host) AND candidate.port = selected.port`)
-    .all(Number(payload.serverId), getRequestTeamId(), Number(excludeTargetId));
+    .all(Number(payload.serverId), Number(excludeTargetId));
   const conflict = candidates.find((row) => {
     const existing = path.posix.normalize(String(row.deploy_root || '')).replace(/\/+$/, '');
     return existing === root || existing.startsWith(`${root}/`) || root.startsWith(`${existing}/`);
   });
   if (conflict) {
-    throw Object.assign(new Error(`后端部署目录与目标「${conflict.project_name}」冲突，请使用独立目录`), {
+    const message = conflict.team_id === teamId
+      ? `后端部署目录与目标「${conflict.project_name}」冲突，请使用独立目录`
+      : '后端部署目录与同服务器其他工作区的目标冲突，请使用独立目录';
+    throw Object.assign(new Error(message), {
       status: 409,
       code: 'backend_deploy_root_conflict',
     });
@@ -4665,6 +4698,97 @@ export async function updateRecord(id, patch) {
     Number(id)
   );
   return getRecord(id);
+}
+
+/**
+ * 记录发布 / 回滚的生效分界状态（不校验部署租约）。
+ * @description reload 成功后立即调用：即使之后成功状态写库失败、租约丢失或进程退出，
+ * 接管与中断恢复也能据此把记录补记为成功，而不是误标为「已停止」。
+ * 同时把成功所需的提交、目录与关联记录字段先落库，补记时字段完整。
+ * 只写 release_state / release_state_at 与传入字段，不改 status；同一状态重复调用幂等（保留首次时间）。
+ * @param {number} id - 发布记录 ID
+ * @param {'effective'|'reload_unknown'} releaseState - 生效分界状态
+ * @param {Object} [fields] - 可选的成功字段（commitSha、commitMessage、commitAuthor、releasePath、backupPath、restoredRecordId、backupRecordId）
+ * @returns {Promise<boolean>} 是否写入成功（记录不存在或不属于当前团队时为 false）
+ */
+export async function markRecordReleaseState(id, releaseState, fields = {}) {
+  if (![RECORD_RELEASE_STATES.effective, RECORD_RELEASE_STATES.reloadUnknown].includes(releaseState)) {
+    throw new Error(`不支持的发布生效状态：${releaseState}`);
+  }
+  const db = await getDeployDb();
+  const pick = (value) => (value === undefined ? null : value);
+  const pickId = (value) => (value === undefined ? null : normalizeRecordId(value) || null);
+  const result = db.prepare(
+    `UPDATE deploy_records
+     SET release_state_at = CASE WHEN release_state = ? THEN COALESCE(release_state_at, ?) ELSE ? END,
+         release_state = ?,
+         commit_sha = COALESCE(?, commit_sha),
+         commit_message = COALESCE(?, commit_message),
+         commit_author = COALESCE(?, commit_author),
+         release_path = COALESCE(?, release_path),
+         backup_path = COALESCE(?, backup_path),
+         restored_record_id = CASE WHEN ? THEN ? ELSE restored_record_id END,
+         backup_record_id = CASE WHEN ? THEN ? ELSE backup_record_id END
+     WHERE id = ? AND team_id = ? AND release_state != ?`
+  ).run(
+    releaseState, now(), now(),
+    releaseState,
+    pick(fields.commitSha),
+    pick(fields.commitMessage),
+    pick(fields.commitAuthor),
+    pick(fields.releasePath),
+    pick(fields.backupPath),
+    fields.restoredRecordId !== undefined ? 1 : 0, pickId(fields.restoredRecordId),
+    fields.backupRecordId !== undefined ? 1 : 0, pickId(fields.backupRecordId),
+    Number(id),
+    getRequestTeamId(),
+    RECORD_RELEASE_STATES.reconciled
+  );
+  return result.changes > 0;
+}
+
+/**
+ * 已生效记录的成功状态兜底落库（不校验部署租约）。
+ * @description 任务本身写成功失败（例如 reload 之后租约丢失）时调用。只对已标记 effective、
+ * 且仍为 running 或已被接管标成 stopped 的本记录生效，写为 success + reconciled；
+ * 不会覆盖 failed / success，也不会影响其他记录。
+ * @param {number} id - 发布记录 ID
+ * @param {Object} payload - 成功字段（与 updateRecord 的成功 payload 一致，可含 logs）
+ * @returns {Promise<Object|null>} 补记后的记录；条件不满足时为 null
+ */
+export async function finalizeEffectiveRecord(id, payload = {}) {
+  const db = await getDeployDb();
+  const current = await getRecord(id);
+  if (!current || current.releaseState !== RECORD_RELEASE_STATES.effective || !['running', 'stopped'].includes(current.status)) {
+    return null;
+  }
+  let logPath = current.logPath || '';
+  if (Array.isArray(payload.logs)) {
+    logPath = await writeRecordLogs(id, payload.logs);
+  }
+  const finishedAt = payload.finishedAt || now();
+  const result = db.prepare(
+    `UPDATE deploy_records
+     SET status = 'success', release_state = ?, release_state_at = ?,
+         commit_sha = COALESCE(?, commit_sha), commit_message = COALESCE(?, commit_message), commit_author = COALESCE(?, commit_author),
+         release_path = COALESCE(?, release_path), backup_path = COALESCE(?, backup_path),
+         logs = '[]', log_path = ?, finished_at = ?, error_summary = NULL
+     WHERE id = ? AND team_id = ? AND release_state = ? AND status IN ('running', 'stopped')`
+  ).run(
+    RECORD_RELEASE_STATES.reconciled,
+    now(),
+    payload.commitSha ?? null,
+    payload.commitMessage ?? null,
+    payload.commitAuthor ?? null,
+    payload.releasePath ?? null,
+    payload.backupPath ?? null,
+    logPath,
+    finishedAt,
+    Number(id),
+    getRequestTeamId(),
+    RECORD_RELEASE_STATES.effective
+  );
+  return result.changes > 0 ? getRecord(id) : null;
 }
 
 /**

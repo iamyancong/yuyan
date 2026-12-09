@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { describeRecordFailureReason, recordColumns } from '../constant.ts';
+import { describeRecordFailureReason, getDeployRecordStatusPresentation, recordColumns, RELOAD_OUTCOME_UNKNOWN_TIP } from '../constant.ts';
 
 test('发布记录列表不设独立「失败原因」列，原因改由状态列悬浮展示', () => {
   const column = recordColumns.find((item) => item.field === 'errorSummary');
@@ -35,4 +35,28 @@ test('成功记录、旧记录（无根因）不展示', () => {
   assert.equal(describeRecordFailureReason({ status: 'failed', errorSummary: null }), null);
   assert.equal(describeRecordFailureReason({ status: 'failed' }), null);
   assert.equal(describeRecordFailureReason(null), null);
+});
+
+test('状态列展示：旧数据（无 releaseState）与以前一致', () => {
+  assert.deepEqual(getDeployRecordStatusPresentation({ status: 'success' }), { label: '成功', color: 'success', tooltip: '' });
+  assert.deepEqual(getDeployRecordStatusPresentation({ status: 'stopped', releaseState: '' }), { label: '已停止', color: 'default', tooltip: '' });
+  assert.deepEqual(getDeployRecordStatusPresentation({ status: 'success', releaseState: 'effective' }), { label: '成功', color: 'success', tooltip: '' });
+  assert.equal(getDeployRecordStatusPresentation(null).label, '-');
+});
+
+test('状态列展示：reload 结果未知、补记成功、已生效待确认可被识别', () => {
+  const unknown = getDeployRecordStatusPresentation({ status: 'failed', releaseState: 'reload_unknown' });
+  assert.equal(unknown.label, '结果未知');
+  assert.equal(unknown.color, 'warning');
+  assert.equal(unknown.tooltip, RELOAD_OUTCOME_UNKNOWN_TIP);
+  assert.ok(unknown.tooltip.includes('请人工确认线上版本'));
+  const reconciled = getDeployRecordStatusPresentation({ status: 'success', releaseState: 'reconciled' });
+  assert.equal(reconciled.label, '成功（补记）');
+  assert.equal(reconciled.color, 'success');
+  assert.ok(reconciled.tooltip);
+  const pending = getDeployRecordStatusPresentation({ status: 'stopped', releaseState: 'effective' });
+  assert.equal(pending.label, '已生效·待确认');
+  // 仍在执行中时不提前展示分界状态
+  assert.equal(getDeployRecordStatusPresentation({ status: 'running', releaseState: 'effective' }).label, '执行中');
+  assert.equal(getDeployRecordStatusPresentation({ status: 'running', releaseState: 'reload_unknown' }).label, '执行中');
 });

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildProjectListQueryParams,
   createDefaultProjectListSearchForm,
+  filterProjectListPage,
   PROJECT_LIST_SCOPE_OPTIONS,
 } from '../projectListQueryPolicy.ts';
 
@@ -62,4 +63,27 @@ test('范围选项：我参与的在前（默认），我拥有的在后', () =>
     PROJECT_LIST_SCOPE_OPTIONS.map((o) => o.value),
     ['membership', 'owned']
   );
+});
+
+test('平台列表继续按成员和平台标签查询，包含归档状态未指定的项目', () => {
+  const params = buildProjectListQueryParams(
+    { ...createDefaultProjectListSearchForm(), search: '  demo ', scope: 'owned' },
+    paging,
+    true
+  );
+  assert.deepEqual(params, {
+    page: 1, per_page: 20, order_by: 'last_activity_at', sort: 'desc',
+    membership: true, topic: 'yuyan-ops', search: 'demo',
+  });
+});
+
+test('平台列表兼容新旧标签字段，显式 ID 过滤时使用本页总数', () => {
+  const projects = [
+    { id: 1, topics: ['yuyan-ops'], tag_list: [] },
+    { id: 2, topics: [], tag_list: ['yuyan-ops'] },
+    { id: 3, topics: ['other'], tag_list: [] },
+  ];
+  assert.deepEqual(filterProjectListPage(projects, 42, {}, true), { items: projects.slice(0, 2), total: 42 });
+  assert.deepEqual(filterProjectListPage(projects, 42, { id: 2 }, true), { items: [projects[1]], total: 1 });
+  assert.deepEqual(filterProjectListPage(projects, 42, { tagList: 'other' }, false), { items: [projects[2]], total: 1 });
 });

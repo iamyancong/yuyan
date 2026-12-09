@@ -206,7 +206,7 @@ async function createE2ETestContext(name = 'test') {
   const server = await runRequestContext(context, () =>
     store.createServer({
       name: `服务器-${suffix}`,
-      host: '192.168.1.100',
+      host: `192.168.1.${100 + testIndex}`,
       port: 22,
       username: 'root',
       authType: 'password',

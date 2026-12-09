@@ -26,12 +26,6 @@ interface NginxInstanceFieldProps {
   instance?: NginxInstance | null;
   /** 是否禁用 */
   disabled?: boolean;
-  /** 部署根目录 */
-  deployRoot?: string;
-  /** 域名 */
-  domain?: string;
-  /** 端口 */
-  port?: number | string;
 }
 
 const props = defineProps<NginxInstanceFieldProps>();
@@ -50,20 +44,12 @@ const placeholder = computed(() => {
 });
 
 /** 气泡卡片所需的数据快照 */
-const preview = computed(() =>
-  resolveBindingPreviewInfo(
-    props.server,
-    props.instance,
-    props.domain,
-    props.port,
-    props.deployRoot
-  )
-);
+const preview = computed(() => resolveBindingPreviewInfo(props.server, props.instance));
 
 /** 气泡内路径的紧凑展示值，保留首尾目录便于识别。 */
 const displayPaths = computed(() => ({
-  defaultRoot: formatPathForDisplay(preview.value.defaultRoot),
-  confPath: formatPathForDisplay(preview.value.confPath),
+  defaultRoot: formatPathForDisplay(preview.value?.defaultRoot ?? ''),
+  confPath: formatPathForDisplay(preview.value?.confPath ?? ''),
 }));
 
 /**
@@ -72,7 +58,7 @@ const displayPaths = computed(() => ({
  */
 const copyPath = async (value: string) => {
   const text = value.trim();
-  if (!text || text === '—') {
+  if (!text) {
     message.warning('暂无可复制的路径');
     return;
   }
@@ -131,7 +117,7 @@ const handleChange = (val: unknown) => {
 
     <!-- 右侧悬浮查看绑定详情气泡卡片（仅悬停展开时挂载内部拓扑 DOM） -->
     <a-popover
-      v-if="server && instance && preview.isComplete"
+      v-if="preview"
       v-model:open="popoverOpen"
       placement="bottomRight"
       trigger="hover"
@@ -193,7 +179,6 @@ const handleChange = (val: unknown) => {
                   type="button"
                   class="row-copy"
                   aria-label="复制默认根目录"
-                  :disabled="preview.defaultRoot === '—'"
                   @click="copyPath(preview.defaultRoot)"
                 >
                   <CopyOutlined />
@@ -214,7 +199,6 @@ const handleChange = (val: unknown) => {
                   type="button"
                   class="row-copy"
                   aria-label="复制配置文件路径"
-                  :disabled="preview.confPath === '—'"
                   @click="copyPath(preview.confPath)"
                 >
                   <CopyOutlined />

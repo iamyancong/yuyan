@@ -4,25 +4,37 @@
 
 import type { YTableColumn } from '@yss-ui/components/lite';
 import type { DeployServer, RemoteFsEntry } from '@/api/deploy';
-import {
-  normalizePosix,
-  isSubPathOrEqual,
-  isPathWithinAnyRoot,
-  getEntryOccupant,
-  formatMtime,
-  type SelectBreadcrumbSegment,
-  type SelectFsEntry,
-} from '../../../RemoteFsSelectModal/constant.ts';
 
-export {
-  normalizePosix,
-  isSubPathOrEqual,
-  isPathWithinAnyRoot,
-  getEntryOccupant,
-  formatMtime,
-  type SelectBreadcrumbSegment,
-  type SelectFsEntry,
-};
+/** 目录条目扩展类型（注入占用信息） */
+export interface SelectFsEntry extends RemoteFsEntry {
+  occupiedBy?: string;
+}
+
+/** 路径片段 */
+export interface SelectBreadcrumbSegment {
+  name: string;
+  path: string;
+  isLast: boolean;
+  disabled?: boolean;
+  disabledReason?: string;
+}
+
+/**
+ * 格式化文件最后修改时间戳。
+ * @param mtime 毫秒时间戳
+ * @returns 紧凑日期时间文本
+ */
+function formatMtime(mtime: number | null): string {
+  if (!mtime) return '-';
+  const date = new Date(mtime);
+  if (Number.isNaN(date.getTime())) return '-';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const month = pad(date.getMonth() + 1);
+  const day = pad(date.getDate());
+  const hours = pad(date.getHours());
+  const minutes = pad(date.getMinutes());
+  return `${month}-${day} ${hours}:${minutes}`;
+}
 
 /** 行内文件选择器组件属性 */
 export interface InlineFsExplorerProps {

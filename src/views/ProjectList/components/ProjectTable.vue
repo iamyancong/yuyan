@@ -29,7 +29,6 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: 'expand', expanded: boolean, record: GitLabProject | GroupTreeNode): void;
   (e: 'change', pagination: { current: number; pageSize: number }, filters: any, sorter: any): void;
   (e: 'toggleGroupExpand', record: GroupTreeNode): void;
   (e: 'openGitOps', record: GitLabProject): void;

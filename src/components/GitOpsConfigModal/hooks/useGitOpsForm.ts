@@ -24,10 +24,12 @@ import { findSimilarDirectories, SIMILARITY_CONFIG, type SimilarDirectory } from
 export const useGitOpsForm = (params: {
   /** GitOps 仓库路径 */
   gitopsProjectPath: Ref<string>;
-  /** 默认分支 */
+  /** GitOps 仓库优先目标分支（未传时优先 dev） */
   defaultBranch: Ref<string>;
   /** 源项目路径(用于解析镜像) */
   sourceProjectPath: Ref<string>;
+  /** 源项目默认分支(用于解析 .gitlab-ci.yml) */
+  sourceDefaultBranch: Ref<string>;
   /** 模板目录 */
   templateDirResolved: Ref<string>;
   /** 前端目录名(用于智能匹配) */
@@ -92,19 +94,31 @@ export const useGitOpsForm = (params: {
         const bs = await getBranches(proj.id);
         branches.value = bs.map((b: any) => b.name);
 
+        const repoDefaultBranch =
+          (bs as any[]).find((b) => (b as any).default === true)?.name || String(proj.default_branch || '').trim();
+
         if (!selectedBranch.value || !branches.value.includes(selectedBranch.value)) {
-          const devExists = branches.value.includes(params.defaultBranch.value);
-          if (devExists) {
-            selectedBranch.value = params.defaultBranch.value;
+          const preferredBranch = String(params.defaultBranch.value || '').trim();
+          if (preferredBranch && branches.value.includes(preferredBranch)) {
+            selectedBranch.value = preferredBranch;
+          } else if (branches.value.includes('dev')) {
+            selectedBranch.value = 'dev';
+          } else if (repoDefaultBranch && branches.value.includes(repoDefaultBranch)) {
+            selectedBranch.value = repoDefaultBranch;
           } else {
-            const defaultBranch = (bs as any[]).find((b) => (b as any).default === true)?.name;
-            selectedBranch.value = defaultBranch || branches.value[0] || '';
+            selectedBranch.value = branches.value[0] || '';
           }
         }
 
-        // 2.1 解析来源项目 .gitlab-ci.yml，提取镜像仓库
+        if (!selectedBranch.value) {
+          loadError.value = 'GitOps 仓库暂无可用分支';
+          files.value = [];
+          return;
+        }
+
+        // 2.1 解析来源项目 .gitlab-ci.yml，提取镜像仓库（仅使用源仓库分支）
         try {
-          await params.resolveFromProjectPath(params.sourceProjectPath.value, params.defaultBranch.value);
+          await params.resolveFromProjectPath(params.sourceProjectPath.value, params.sourceDefaultBranch.value);
         } catch {}
 
         // 目录下拉：读取分支根目录下的全部一级目录
@@ -173,20 +187,28 @@ export const useGitOpsForm = (params: {
 
         const blobs = tree.filter((t) => t.type === 'blob');
 
-        // 如果当前分支的模板为空，尝试从 dev 分支加载
-        let fallbackBranch = null;
-        if (blobs.length === 0 && selectedBranch.value !== 'dev') {
-          try {
-            const devTree = await getRepoTree(proj.id, actualTemplateDir, 'dev', true);
-            const devBlobs = devTree.filter((t) => t.type === 'blob');
+        // 如果当前分支的模板为空，优先尝试从 GitOps 仓库已存在的 dev 或默认分支加载
+        const fallbackCandidates = [
+          branches.value.includes('dev') ? 'dev' : '',
+          repoDefaultBranch && branches.value.includes(repoDefaultBranch) ? repoDefaultBranch : '',
+        ].filter((name, index, list) => Boolean(name) && name !== selectedBranch.value && list.indexOf(name) === index);
 
-            if (devBlobs.length > 0) {
-              tree = devTree;
-              blobs.length = 0;
-              blobs.push(...devBlobs);
-              fallbackBranch = 'dev';
-            }
-          } catch (e) {}
+        let fallbackBranch: string | null = null;
+        if (blobs.length === 0) {
+          for (const candidateBranch of fallbackCandidates) {
+            try {
+              const candidateTree = await getRepoTree(proj.id, actualTemplateDir, candidateBranch, true);
+              const candidateBlobs = candidateTree.filter((t) => t.type === 'blob');
+
+              if (candidateBlobs.length > 0) {
+                tree = candidateTree;
+                blobs.length = 0;
+                blobs.push(...candidateBlobs);
+                fallbackBranch = candidateBranch;
+                break;
+              }
+            } catch {}
+          }
         }
 
         const contents = await Promise.all(

@@ -1,7 +1,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue';
 import { useTableHeight } from '@yss-ui/hooks';
 import type { DeployRecord } from '@/api/deploy';
-import { describeRecordFailureReason, getDeployRecordStatusColor, getDeployRecordStatusLabel } from '../../../constant';
+import { describeRecordFailureReason, getDeployRecordStatusPresentation } from '../../../constant';
 import { useDeployTabTableLayout } from '../../../hooks/useDeployTabTableLayout';
 import {
   buildCommitUrl,
@@ -72,16 +72,26 @@ export function useDeployRecordTab(options: UseDeployRecordTabOptions) {
     }
   });
 
+  /**
+   * 状态列悬浮说明：生效分界状态（结果未知 / 补记）优先，其次是失败原因。
+   * @param record 发布记录
+   * @returns 悬浮文案，空串表示不提示
+   */
+  const resolveStatusTooltip = (record: DeployRecord): string => {
+    const presentationTip = getDeployRecordStatusPresentation(record).tooltip;
+    if (presentationTip) return presentationTip;
+    return record.status === 'failed'
+      ? describeRecordFailureReason(record)?.tooltip || record.message || '执行失败，详情请查看操作日志'
+      : '';
+  };
+
   /** 批量预计算所有行只读元数据，避免模板渲染期重复正则/拼接与新建 scope 对象 */
   const rowMetaMap = computed(() =>
     buildRecordRowMetaMap(options.records.value, {
       buildCommitUrl,
-      getStatusLabel: (record) => getDeployRecordStatusLabel(record.status),
-      getStatusColor: (record) => getDeployRecordStatusColor(record.status),
-      getFailureTooltip: (record) =>
-        record.status === 'failed'
-          ? describeRecordFailureReason(record)?.tooltip || record.message || '执行失败，详情请查看操作日志'
-          : '',
+      getStatusLabel: (record) => getDeployRecordStatusPresentation(record).label,
+      getStatusColor: (record) => getDeployRecordStatusPresentation(record).color,
+      getFailureTooltip: resolveStatusTooltip,
     })
   );
 
@@ -95,13 +105,9 @@ export function useDeployRecordTab(options: UseDeployRecordTabOptions) {
     if (cached) return cached;
     return {
       commitUrl: buildCommitUrl(record),
-      statusLabel: getDeployRecordStatusLabel(record.status),
-      statusColor: getDeployRecordStatusColor(record.status),
-      failureTipPayload: createFailureTipPayload(
-        record.status === 'failed'
-          ? describeRecordFailureReason(record)?.tooltip || record.message || '执行失败，详情请查看操作日志'
-          : ''
-      ),
+      statusLabel: getDeployRecordStatusPresentation(record).label,
+      statusColor: getDeployRecordStatusPresentation(record).color,
+      failureTipPayload: createFailureTipPayload(resolveStatusTooltip(record)),
       actionScope: { row: record },
     };
   };

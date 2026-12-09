@@ -5,11 +5,11 @@ import {
   isPathWithinAnyRoot,
   isSubPathOrEqual,
   normalizePosix,
-} from '../constant.ts';
+} from '../remoteFsSelectionPolicy.ts';
 import {
   extractOccupiedMap,
   resolveLockedScope,
-} from '../../DeployTargetConfigModal/components/DeployRootField/constant.ts';
+} from '../../components/DeployTargetConfigModal/components/DeployRootField/constant.ts';
 
 test('isSubPathOrEqual: 正确识别受限根与子路径边界', () => {
   const root = '/opt/yuyan/html';

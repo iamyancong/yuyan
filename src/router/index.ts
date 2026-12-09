@@ -2,7 +2,6 @@ import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-rou
 
 const loadBasicLayout = () => import('@/layouts/BasicLayout/index.vue');
 const loadScaffold = () => import('@/views/ProjectList/Scaffold/index.vue');
-const loadOpsProjects = () => import('@/views/OpsProjects/index.vue');
 const loadNginxDeploy = () => import('@/views/NginxDeploy/index.vue');
 const loadDeployPipeline = () => import('@/views/DeployPipeline/index.vue');
 const loadProjectList = () => import('@/views/ProjectList/index.vue');
@@ -22,7 +21,8 @@ export const routes: RouteRecordRaw[] = [
       {
         path: '/ops-projects',
         name: 'OpsProjectList',
-        component: loadOpsProjects,
+        component: loadProjectList,
+        props: { platformOnly: true },
         meta: { title: '平台应用列表' },
       },
       {
@@ -51,12 +51,6 @@ export const routes: RouteRecordRaw[] = [
         component: loadProjectList,
         meta: { title: 'GitLab 仓库列表' },
       },
-      // {
-      //   path: '/code-converter',
-      //   name: 'CodeConverter',
-      //   component: () => import('@/views/CodeConverter/index.vue'),
-      //   meta: { title: 'Vue转JSP工具' },
-      // },
     ],
   },
   {

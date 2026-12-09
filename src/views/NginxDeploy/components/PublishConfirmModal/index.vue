@@ -243,16 +243,6 @@ const loadPreview = async () => {
   }
 };
 
-/** 开始发布按钮是否允许点击 */
-const canClickStartButton = computed(() => {
-  if (!props.target || props.centralUnavailable || props.resultUnconfirmed) return false;
-  if (!isCleanReplace.value) return true;
-  if (previewData.value?.riskLevel === 'block') return false;
-  if (previewLoading.value) return false;
-  if (previewError.value && isSharedRoot.value) return false;
-  return true;
-});
-
 /** 业务逻辑 Hook */
 const {
   logMonacoRef,
@@ -271,6 +261,7 @@ const {
   statusText,
   statusClassName,
   targetSummaries,
+  missingBranch,
   displayOperator,
   isSelfOperator,
   operatorTagText,
@@ -284,6 +275,17 @@ const {
   getStageStatus,
   getStageLabel,
 } = usePublishConfirm(props);
+
+/** 开始发布按钮是否允许点击 */
+const canClickStartButton = computed(() => {
+  if (!props.target || props.centralUnavailable || props.resultUnconfirmed) return false;
+  if (missingBranch.value) return false;
+  if (!isCleanReplace.value) return true;
+  if (previewData.value?.riskLevel === 'block') return false;
+  if (previewLoading.value) return false;
+  if (previewError.value && isSharedRoot.value) return false;
+  return true;
+});
 
 /** 查看本条发布记录 */
 const handleViewRecord = () => {
@@ -563,6 +565,14 @@ watch(
         </div>
       </div>
 
+      <a-alert
+        v-if="!started && missingBranch"
+        type="warning"
+        show-icon
+        class="publish-cleanup-notice"
+        message="该部署目标尚未配置分支，请先编辑目标并选择部署分支后再发布"
+      />
+
       <!-- 软链接与高危风险安全提示 -->
       <template v-if="!started && isCleanReplace && previewData">
         <a-alert
@@ -838,7 +848,7 @@ watch(
               <template #icon><RocketOutlined /></template>
               同步到 {{ primaryPromotionCtx.toStage.envLabel }} →
             </YButton>
-            <YButton :disabled="centralUnavailable || resultUnconfirmed" @click="handleRepublish">
+            <YButton :disabled="centralUnavailable || resultUnconfirmed || missingBranch" @click="handleRepublish">
               <template #icon><SyncOutlined /></template>
               重新发布
             </YButton>

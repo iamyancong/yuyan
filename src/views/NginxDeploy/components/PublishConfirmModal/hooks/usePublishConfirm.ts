@@ -69,8 +69,14 @@ export function usePublishConfirm(props: PublishConfirmModalProps) {
     return props.startedAt ? formatDeployDateTime(props.startedAt) : '-';
   });
 
-  /** 当前发布分支 */
-  const branchText = computed(() => props.target?.defaultBranch || 'dev');
+  /** 当前目标已配置的发布分支（未配置时为空串） */
+  const configuredBranch = computed(() => String(props.target?.defaultBranch || '').trim());
+
+  /** 当前部署目标是否缺少分支配置 */
+  const missingBranch = computed(() => Boolean(props.target) && !configuredBranch.value);
+
+  /** 当前发布分支展示文案 */
+  const branchText = computed(() => configuredBranch.value || '未配置');
 
   /** 是否已进入结束态 */
   const finished = computed(() => props.started && !props.running && !props.resultUnconfirmed && props.logs.some((item) => item.type === 'result') && !props.stopped);
@@ -116,7 +122,10 @@ export function usePublishConfirm(props: PublishConfirmModalProps) {
   /** 顶部状态说明 */
   const headerDescription = computed(() => {
     if (props.resultUnconfirmed) return props.detail;
-    if (!props.started) return '请核对目标信息，点击开始发布后将拉取代码、构建产物、备份目录并重载 Nginx。';
+    if (!props.started) {
+      if (missingBranch.value) return '该部署目标尚未配置部署分支，请先编辑部署目标选择分支后再发布。';
+      return '请核对目标信息，点击开始发布后将拉取代码、构建产物、备份目录并重载 Nginx。';
+    }
     if (props.stopped) return '发布任务已停止，未进入上传产物阶段。';
     if (hasError.value) {
       return currentStageTitle.value ? `${currentStageTitle.value}阶段执行失败，${DEPLOY_FAILURE_BRIEF}` : DEPLOY_FAILURE_BRIEF;
@@ -231,7 +240,7 @@ export function usePublishConfirm(props: PublishConfirmModalProps) {
   });
 
   /** 成功版本文案 */
-  const successVersionText = computed(() => branchText.value);
+  const successVersionText = computed(() => configuredBranch.value);
 
   /** 打开访问站点 */
   const openSite = async () => {
@@ -324,6 +333,7 @@ export function usePublishConfirm(props: PublishConfirmModalProps) {
     statusText,
     statusClassName,
     targetSummaries,
+    missingBranch,
     displayOperator,
     isSelfOperator,
     operatorTagText,

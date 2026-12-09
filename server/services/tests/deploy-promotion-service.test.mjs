@@ -595,3 +595,79 @@ test('deploy-promotion-service: 批量同步预检、单项失败隔离不阻断
   assert.equal(res.finishedRetry.status, 'completed');
   assert.equal(res.finishedRetry.items[0].status, 'success');
 });
+
+test('deploy-promotion-service: 源版本与上下游目标均未配置分支时拒绝晋级，不隐式回退 dev', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-promotion-missing-branch-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const res = runPromotionScript(root, `
+    const store = await import('./server/services/deploy-store.mjs');
+    const pStore = await import('./server/services/deploy-pipeline-store.mjs');
+    const promotion = await import('./server/services/deploy-promotion-service.mjs');
+    const { runRequestContext } = await import('./server/services/request-context.mjs');
+
+    const ctx = { accountId: 'a1', userId: 'u1', deviceId: 'd1', teamId: 'team-nobranch', role: 'admin', client: 'desktop' };
+    const out = await runRequestContext(ctx, async () => {
+      const sSit = await store.createServer({ name: 'SIT', host: '10.0.9.1', port: 22, username: 'root', authType: 'password', secret: 'p' });
+      const sUat = await store.createServer({ name: 'UAT', host: '10.0.9.2', port: 22, username: 'root', authType: 'password', secret: 'p' });
+      const iSit = await store.createNginxInstance(sSit.id, { name: 'sit-ngx', instanceType: 'external', defaultDeployRoot: '/www/sit', defaultNginxConfPath: '/etc/nginx/sit.conf' });
+      const iUat = await store.createNginxInstance(sUat.id, { name: 'uat-ngx', instanceType: 'external', defaultDeployRoot: '/www/uat', defaultNginxConfPath: '/etc/nginx/uat.conf' });
+
+      const tSitMain = await store.createTarget({
+        projectId: 50, projectName: 'portal', projectPath: 'fe/portal', repositoryUrl: 'https://git.local/fe/portal.git',
+        defaultBranch: 'main', envName: 'SIT', applicationKind: 'main', serverId: sSit.id, nginxInstanceId: iSit.id,
+        deployRoot: '/www/sit/portal', nginxConfPath: '/etc/nginx/sit.conf', installCommand: 'pnpm i', buildCommand: 'pnpm build', artifactDir: 'dist',
+      });
+      const tUatMain = await store.createTarget({
+        projectId: 50, projectName: 'portal', projectPath: 'fe/portal', repositoryUrl: 'https://git.local/fe/portal.git',
+        defaultBranch: 'main', envName: 'UAT', applicationKind: 'main', serverId: sUat.id, nginxInstanceId: iUat.id,
+        deployRoot: '/www/uat/portal', nginxConfPath: '/etc/nginx/uat.conf', installCommand: 'pnpm i', buildCommand: 'pnpm build', artifactDir: 'dist',
+      });
+      const tSitApp = await store.createTarget({
+        projectId: 51, projectName: 'micro-empty', projectPath: 'fe/micro-empty', repositoryUrl: 'https://git.local/fe/micro-empty.git',
+        defaultBranch: '', envName: 'SIT', applicationKind: 'micro', serverId: sSit.id, nginxInstanceId: iSit.id,
+        deployRoot: '/www/sit/portal/micro-empty', nginxConfPath: '', installCommand: 'pnpm i', buildCommand: 'pnpm build', artifactDir: 'dist',
+      });
+
+      const rec = await store.createRecord({
+        targetId: tSitApp.id, projectId: 51, projectName: 'micro-empty', envName: 'SIT', branch: '',
+        commitSha: '1111222233334444', status: 'success',
+      });
+      const pipeline = await pStore.createPipeline({
+        name: 'SIT→UAT',
+        stages: [
+          { envLabel: 'SIT', serverId: sSit.id, anchorTargetId: tSitMain.id },
+          { envLabel: 'UAT', serverId: sUat.id, anchorTargetId: tUatMain.id, syncMode: 'artifactSync' },
+        ],
+      });
+
+      const preview = await promotion.previewPromotion(pipeline.id, {
+        sourceTargetId: tSitApp.id,
+        toStageId: pipeline.stages[1].id,
+        skipCleanupProbe: true,
+      });
+
+      let prepareError = null;
+      try {
+        await promotion.preparePromotionExecution(pipeline.id, {
+          sourceTargetId: tSitApp.id,
+          toStageId: pipeline.stages[1].id,
+          expectedSourceRecordId: rec.id,
+        });
+      } catch (error) {
+        prepareError = { status: error.status, code: error.code, message: error.message };
+      }
+
+      const uatTargets = await store.listTargets({ serverId: sUat.id });
+      return { preview, prepareError, uatTargetCount: uatTargets.length };
+    });
+
+    console.log(JSON.stringify(out));
+  `);
+
+  assert.equal(res.preview.canExecute, false);
+  assert.ok(res.preview.warnings.some((w) => w.includes('未配置分支')));
+  assert.equal(res.prepareError?.status, 400);
+  assert.equal(res.prepareError?.code, 'PROMOTION_BRANCH_MISSING');
+  assert.equal(res.uatTargetCount, 1, '缺失分支拦截前不应自动派生下游托管目标');
+});

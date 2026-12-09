@@ -290,6 +290,17 @@ export async function resolvePromotionContext(pipelineId, payload = {}) {
 }
 
 /**
+ * 解析晋级发布应使用的分支（按源版本记录 -> 源目标默认分支 -> 下游目标默认分支依次取值，绝不隐式回退到 dev）。
+ * @param {Object|null} sourceVersion - 源环境当前版本
+ * @param {Object|null} sourceTarget - 源部署目标
+ * @param {Object|null} downstreamTarget - 下游部署目标
+ * @returns {string} 解析后的分支名（未配置时为空串）
+ */
+function resolvePromotionBranch(sourceVersion, sourceTarget, downstreamTarget) {
+  return String(sourceVersion?.branch || sourceTarget?.defaultBranch || downstreamTarget?.defaultBranch || '').trim();
+}
+
+/**
  * 晋级前预检：返回源版本摘要、下游映射、是否首次自动创建托管目标及 UAT 目录清理预览。
  * @param {number} pipelineId - 编排链路 ID
  * @param {{ sourceTargetId: number, toStageId?: number, modeOverride?: string, skipCleanupProbe?: boolean }} payload - 预检参数
@@ -311,8 +322,11 @@ export async function previewPromotion(pipelineId, payload = {}) {
   } = ctx;
 
   const warnings = [];
+  const promotionBranch = resolvePromotionBranch(sourceVersion, sourceTarget, mapping.downstreamTarget);
   if (!sourceVersion?.recordId) {
     warnings.push(`${fromStage.envLabel} 环境尚无成功发布记录，请先发布 ${fromStage.envLabel} 后再同步`);
+  } else if (!promotionBranch) {
+    warnings.push('源版本和部署目标均未配置分支，请先为目标配置部署分支后再同步');
   }
   if (mapping.willAutoCreateTarget) {
     warnings.push(`首次同步将按相对路径在 ${toStage.envLabel} 自动派生「编排托管」目标：${mapping.derivedDeployRoot}`);
@@ -411,7 +425,7 @@ export async function previewPromotion(pipelineId, payload = {}) {
     derivedDeployRoot: mapping.derivedDeployRoot,
     willAutoCreateTarget: Boolean(mapping.willAutoCreateTarget),
     effectiveSyncMode,
-    canExecute: Boolean(sourceVersion?.recordId),
+    canExecute: Boolean(sourceVersion?.recordId && promotionBranch),
     warnings,
     cleanupPreview,
     cleanupPreviewError,
@@ -446,6 +460,13 @@ export async function preparePromotionExecution(pipelineId, payload = {}) {
       actualSourceRecordId: ctx.sourceVersion.recordId,
       actualCommitSha: ctx.sourceVersion.commitSha || '',
     };
+    throw error;
+  }
+
+  if (!resolvePromotionBranch(ctx.sourceVersion, ctx.sourceTarget, ctx.mapping.downstreamTarget)) {
+    const error = new Error('源版本和部署目标均未配置分支，请先为目标配置部署分支后再同步');
+    error.status = 400;
+    error.code = 'PROMOTION_BRANCH_MISSING';
     throw error;
   }
 
@@ -510,11 +531,19 @@ export async function executePreparedPromotion(prepared, payload = {}, emit = nu
     mode: effectiveSyncMode,
   };
 
+  const branch = resolvePromotionBranch(sourceVersion, sourceTarget, downstreamTarget);
+  if (!branch) {
+    const error = new Error('源版本和部署目标均未配置分支，请先为目标配置部署分支后再同步');
+    error.status = 400;
+    error.code = 'PROMOTION_BRANCH_MISSING';
+    throw error;
+  }
+
   let extracted = null;
   try {
     const deployPayload = {
       operator,
-      branch: sourceVersion.branch || sourceTarget.defaultBranch || downstreamTarget.defaultBranch || 'dev',
+      branch,
       gitlabToken: payload.gitlabToken || '',
       extraCleanupNames: payload.extraCleanupNames,
       cleanReplaceConfirmed: payload.cleanReplaceConfirmed,

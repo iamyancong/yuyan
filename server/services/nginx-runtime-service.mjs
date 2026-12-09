@@ -1881,30 +1881,12 @@ export function resolveNginxLogMaxMb(customMaxMb) {
   return 200;
 }
 
-/**
- * 构建将托管 Nginx 日志轮转任务安装到 crontab 的 Shell 命令。
- * 定时任务每小时执行一次：超过 YUYAN_NGINX_LOG_MAX_MB 的日志立即轮转，每天 03 点后首次执行做一次全量轮转（#42）。
- * @param {Object} config - 运行时配置
- * @param {number} [keepDays] - 保留天数
- * @param {{ maxMb?: number }} [options] - 按大小轮转阈值（MB）
- * @returns {{command: string, cronLine: string, marker: string}} 命令及 cron 信息
- */
-export function buildLogRotateCronInstallCommand(config, keepDays, options = {}) {
-  const effectiveKeepDays = resolveNginxLogKeepDays(keepDays);
-  const scriptPath = String(config?.scriptPath || '').trim();
-  const scriptSha = crypto.createHash('sha256').update(scriptPath).digest('hex');
-  const markerTag = scriptSha.slice(0, 12);
-  const marker = `# yuyan-nginx-rotate-logs:${markerTag}`;
-  const minute = parseInt(scriptSha.slice(0, 4), 16) % 60;
-  // cron 中 % 会被当作换行符，将命令部分的 % 转义为 \%
-  const maxMb = resolveNginxLogMaxMb(options.maxMb);
-  const commandPart = `${shellQuote(scriptPath)} rotate-logs ${effectiveKeepDays} ${maxMb} >/dev/null 2>&1`.replace(/%/g, '\\%');
-  const cronLine = `${minute} * * * * ${commandPart} ${marker}`;
-
+/** 构建替换单个托管任务的命令，保留同一 crontab 中其余条目。 */
+function buildManagedCronInstallCommand(config, cronLine, marker, errorFilePrefix) {
   const crontabCmd = config?.useSudo ? 'sudo -n crontab' : 'crontab';
   const script = [
     'command -v crontab >/dev/null 2>&1 || exit 45;',
-    'ERR_FILE=$(mktemp 2>/dev/null || echo "/tmp/yuyan-cron-err-$$.tmp");',
+    `ERR_FILE=$(mktemp 2>/dev/null || echo "/tmp/${errorFilePrefix}-$$.tmp");`,
     `EXISTING=$(${crontabCmd} -l 2>"$ERR_FILE");`,
     'CRON_EXIT=$?;',
     'CRON_ERR=$(cat "$ERR_FILE" 2>/dev/null || true);',
@@ -1948,6 +1930,28 @@ export function buildLogRotateCronInstallCommand(config, keepDays, options = {})
 }
 
 /**
+ * 构建将托管 Nginx 日志轮转任务安装到 crontab 的 Shell 命令。
+ * 定时任务每小时执行一次：超过 YUYAN_NGINX_LOG_MAX_MB 的日志立即轮转，每天 03 点后首次执行做一次全量轮转（#42）。
+ * @param {Object} config - 运行时配置
+ * @param {number} [keepDays] - 保留天数
+ * @param {{ maxMb?: number }} [options] - 按大小轮转阈值（MB）
+ * @returns {{command: string, cronLine: string, marker: string}} 命令及 cron 信息
+ */
+export function buildLogRotateCronInstallCommand(config, keepDays, options = {}) {
+  const effectiveKeepDays = resolveNginxLogKeepDays(keepDays);
+  const scriptPath = String(config?.scriptPath || '').trim();
+  const scriptSha = crypto.createHash('sha256').update(scriptPath).digest('hex');
+  const markerTag = scriptSha.slice(0, 12);
+  const marker = `# yuyan-nginx-rotate-logs:${markerTag}`;
+  const minute = parseInt(scriptSha.slice(0, 4), 16) % 60;
+  // cron 中 % 会被当作换行符，将命令部分的 % 转义为 \%
+  const maxMb = resolveNginxLogMaxMb(options.maxMb);
+  const commandPart = `${shellQuote(scriptPath)} rotate-logs ${effectiveKeepDays} ${maxMb} >/dev/null 2>&1`.replace(/%/g, '\\%');
+  const cronLine = `${minute} * * * * ${commandPart} ${marker}`;
+  return buildManagedCronInstallCommand(config, cronLine, marker, 'yuyan-cron-err');
+}
+
+/**
  * 构建将托管 Nginx 备份三维巡检与对象池 GC 任务安装到 crontab 的 Shell 命令。
  * 每天凌晨 04 点按脚本路径哈希分散分钟执行，错开 03 点日志轮转高峰。
  * @param {Object} config - 运行时配置
@@ -1975,48 +1979,7 @@ export function buildBackupGcCronInstallCommand(config, options = {}) {
   const minute = parseInt(scriptSha.slice(4, 8), 16) % 60;
   const commandPart = `${shellQuote(scriptPath)} gc-backups ${ttlDays} ${maxMb} ${keepCount} >/dev/null 2>&1`.replace(/%/g, '\\%');
   const cronLine = `${minute} 4 * * * ${commandPart} ${marker}`;
-
-  const crontabCmd = config?.useSudo ? 'sudo -n crontab' : 'crontab';
-  const script = [
-    'command -v crontab >/dev/null 2>&1 || exit 45;',
-    'ERR_FILE=$(mktemp 2>/dev/null || echo "/tmp/yuyan-gc-cron-err-$$.tmp");',
-    `EXISTING=$(${crontabCmd} -l 2>"$ERR_FILE");`,
-    'CRON_EXIT=$?;',
-    'CRON_ERR=$(cat "$ERR_FILE" 2>/dev/null || true);',
-    'rm -f "$ERR_FILE";',
-    'if [ "$CRON_EXIT" -eq 0 ]; then',
-    '  :;',
-    'else',
-    '  case "$CRON_ERR" in',
-    '    *"no crontab for "*|*"can\'t open \'"*"No such file or directory"*)',
-    '      EXISTING="";;',
-    '    *)',
-    '      printf "%s\\n" "$CRON_ERR" >&2;',
-    '      exit 46;;',
-    '  esac;',
-    'fi;',
-    `MATCHED=$(printf '%s\\n' "$EXISTING" | grep -F ${shellQuote(marker)} || true);`,
-    `if [ "$MATCHED" = ${shellQuote(cronLine)} ]; then`,
-    '  printf "yuyan-cron:unchanged\\n";',
-    '  exit 0;',
-    'fi;',
-    `FILTERED=$(printf '%s\\n' "$EXISTING" | grep -F -v ${shellQuote(marker)} || true);`,
-    'WRITE_OK=0;',
-    'if [ -n "$FILTERED" ]; then',
-    `  printf '%s\\n%s\\n' "$FILTERED" ${shellQuote(cronLine)} | ${crontabCmd} - && WRITE_OK=1;`,
-    'else',
-    `  printf '%s\\n' ${shellQuote(cronLine)} | ${crontabCmd} - && WRITE_OK=1;`,
-    'fi;',
-    'if [ "$WRITE_OK" -eq 1 ]; then',
-    '  printf "yuyan-cron:installed\\n";',
-    '  exit 0;',
-    'else',
-    '  exit 47;',
-    'fi',
-  ].join(' ');
-
-  const command = `sh -c ${shellQuote(script)}`;
-  return { command, cronLine, marker };
+  return buildManagedCronInstallCommand(config, cronLine, marker, 'yuyan-gc-cron-err');
 }
 
 /**

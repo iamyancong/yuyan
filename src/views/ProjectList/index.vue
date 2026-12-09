@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { YCard } from '@yss-ui/components/lite';
 import ProjectSearchForm from './components/SearchForm.vue';
@@ -11,10 +11,13 @@ import { useProjectTableHeight } from './hooks/useProjectTableHeight';
 
 defineOptions({ name: 'ProjectList' });
 
+const props = defineProps<{ platformOnly?: boolean }>();
+
 useYssVxeUI();
 
 /** GitOps 配置弹窗依赖编辑器，仅在需要时加载 */
 const GitOpsConfigModal = defineAsyncComponent(() => import('@/components/GitOpsConfigModal/index.vue'));
+const ProjectCodeDrawer = defineAsyncComponent(() => import('./components/ProjectCodeDrawer.vue'));
 
 const router = useRouter();
 
@@ -31,6 +34,7 @@ const {
   gitopsVisible,
   gitopsAppName,
   gitopsDescription,
+  gitopsSourceDefaultBranch,
   gitopsSourceProjectPath,
   gitopsSourceProjectId,
 
@@ -40,10 +44,17 @@ const {
   handleRefresh,
   handleTableChange,
   toggleGroupExpand,
-  handleExpand,
   onOpenGitOps,
   initAuthCheck,
-} = useProjectList();
+} = useProjectList(Boolean(props.platformOnly));
+
+const codeDrawerVisible = ref(false);
+const codeProject = ref<GitLabProject>();
+const handleOpenCodeDrawer = (record: GitLabProject) => {
+  if (!props.platformOnly) return;
+  codeProject.value = record;
+  codeDrawerVisible.value = true;
+};
 
 const dataLength = computed(() => dataSource.value.length);
 const pageSize = computed(() => pagination.pageSize);
@@ -59,6 +70,7 @@ const handleOpenNginxDeploy = (record: GitLabProject) => {
     query: {
       projectId: String(record.id),
       projectName: record.name,
+      ...(props.platformOnly ? { projectDescription: record.description || '' } : {}),
       projectPath: record.path_with_namespace,
       repositoryUrl: record.http_url_to_repo,
       defaultBranch: record.default_branch || '',
@@ -75,22 +87,21 @@ onMounted(async () => {
   }
   recalculateHeight();
 });
-
 </script>
 
 <template>
   <div ref="tableBoundaryRef" class="project-list-boundary">
-    <YCard class="project-list-page" :padding="14">
+    <YCard class="project-list-page" :class="{ 'ops-project-list-page': props.platformOnly }" :padding="14">
       <template #title>
         <div class="project-list-title">
-          <span>GitLab 仓库列表</span>
-          <em>全量仓库检索与部署入口</em>
+          <span>{{ props.platformOnly ? '平台应用列表' : 'GitLab 仓库列表' }}</span>
+          <em>{{ props.platformOnly ? 'yuyan-ops 创建项目' : '全量仓库检索与部署入口' }}</em>
         </div>
       </template>
       <ProjectSearchForm
         :model-value="searchForm"
         :loading="loading"
-        show-scope
+        :show-scope="!props.platformOnly"
         @update:model-value="(val) => Object.assign(searchForm, val)"
         @submit="handleSearch"
         @reset="handleReset"
@@ -106,10 +117,10 @@ onMounted(async () => {
           :expanded-row-keys="expandedRowKeys"
           :table-height="tableHeight"
           size="small"
-          @expand="handleExpand"
           @change="handleTableChange"
           @toggleGroupExpand="toggleGroupExpand"
           @openGitOps="onOpenGitOps"
+          @viewCode="handleOpenCodeDrawer"
           @openNginxDeploy="handleOpenNginxDeploy"
         />
       </div>
@@ -121,9 +132,17 @@ onMounted(async () => {
     v-model:open="gitopsVisible"
     :appName="gitopsAppName"
     :description="gitopsDescription"
-    :defaultBranch="'dev'"
+    :sourceDefaultBranch="gitopsSourceDefaultBranch"
     :sourceProjectPath="gitopsSourceProjectPath"
     :sourceProjectId="gitopsSourceProjectId || undefined"
+  />
+
+  <ProjectCodeDrawer
+    v-if="codeDrawerVisible && codeProject"
+    v-model:open="codeDrawerVisible"
+    :projectId="codeProject.id"
+    :projectName="codeProject.name"
+    :defaultBranch="codeProject.default_branch || ''"
   />
 </template>
 

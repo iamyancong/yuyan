@@ -6,12 +6,14 @@ import {
   publishStages,
 } from '../../constant.ts';
 import {
+  getTargetRuntimeKey,
   getTargetRuntimePollDelay,
   isTargetRuntimeBatchUnsupported,
   isTargetRuntimeSseUnsupported,
   mapWithConcurrency,
   resolveRuntimeRefreshFollowUp,
   resolveStoppedDeployProgressPresentation,
+  shouldRefreshRuntimeForVisibleTargets,
   shouldScheduleRuntimePoll,
   TARGET_RUNTIME_ACTIVE_INTERVAL,
   TARGET_RUNTIME_ERROR_MAX_INTERVAL,
@@ -209,4 +211,29 @@ test('resolveRuntimeRefreshFollowUp: 退出轮询、过期请求、排队与前�
     resolveRuntimeRefreshFollowUp({ pollingEnabled: true, queued: false, pageHidden: false, stale: false }),
     'schedule',
   );
+});
+
+test('getTargetRuntimeKey 与目标顺序无关，类型不同则 key 不同', () => {
+  const a = [{ id: 2, projectType: 'frontend' }, { id: 1, projectType: 'backend' }];
+  const b = [{ id: 1, projectType: 'backend' }, { id: 2, projectType: 'frontend' }];
+  assert.equal(getTargetRuntimeKey(a), getTargetRuntimeKey(b));
+  assert.notEqual(getTargetRuntimeKey(a), getTargetRuntimeKey([{ id: 1, projectType: 'frontend' }, { id: 2, projectType: 'frontend' }]));
+  assert.equal(getTargetRuntimeKey([]), '');
+});
+
+test('shouldRefreshRuntimeForVisibleTargets：仅在有未确认的可见目标且无同集合在途请求时刷新', () => {
+  const base = {
+    pollingEnabled: true,
+    pageHidden: false,
+    visibleTargetIds: [3, 4],
+    confirmedTargetIds: new Set([1, 2]),
+    requestInFlightForSameTargets: false,
+  };
+  assert.equal(shouldRefreshRuntimeForVisibleTargets(base), true);
+  assert.equal(shouldRefreshRuntimeForVisibleTargets({ ...base, confirmedTargetIds: new Set([3, 4, 5]) }), false, '已全部确认不重复请求');
+  assert.equal(shouldRefreshRuntimeForVisibleTargets({ ...base, confirmedTargetIds: new Set([3]) }), true, '只确认了一部分仍需刷新');
+  assert.equal(shouldRefreshRuntimeForVisibleTargets({ ...base, visibleTargetIds: [] }), false, '空结果无可确认行');
+  assert.equal(shouldRefreshRuntimeForVisibleTargets({ ...base, requestInFlightForSameTargets: true }), false);
+  assert.equal(shouldRefreshRuntimeForVisibleTargets({ ...base, pollingEnabled: false }), false);
+  assert.equal(shouldRefreshRuntimeForVisibleTargets({ ...base, pageHidden: true }), false);
 });
