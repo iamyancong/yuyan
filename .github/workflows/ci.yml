@@ -91,7 +91,7 @@ jobs:
           CHANGED_FILES=$(git diff --name-only "$DIFF_RANGE")
           echo "Changed files in ${DIFF_RANGE}:"
           echo "$CHANGED_FILES"
-          if echo "$CHANGED_FILES" | grep -Eq '^(src-tauri/|\.github/workflows/ci\.yml)$'; then
+          if echo "$CHANGED_FILES" | grep -Eq '^(src-tauri/.+|\.github/workflows/ci\.yml)$'; then
             echo "rust_changed=true" >> "$GITHUB_OUTPUT"
             echo "scope_reason=src-tauri or ci.yml changed" >> "$GITHUB_OUTPUT"
           else
