@@ -153,6 +153,25 @@ export function buildRecordLogView(logs: DeployLogItem[], filterMode: LogFilterM
 /** 诊断报告标题（定位按钮据此查找报告所在行） */
 export const DIAGNOSTIC_BANNER_TITLE = '雨燕构建未通过诊断报告 (BUILD DIAGNOSTIC)';
 
+/** 发布阶段标识到中文展示文案的映射（其余 stage 原样展示） */
+const DIAGNOSTIC_STAGE_LABELS: Record<string, string> = {
+  upload: '上传产物',
+  nginx: 'Nginx 校验',
+  reload: '重载 Nginx',
+  cleanup: '收尾清理',
+};
+
+/**
+ * 格式化诊断报告中的拦截阶段展示文案。
+ * @param stage 诊断阶段标识
+ * @returns 展示文案
+ */
+function formatDiagnosticStage(stage?: string): string {
+  const key = String(stage || '').trim();
+  if (!key) return '构建执行';
+  return DIAGNOSTIC_STAGE_LABELS[key] || key;
+}
+
 /**
  * 格式化退出码 / 退出信号。
  * @param exitCode 退出码或信号名
@@ -175,7 +194,7 @@ export function formatEditorDiagnosticBanner(summary: DeployErrorSummary): strin
     line,
     `[ERROR] 🚨 ${DIAGNOSTIC_BANNER_TITLE}`,
     line,
-    `[ERROR] 拦截阶段: ${summary.stage || '构建执行'}`,
+    `[ERROR] 拦截阶段: ${formatDiagnosticStage(summary.stage)}`,
     `[ERROR] 错误类型: ${summary.category || '构建异常'}${summary.title ? ` - ${summary.title}` : ''}`,
   ];
 

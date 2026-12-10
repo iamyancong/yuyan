@@ -331,9 +331,11 @@ function extractCommandContext(lines, regionStart, summaryIndex) {
     const end = summaryIndex >= 0 ? summaryIndex : lines.length;
     let exitCode;
     let failedIndex = 0;
+    let failedLabel = '';
     if (summaryIndex >= 0) {
         const head = lines[summaryIndex].clean.match(YUYAN_FAIL_RE);
         if (head) {
+            failedLabel = head[1].trim();
             const code = head[2];
             if (head[3])
                 exitCode = head[3];
@@ -384,7 +386,7 @@ function extractCommandContext(lines, regionStart, summaryIndex) {
 
     const failedCommand = echoCommand || execCommand;
     const { steps, separators } = splitCommandSteps(failedCommand);
-    return { failedCommand, steps, separators, exitCode };
+    return { failedCommand, failedLabel, steps, separators, exitCode };
 }
 
 // ─── 行判定 ───
@@ -1168,11 +1170,145 @@ function tailExcerpt(lines, region) {
 }
 
 /**
+ * 失败段前若干行原始输出（汇总正文兜底时优先展示头部关键报错，避免被长帮助文本挤掉）。
+ * @param lines 展平行
+ * @param region 段落范围
+ */
+function headExcerpt(lines, region) {
+    const head = [];
+    for (let i = region.start; i < region.end && head.length < 10; i++) {
+        const { clean, raw } = lines[i];
+        if (!clean || SCRIPT_ECHO_RE.test(clean))
+            continue;
+        head.push(raw);
+    }
+    return head.join('\n');
+}
+
+/** 已知发布阶段兜底诊断元数据 */
+const DEPLOY_STAGE_META = {
+    upload: {
+        category: '上传产物失败',
+        defaultLabel: '上传产物',
+        suggestion: '上传或打包阶段执行失败，请查看上方日志中的 tar 输出与具体报错，检查本地/远端 tar 兼容性、磁盘空间及部署目录权限。',
+    },
+    nginx: {
+        category: 'Nginx 校验失败',
+        defaultLabel: 'Nginx 校验',
+        suggestion: 'Nginx 配置校验执行失败，请查看上方日志中的校验输出，检查站点配置语法、路径与证书配置。',
+    },
+    reload: {
+        category: '重载 Nginx 失败',
+        defaultLabel: '重载 Nginx',
+        suggestion: '重载 Nginx 执行失败，请查看上方日志并检查目标服务器 Nginx 运行状态与执行权限。',
+    },
+    cleanup: {
+        category: '收尾清理失败',
+        defaultLabel: '收尾清理',
+        suggestion: '发布清理/暂存阶段执行失败，请查看上方日志并检查目标服务器目录权限与磁盘状态。',
+    },
+};
+
+/** 可向前回溯识别的发布阶段集合（跳过 cleanup：上传前暂存与失败恢复都会写 cleanup 日志，不能作为失败阶段依据） */
+const BACKTRACK_DEPLOY_STAGES = new Set(['upload', 'nginx', 'reload']);
+
+/** 已知构建前置/构建阶段集合（回溯阶段时遇此即停止，避免把构建失败误判成更早的发布日志） */
+const NON_DEPLOY_STAGES = new Set(['validate', 'clone', 'install', 'build', 'waiting-build-slot', 'extract-artifact']);
+
+/**
+ * 按失败命令标签识别发布阶段（如「本地打包发布产物」「远端解压发布产物」「Nginx 校验」「重载 Nginx」）。
+ * @param failedLabel YUYAN_FAIL_RE 第 1 组提取的命令标签
+ * @returns 命中的发布阶段名；未命中返回空字符串
+ */
+function resolveDeployStageByLabel(failedLabel) {
+    const label = String(failedLabel || '').trim();
+    if (!label)
+        return '';
+    if (/打包发布产物|解压发布产物|上传/.test(label))
+        return 'upload';
+    if (/Nginx\s*(?:配置)?校验/i.test(label))
+        return 'nginx';
+    if (/重载/.test(label))
+        return 'reload';
+    return '';
+}
+
+/**
+ * 按三层优先级判定失败汇总行所属的发布阶段：
+ * 1) 汇总行自身 stage 若属于 DEPLOY_STAGE_META（upload / nginx / reload / cleanup）则权威采用；
+ * 2) 否则按失败命令标签（failedLabel）匹配 upload / nginx / reload；
+ * 3) 否则向前回溯最近一个非空阶段，仅认 upload / nginx / reload（跳过 error 与 cleanup），遇构建阶段立即停止。
+ * @param lines 展平行
+ * @param summaryIndex 失败汇总首行下标
+ * @param failedLabel 失败命令标签
+ * @returns 命中的发布阶段名；不属于发布阶段返回空字符串
+ */
+function resolveDeployStageForSummary(lines, summaryIndex, failedLabel = '') {
+    if (summaryIndex < 0)
+        return '';
+    const summaryStage = lines[summaryIndex]?.stage || '';
+    if (Object.prototype.hasOwnProperty.call(DEPLOY_STAGE_META, summaryStage))
+        return summaryStage;
+
+    const labelStage = resolveDeployStageByLabel(failedLabel);
+    if (labelStage)
+        return labelStage;
+
+    for (let i = summaryIndex - 1; i >= 0; i--) {
+        const stage = lines[i].stage;
+        if (!stage || stage === 'error' || stage === 'cleanup')
+            continue;
+        if (BACKTRACK_DEPLOY_STAGES.has(stage))
+            return stage;
+        if (NON_DEPLOY_STAGES.has(stage))
+            return '';
+    }
+    return '';
+}
+
+/**
+ * 格式化退出码或信号后缀文案。
+ * @param exitCode 退出码或信号名
+ * @returns 括号后缀，无退出码时返回空字符串
+ */
+function formatExitCodeSuffix(exitCode) {
+    if (exitCode === undefined || exitCode === null || exitCode === '')
+        return '';
+    if (typeof exitCode === 'number' || /^-?\d+$/.test(String(exitCode)))
+        return `（退出码 ${exitCode}）`;
+    return `（信号 ${exitCode}）`;
+}
+
+/**
  * 只有退出码 / 信号时的兜底诊断。
  * @param exitCode 退出码或信号
  * @param hasOutput 失败段是否有输出
+ * @param context 可选发布阶段上下文（deployStage、failedLabel）
  */
-function classifyExitCode(exitCode, hasOutput) {
+function classifyExitCode(exitCode, hasOutput, context = {}) {
+    const deployStage = context.deployStage || '';
+    const deployMeta = deployStage ? DEPLOY_STAGE_META[deployStage] : null;
+    if (deployMeta) {
+        const label = context.failedLabel || deployMeta.defaultLabel;
+        const codeSuffix = formatExitCodeSuffix(exitCode);
+        const outputHint = hasOutput ? '没有从输出中识别出具体原因，请查看下方原始输出与上方完整日志。' : '命令没有输出任何报错信息。';
+        let extraHint = '';
+        if (exitCode === 137 || exitCode === 'SIGKILL')
+            extraHint = '退出码 137 / SIGKILL 表示进程被系统强制终止（常见于内存不足或外部中断）。';
+        else if (exitCode === 143 || exitCode === 'SIGTERM')
+            extraHint = '退出码 143 / SIGTERM 表示进程收到终止信号（常见于发布超时或手动停止）。';
+        else if (exitCode === 127)
+            extraHint = '退出码 127 表示找不到要执行的命令，请确认相关系统工具（如 tar / nginx）已安装并在 PATH 中。';
+        else if (exitCode === 126)
+            extraHint = '退出码 126 表示目标命令存在但缺少执行权限。';
+        return {
+            category: deployMeta.category,
+            title: `${label} 执行失败${codeSuffix}`,
+            suggestion: [outputHint, extraHint, deployMeta.suggestion].filter(Boolean).join('\n'),
+            stage: deployStage,
+        };
+    }
+
     const outputHint = hasOutput ? '没有从输出中识别出具体原因，请查看下方原始输出与上方完整日志。' : '命令没有输出任何报错信息。';
     if (exitCode === 137 || exitCode === 'SIGKILL') {
         return {
@@ -1282,6 +1418,7 @@ export function diagnoseBuildFailure(logs = [], options = {}) {
     let excerpt = '';
     let omitted = 0;
     let otherErrorCount = 0;
+    let isDeployStageFallback = false;
     if (primary) {
         ({ excerpt, omitted } = extractExcerpt(lines, excerptRegion, primaryIndex));
         const primaryKey = `${primary.category}|${primary.violation || primary.title}`;
@@ -1303,7 +1440,9 @@ export function diagnoseBuildFailure(logs = [], options = {}) {
         const failed = summaryIndex >= 0 || options.record?.status === 'failed';
         if (!failed)
             return null;
-        const hasOutput = regionIndexes.some((i) => lines[i].clean && !isNoiseLine(lines[i].clean));
+        const hasRegionOutput = regionIndexes.some((i) => lines[i].clean && !isNoiseLine(lines[i].clean));
+        const hasSummaryBodyOutput = summaryBodyIndexes.some((i) => lines[i].clean && !isNoiseLine(lines[i].clean));
+        const hasOutput = hasRegionOutput || hasSummaryBodyOutput;
         if (summaryIndex < 0) {
             // 不是命令执行失败（如上传 / SSH 阶段失败），沿用旧兜底：附最后 5 条日志
             return {
@@ -1315,11 +1454,24 @@ export function diagnoseBuildFailure(logs = [], options = {}) {
                 lineIndex: lines.length,
             };
         }
-        primary = classifyExitCode(ctx.exitCode, hasOutput);
-        excerpt = hasOutput ? tailExcerpt(lines, region) : '';
+        const deployStage = resolveDeployStageForSummary(lines, summaryIndex, ctx.failedLabel);
+        isDeployStageFallback = Boolean(deployStage);
+        primary = classifyExitCode(ctx.exitCode, hasOutput, {
+            deployStage,
+            failedLabel: ctx.failedLabel,
+        });
+        if (hasRegionOutput) {
+            excerpt = tailExcerpt(lines, region);
+        }
+        else if (hasSummaryBodyOutput) {
+            excerpt = headExcerpt(lines, { start: summaryIndex + 1, end: summaryIndex + 1 + summaryBodyIndexes.length });
+        }
+        else {
+            excerpt = '';
+        }
     }
 
-    const stepInfo = inferFailedStep(lines, region, ctx, primaryIndex, primary);
+    const stepInfo = isDeployStageFallback ? {} : inferFailedStep(lines, region, ctx, primaryIndex, primary);
     const summary = {
         stage: primary.stage,
         category: primary.category,
@@ -1337,7 +1489,7 @@ export function diagnoseBuildFailure(logs = [], options = {}) {
     }
     if (omitted)
         summary.excerptOmittedLines = omitted;
-    if (ctx.failedCommand)
+    if (!isDeployStageFallback && ctx.failedCommand)
         summary.failedCommand = ctx.failedCommand;
     if (stepInfo.failedStep && ctx.steps.length > 1)
         summary.failedStep = stepInfo.failedStep;

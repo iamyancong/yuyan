@@ -591,3 +591,108 @@ test('路径裁剪：默认数据目录 .yuyan-deploy 与自定义 DEPLOY_DATA_D
   assert.equal(toRepoRelativePath('/srv/cache/workspaces/7/repo-old/a.ts'), '/srv/cache/workspaces/7/repo-old/a.ts');
   assert.equal(toRepoRelativePath('/usr/lib/node_modules/npm/index.js'), '/usr/lib/node_modules/npm/index.js');
 });
+
+test('发布阶段归因：真实事故顺序（含 cleanup 暂存行）、汇总行 stage 权威、命令标签判定、跳过 cleanup 回溯与构建失败回归', () => {
+  const tarUsage = [
+    'tar: unrecognized option: null',
+    'BusyBox v1.35.0 (2022-01-17 19:57:02 CET) multi-call binary.',
+    '',
+    'Usage: tar c|x|t [-ZzJjahmvokO] [-f TARFILE] [-C DIR] [-T FILE] [-X FILE] [LONGOPT]... [FILE]...',
+    '',
+    'Create, extract, or list files from a tar file',
+  ].join('\n');
+
+  // 1. 真实事故日志顺序：备份已完成(upload) → 暂存旧版本条目(cleanup) → 本地打包发布产物失败(stage='error')
+  //    不能因为中间有 cleanup 暂存日志就误判成「收尾清理失败」
+  const realIncidentLogs: DeployLogItem[] = [
+    { level: 'info', message: '操作人 ryan 发起发布', stage: 'validate', timestamp: TS },
+    { level: 'info', message: '执行构建产物 1/1：pnpm build', stage: 'build', timestamp: TS },
+    { level: 'info', message: '✓ built in 12.3s', stage: 'build', source: 'tool', timestamp: TS },
+    { level: 'info', message: '备份已完成', stage: 'upload', timestamp: TS },
+    { level: 'info', message: '旧版本条目已安全移入暂存区（.yuyan-retiring-20261210）', stage: 'cleanup', timestamp: TS },
+    { level: 'error', message: `本地打包发布产物 执行失败，退出码 1\n${tarUsage}`, stage: 'error', timestamp: TS },
+  ];
+  const realIncidentSummary = diagnose(realIncidentLogs);
+  assert.ok(realIncidentSummary);
+  assert.equal(realIncidentSummary.stage, 'upload');
+  assert.equal(realIncidentSummary.category, '上传产物失败');
+  assert.equal(realIncidentSummary.title, '本地打包发布产物 执行失败（退出码 1）');
+  assert.ok(!realIncidentSummary.title.includes('构建命令异常退出'), '上传阶段失败不得误报构建命令异常退出');
+  assert.match(realIncidentSummary.suggestion!, /tar 输出/);
+  assert.match(realIncidentSummary.suggestion!, /tar 兼容性/);
+  assert.match(realIncidentSummary.excerpt!, /tar: unrecognized option: null/);
+  assert.equal(realIncidentSummary.failedCommand, undefined, '上传阶段失败不应把已成功的构建命令误关联为失败命令');
+  const uploadBanner = formatEditorDiagnosticBanner(realIncidentSummary);
+  assert.ok(uploadBanner.includes('[ERROR] 拦截阶段: 上传产物'));
+  assert.ok(!uploadBanner.includes('构建命令异常退出'));
+
+  // 2. 路径 a：汇总行自身的 stage 直接属于 DEPLOY_STAGE_META 时权威采用（即使前面是 build / cleanup 且标签无关键字）
+  const summaryStageUpload = diagnose([
+    { level: 'info', message: '✓ built in 5.0s', stage: 'build', source: 'tool', timestamp: TS },
+    { level: 'info', message: '旧版本条目已安全移入暂存区', stage: 'cleanup', timestamp: TS },
+    { level: 'error', message: '远端同步步骤 执行失败，退出码 2\nremote command aborted', stage: 'upload', timestamp: TS },
+  ]);
+  assert.equal(summaryStageUpload?.stage, 'upload');
+  assert.equal(summaryStageUpload?.category, '上传产物失败');
+  assert.equal(summaryStageUpload?.title, '远端同步步骤 执行失败（退出码 2）');
+
+  const summaryStageCleanup = diagnose([
+    { level: 'info', message: '开始清理旧版本条目', stage: 'cleanup', timestamp: TS },
+    { level: 'error', message: '暂存旧版本条目 执行失败，退出码 1\nmv: cannot move directory', stage: 'cleanup', timestamp: TS },
+  ]);
+  assert.equal(summaryStageCleanup?.stage, 'cleanup');
+  assert.equal(summaryStageCleanup?.category, '收尾清理失败');
+  assert.ok(formatEditorDiagnosticBanner(summaryStageCleanup!).includes('[ERROR] 拦截阶段: 收尾清理'));
+
+  // 3. 路径 b：前序无发布阶段日志，汇总行 stage='error'，仅靠失败命令标签即可精准判定 upload / nginx / reload
+  const byLabelUpload = diagnose([
+    { level: 'info', message: '✓ built in 9.1s', stage: 'build', source: 'tool', timestamp: TS },
+    { level: 'error', message: `打包发布产物 执行失败，退出码 1\n${tarUsage}`, stage: 'error', timestamp: TS },
+  ]);
+  assert.equal(byLabelUpload?.stage, 'upload');
+  assert.equal(byLabelUpload?.category, '上传产物失败');
+
+  const byLabelExtract = diagnose([
+    { level: 'info', message: '✓ built in 9.1s', stage: 'build', source: 'tool', timestamp: TS },
+    { level: 'error', message: '远端解压发布产物执行失败，退出码 2\ntar: corrupted archive', stage: 'error', timestamp: TS },
+  ]);
+  assert.equal(byLabelExtract?.stage, 'upload');
+  assert.equal(byLabelExtract?.category, '上传产物失败');
+
+  const byLabelNginx = diagnose([
+    { level: 'error', message: 'Nginx 校验 执行失败，退出码 1\nnginx: [emerg] unexpected end of file', stage: 'error', timestamp: TS },
+  ]);
+  assert.equal(byLabelNginx?.stage, 'nginx');
+  assert.equal(byLabelNginx?.category, 'Nginx 校验失败');
+  assert.equal(byLabelNginx?.title, 'Nginx 校验 执行失败（退出码 1）');
+  assert.ok(formatEditorDiagnosticBanner(byLabelNginx!).includes('[ERROR] 拦截阶段: Nginx 校验'));
+
+  const byLabelReload = diagnose([
+    { level: 'error', message: '重载 Nginx 执行失败，退出码 1\nnginx: [error] invalid PID number', stage: 'error', timestamp: TS },
+  ]);
+  assert.equal(byLabelReload?.stage, 'reload');
+  assert.equal(byLabelReload?.category, '重载 Nginx 失败');
+  assert.ok(formatEditorDiagnosticBanner(byLabelReload!).includes('[ERROR] 拦截阶段: 重载 Nginx'));
+
+  // 4. 路径 c：汇总行 stage='error' 且标签无关键字时，向前回溯跳过 cleanup，命中更早的 upload
+  const backtrackSkipCleanup = diagnose([
+    { level: 'info', message: '备份已完成', stage: 'upload', timestamp: TS },
+    { level: 'info', message: '旧版本条目已安全移入暂存区（.yuyan-retiring-20261210）', stage: 'cleanup', timestamp: TS },
+    { level: 'error', message: '自定义部署步骤 执行失败，退出码 1\nsome unknown error', stage: 'error', timestamp: TS },
+  ]);
+  assert.equal(backtrackSkipCleanup?.stage, 'upload');
+  assert.equal(backtrackSkipCleanup?.category, '上传产物失败');
+
+  // 5. 回归断言：build 阶段未知原因退出保持原行为不变，其他 stage 在横幅中原样输出
+  const buildRegression = diagnose(buildFailureLogs({
+    code: 2,
+    stage: 'build',
+    before: [{ level: 'info', message: '已清理历史工作区', stage: 'cleanup', timestamp: TS }],
+    chunks: [{ out: 'custom step output without error keyword' }],
+  }));
+  assert.ok(buildRegression);
+  assert.equal(buildRegression.stage, 'build');
+  assert.equal(buildRegression.category, '执行失败');
+  assert.equal(buildRegression.title, '构建命令异常退出（退出码 2）');
+  assert.ok(formatEditorDiagnosticBanner(buildRegression).includes('[ERROR] 拦截阶段: build'));
+});

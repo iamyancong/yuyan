@@ -6167,7 +6167,10 @@ async function deployTargetInLease(targetId, payload, emit) {
       return stoppedRecord;
     }
 
-    logOperationFailure(log, error, 'error');
+    const failureLogStage = currentStage === 'upload' || currentStage === 'nginx' || currentStage === 'reload'
+      ? currentStage
+      : 'error';
+    logOperationFailure(log, error, failureLogStage);
     if (backupPath) {
       if (!backupCreated || deployRootRestored) {
         await effectiveWithSsh(server, async (conn) => {
