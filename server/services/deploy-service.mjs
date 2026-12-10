@@ -726,6 +726,12 @@ async function collectUploadableArtifactFiles(localDir, protectedSubDirs = []) {
 const UNSUPPORTED_TAR_OPTION_RE = /no-same-owner|no-overwrite-dir|unrecognized option|unknown option|illegal option|invalid option/i;
 
 /**
+ * 换行分隔 tar 清单不安全的路径段字符（反斜杠、双引号、单引号、换行/回车、段首尾空白）。
+ * GNU tar 非 verbatim 模式会对反斜杠/引号进行转义或引号解析，部分实现会裁剪行首尾空白。
+ */
+const UNSAFE_TAR_LIST_NAME_RE = /[\\"'\r\n]|^\s|\s$/;
+
+/**
  * 扫描本地产物目录，收集与 uploadDirectory 完全一致的目录、归档文件与延后发布根文件集合。
  * 仅包含普通目录与普通文件（不含符号链接、socket 等），跳过顶层受保护目录。
  * @param {string} localDir - 本地产物目录
@@ -733,6 +739,7 @@ const UNSUPPORTED_TAR_OPTION_RE = /no-same-owner|no-overwrite-dir|unrecognized o
  * @param {string[]} [options.excludeTopLevelNames=[]] - 跳过上传的顶层目录或文件名
  * @param {string[]} [options.deferRootFileNames=[]] - 延后发布的根目录文件名
  * @param {boolean} [options.rejectNewlineNames=true] - 是否在发现含换行/回车字符的路径时直接报错中止
+ * @param {boolean} [options.rejectUnsafeTarListNames=false] - 是否在发现不适合换行分隔 tar 清单的归档路径时抛出 ARCHIVE_UNSUPPORTED_FILENAME
  * @returns {Promise<{
  *   directories: string[],
  *   archiveFiles: string[],
@@ -750,9 +757,11 @@ export async function scanUploadableArtifact(localDir, options = {}) {
   )];
   const deferRootSet = new Set(deferRootList);
   const rejectNewlineNames = options.rejectNewlineNames !== false;
+  const rejectUnsafeTarListNames = Boolean(options.rejectUnsafeTarListNames);
 
   const directories = [];
   const archiveFiles = [];
+  const unsafeTarListPaths = [];
   const deferredFound = new Set();
   let totalBytes = 0;
 
@@ -771,17 +780,21 @@ export async function scanUploadableArtifact(localDir, options = {}) {
    * 递归扫描产物目录（不跟随符号链接）。
    * @param {string} currentDir - 当前目录
    * @param {boolean} rootLevel - 是否产物根目录
+   * @param {string[]} [parentParts=[]] - 原始父级路径段（保留真实文件名中的反斜杠等字符）
+   * @param {boolean} [hasUnsafeParent=false] - 父目录名是否含换行清单不安全字符
    */
-  const walk = async (currentDir, rootLevel) => {
+  const walk = async (currentDir, rootLevel, parentParts = [], hasUnsafeParent = false) => {
     const entries = await fs.readdir(currentDir, { withFileTypes: true });
     for (const entry of entries) {
       if (rootLevel && excludeTopLevelNames.has(entry.name)) continue;
       const entryPath = path.join(currentDir, entry.name);
       const relPath = path.relative(localDir, entryPath).replace(/\\/g, '/');
+      const entryParts = [...parentParts, entry.name];
+      const entryUnsafe = hasUnsafeParent || UNSAFE_TAR_LIST_NAME_RE.test(entry.name);
       if (entry.isDirectory()) {
         assertSafeEntryName(entry.name, relPath);
         directories.push(relPath);
-        await walk(entryPath, false);
+        await walk(entryPath, false, entryParts, entryUnsafe);
         continue;
       }
       if (!entry.isFile()) continue;
@@ -792,12 +805,24 @@ export async function scanUploadableArtifact(localDir, options = {}) {
       if (rootLevel && deferRootSet.has(entry.name)) {
         deferredFound.add(entry.name);
       } else {
+        if (entryUnsafe) {
+          unsafeTarListPaths.push(entryParts.join('/'));
+        }
         archiveFiles.push(relPath);
       }
     }
   };
 
   await walk(localDir, true);
+  if (rejectUnsafeTarListNames && unsafeTarListPaths.length > 0) {
+    unsafeTarListPaths.sort((a, b) => a.localeCompare(b));
+    const error = new Error(
+      `产物文件名包含换行 tar 清单不支持的特殊字符（反斜杠、引号、换行/回车或首尾空白）：${JSON.stringify(unsafeTarListPaths[0])}`
+    );
+    error.code = 'ARCHIVE_UNSUPPORTED_FILENAME';
+    throw error;
+  }
+
   directories.sort((a, b) => a.localeCompare(b));
   archiveFiles.sort((a, b) => a.localeCompare(b));
   const deferredFiles = deferRootList.filter((name) => deferredFound.has(name));
@@ -824,24 +849,35 @@ async function createArtifactArchive(artifactPath, archivePath, protectedSubDirs
   await fs.rm(archivePath, { force: true }).catch(() => {});
   const excludeArgs = buildLocalTarExcludeArgs(protectedSubDirs, deferredRootFileNames);
   await runLocalCommand(`tar -czf ${shellQuote(archivePath)} ${excludeArgs} -C ${shellQuote(artifactPath)} .`, {
-    label: '打包发布产物',
+    label: '本地打包发布产物',
     signal,
     env: { COPYFILE_DISABLE: '1' },
   });
 }
 
 /**
- * 按显式 NUL 分隔文件清单创建本地产物压缩包（同时兼容 GNU tar 与 macOS bsdtar）。
+ * 生成按换行分隔文件清单打包的本地 tar 命令（仅使用 GNU tar、BusyBox tar、bsdtar 共同支持的参数）。
  * @param {string} artifactPath - 本地产物目录
  * @param {string} archivePath - 压缩包输出路径
- * @param {string} fileListPath - NUL 分隔文件清单路径
+ * @param {string} fileListPath - 换行分隔文件清单路径（每行 `./相对路径`）
+ * @returns {string} tar 打包命令
+ */
+export function buildCreateArtifactArchiveFromListCommand(artifactPath, archivePath, fileListPath) {
+  return `tar -czf ${shellQuote(archivePath)} -C ${shellQuote(artifactPath)} -T ${shellQuote(fileListPath)}`;
+}
+
+/**
+ * 按显式换行分隔文件清单创建本地产物压缩包（同时兼容 GNU tar、BusyBox tar 与 macOS bsdtar）。
+ * @param {string} artifactPath - 本地产物目录
+ * @param {string} archivePath - 压缩包输出路径
+ * @param {string} fileListPath - 换行分隔文件清单路径
  * @param {AbortSignal} [signal] - 停止信号
  * @returns {Promise<void>}
  */
 async function createArtifactArchiveFromList(artifactPath, archivePath, fileListPath, signal) {
   await fs.rm(archivePath, { force: true }).catch(() => {});
   await runLocalCommand(
-    `tar -czf ${shellQuote(archivePath)} -C ${shellQuote(artifactPath)} --null -T ${shellQuote(fileListPath)}`,
+    buildCreateArtifactArchiveFromListCommand(artifactPath, archivePath, fileListPath),
     {
       label: '打包发布产物',
       signal,
@@ -966,7 +1002,7 @@ export async function extractRemoteArchive(conn, remoteArchivePath, remoteDir, o
   if (useSudo) {
     const primary = await execSsh(conn, `sudo -n tar --no-same-owner -xzf ${shellQuote(remoteArchivePath)} -C ${shellQuote(remoteDir)}`, {
       allowFailure: true,
-      label: '解压发布产物',
+      label: '远端解压发布产物',
       signal,
     });
     if (primary.code === 0) return;
@@ -976,14 +1012,14 @@ export async function extractRemoteArchive(conn, remoteArchivePath, remoteDir, o
       log?.('warn', '远端 tar 不支持 --no-same-owner，已降级选项重试解压', 'upload');
       const fallback = await execSsh(conn, `sudo -n tar -xzf ${shellQuote(remoteArchivePath)} -C ${shellQuote(remoteDir)}`, {
         allowFailure: true,
-        label: '解压发布产物',
+        label: '远端解压发布产物',
         signal,
       });
       if (fallback.code === 0) return;
-      throw new Error(`解压发布产物执行失败，退出码 ${fallback.code}\n${fallback.stderr || fallback.stdout}`);
+      throw new Error(`远端解压发布产物执行失败，退出码 ${fallback.code}\n${fallback.stderr || fallback.stdout}`);
     }
 
-    throw new Error(`解压发布产物执行失败，退出码 ${primary.code}\n${primary.stderr || primary.stdout}`);
+    throw new Error(`远端解压发布产物执行失败，退出码 ${primary.code}\n${primary.stderr || primary.stdout}`);
   }
 
   const primaryCmd = buildRemoteShellCommand(
@@ -1032,17 +1068,23 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
   const archivePath = options.archivePath || path.join(os.tmpdir(), `yuyan-deploy-${releaseName}-${token}.tar.gz`);
   const localDirListPath = `${archivePath}.dirs.nul`;
   const localFileListPath = `${archivePath}.files.nul`;
+  const localTarListPath = `${archivePath}.files.lst`;
   const remoteTmpPrefix = `/tmp/yuyan-deploy-${releaseName}-${token}`;
   const remoteArchivePath = `${remoteTmpPrefix}.tar.gz`;
   const remoteDirListPath = `${remoteTmpPrefix}-dirs.nul`;
   const remoteFileListPath = `${remoteTmpPrefix}-files.nul`;
   const remoteTmpPaths = [];
-  const localTmpPaths = [archivePath, localDirListPath, localFileListPath];
+  const localTmpPaths = [archivePath, localDirListPath, localFileListPath, localTarListPath];
+
+  if (options.signal?.aborted) {
+    throw createDeployStoppedError(options.signal);
+  }
 
   const scan = await scanUploadableArtifact(artifactPath, {
     excludeTopLevelNames: protectedSubDirs,
     deferRootFileNames,
     rejectNewlineNames: !useSudo,
+    rejectUnsafeTarListNames: !useSudo,
   });
 
   if (options.signal?.aborted) {
@@ -1098,7 +1140,14 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
 
   try {
     if (useSudo) {
-      await createArtifactArchive(artifactPath, archivePath, protectedSubDirs, options.signal, deferRootFileNames);
+      try {
+        await createArtifactArchive(artifactPath, archivePath, protectedSubDirs, options.signal, deferRootFileNames);
+      } catch (error) {
+        if (isUploadNonFallbackError(error, options.signal)) throw error;
+        const msg = String(error?.message || error || '');
+        if (msg.includes('本地打包')) throw error;
+        throw new Error(`本地打包发布产物失败：${msg}`, { cause: error });
+      }
       archiveBytes = (await fs.stat(archivePath).catch(() => null))?.size || 0;
       options.log?.('info', `已打包发布产物：${scan.fileCount} 个文件`, 'upload');
 
@@ -1110,11 +1159,18 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
       });
       options.log?.('info', `产物包已上传到临时目录：${remoteArchivePath}`, 'upload');
 
-      await extractRemoteArchive(conn, remoteArchivePath, remoteDir, {
-        useSudo: true,
-        signal: options.signal,
-        log: options.log,
-      });
+      try {
+        await extractRemoteArchive(conn, remoteArchivePath, remoteDir, {
+          useSudo: true,
+          signal: options.signal,
+          log: options.log,
+        });
+      } catch (error) {
+        if (isUploadNonFallbackError(error, options.signal)) throw error;
+        const msg = String(error?.message || error || '');
+        if (msg.includes('远端解压')) throw error;
+        throw new Error(`远端解压发布产物失败：${msg}`, { cause: error });
+      }
 
       for (const fileName of deferRootFileNames) {
         const localEntryPath = path.join(artifactPath, fileName);
@@ -1134,8 +1190,13 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
         options.log?.('info', `已最后发布入口文件：${fileName}`, 'upload');
       }
     } else {
+      // 远端 chmod 使用的 NUL 分隔文件清单（xargs -0）保持不变
       const fileListPayload = `${scan.archiveFiles.map((file) => `./${file}`).join('\0')}\0`;
       await fs.writeFile(localFileListPath, fileListPayload);
+
+      // 本地 tar -T 使用的换行分隔文件清单（兼容 GNU tar / BusyBox tar / bsdtar）
+      const tarListPayload = `${scan.archiveFiles.map((file) => `./${file}`).join('\n')}\n`;
+      await fs.writeFile(localTarListPath, tarListPayload);
 
       let activeRemoteDirListPath = '';
       if (scan.directories.length > 0) {
@@ -1144,7 +1205,7 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
         activeRemoteDirListPath = remoteDirListPath;
       }
 
-      await createArtifactArchiveFromList(artifactPath, archivePath, localFileListPath, options.signal);
+      await createArtifactArchiveFromList(artifactPath, archivePath, localTarListPath, options.signal);
       archiveBytes = (await fs.stat(archivePath).catch(() => null))?.size || 0;
       options.log?.('info', `已打包发布产物：${scan.fileCount} 个文件`, 'upload');
 
@@ -1208,6 +1269,83 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
 }
 
 /**
+ * 判断上传阶段异常是否属于停止、取消或租约丢失（必须原样抛出，不得触发逐文件回退）。
+ * @param {unknown} error - 捕获到的异常
+ * @param {AbortSignal} [signal] - 发布停止信号
+ * @returns {boolean} 是否禁止回退
+ */
+function isUploadNonFallbackError(error, signal) {
+  if (signal?.aborted) return true;
+  if (isDeployStoppedError(error)) return true;
+  const code = error?.code;
+  return error?.name === 'AbortError'
+    || code === 'ERR_CANCELED'
+    || code === 'deploy_lease_lost'
+    || code === 'DEPLOY_STOPPED';
+}
+
+/**
+ * 格式化打包上传失败后的回退原因摘要（保留首段含 tar stderr，并截断至合理长度）。
+ * @param {unknown} error - 打包上传异常
+ * @param {number} [maxLength=600] - 最大长度
+ * @returns {string} 精简原因文本
+ */
+function formatArchiveFallbackReason(error, maxLength = 600) {
+  const raw = stripAnsi(String(error?.message || error || '未知错误'))
+    .replace(/\r\n/g, '\n')
+    .trim();
+  if (!raw) return '未知错误';
+  return raw.length > maxLength ? `${raw.slice(0, maxLength).trimEnd()}…` : raw;
+}
+
+/**
+ * 通过 SFTP 逐文件上传前端产物（远端缺少 tar 或打包上传失败时的统一回退实现）。
+ * 保持排除受保护顶层目录、延后发布入口文件（如 index.html）的原有语义。
+ * @param {Object} conn - SSH 连接
+ * @param {string} artifactPath - 本地产物目录
+ * @param {string} remoteDir - 远程部署目录
+ * @param {Object} [options={}] - 上传选项
+ * @param {string[]} [options.protectedSubDirs=[]] - 受保护的顶层目录
+ * @param {string[]} [options.deferRootFileNames=['index.html']] - 延后发布的根目录文件名
+ * @param {AbortSignal} [options.signal] - 停止信号
+ * @param {(level: string, message: string, stage?: string) => void} [options.log] - 日志回调
+ * @returns {Promise<{ fileCount: number, totalBytes: number, archiveBytes: number, mode: 'sftpFallback' }>} 上传结果
+ */
+async function uploadFrontendArtifactViaSftpFallback(conn, artifactPath, remoteDir, options = {}) {
+  const {
+    protectedSubDirs = [],
+    deferRootFileNames = ['index.html'],
+    signal,
+    log,
+  } = options;
+  let uploaded = 0;
+  let totalBytes = 0;
+  await uploadDirectory(
+    conn,
+    artifactPath,
+    remoteDir,
+    ({ remotePath, size }) => {
+      uploaded += 1;
+      if (Number.isFinite(size) && size >= 0) totalBytes += size;
+      if (uploaded <= 5 || uploaded % 30 === 0) {
+        log?.('info', `已上传：${remotePath}`, 'upload');
+      }
+    },
+    {
+      excludeTopLevelNames: protectedSubDirs,
+      deferRootFileNames,
+      signal,
+    }
+  );
+  return {
+    fileCount: uploaded,
+    totalBytes,
+    archiveBytes: 0,
+    mode: 'sftpFallback',
+  };
+}
+
+/**
  * 探测远端服务器是否可执行 tar（非取消/租约异常时不抛错）。
  * @param {Object} conn - SSH 连接
  * @param {{ useSudo?: boolean, signal?: AbortSignal }} [options={}] - 探测选项
@@ -1227,7 +1365,7 @@ export async function probeRemoteTarAvailable(conn, options = {}) {
     const output = `${result.stderr || ''}${result.stdout || ''}`.trim();
     return { available: result.code === 0, output };
   } catch (error) {
-    if (error?.name === 'AbortError' || error?.code === 'ERR_CANCELED' || error?.code === 'deploy_lease_lost') {
+    if (isUploadNonFallbackError(error, signal)) {
       throw error;
     }
     return { available: false, output: error?.message || String(error) };
@@ -1235,7 +1373,8 @@ export async function probeRemoteTarAvailable(conn, options = {}) {
 }
 
 /**
- * 统一调度前端产物上传：sudoTar 走 sudo 打包上传；sftp（用户可写）优先走非 sudo 打包上传，远端无 tar 时自动回退逐文件上传。
+ * 统一调度前端产物上传：sudoTar 走 sudo 打包上传；sftp（用户可写）优先走非 sudo 打包上传，
+ * 远端无 tar 或打包上传环节发生非停止/取消/租约异常时自动回退逐文件上传。
  * @param {Object} conn - SSH 连接
  * @param {string} artifactPath - 本地产物目录
  * @param {string} remoteDir - 远程部署目录
@@ -1275,44 +1414,38 @@ export async function uploadFrontendArtifact(conn, artifactPath, remoteDir, opti
 
   const tarProbe = await probeRemoteTarAvailable(conn, { useSudo: false, signal });
   if (tarProbe.available) {
-    const result = await uploadDirectoryAsArchive(conn, artifactPath, remoteDir, {
-      useSudo: false,
-      archivePath,
-      releaseName,
-      protectedSubDirs,
-      deferRootFileNames,
-      signal,
-      log,
-    });
-    return { ...result, mode: 'archive' };
+    try {
+      const result = await uploadDirectoryAsArchive(conn, artifactPath, remoteDir, {
+        useSudo: false,
+        archivePath,
+        releaseName,
+        protectedSubDirs,
+        deferRootFileNames,
+        signal,
+        log,
+      });
+      return { ...result, mode: 'archive' };
+    } catch (archiveError) {
+      if (isUploadNonFallbackError(archiveError, signal)) {
+        throw archiveError;
+      }
+      log?.('warn', `打包上传失败，已回退逐文件上传：${formatArchiveFallbackReason(archiveError)}`, 'upload');
+      return uploadFrontendArtifactViaSftpFallback(conn, artifactPath, remoteDir, {
+        protectedSubDirs,
+        deferRootFileNames,
+        signal,
+        log,
+      });
+    }
   }
 
   log?.('warn', '远端缺少 tar，回退逐文件上传', 'upload');
-  let uploaded = 0;
-  let totalBytes = 0;
-  await uploadDirectory(
-    conn,
-    artifactPath,
-    remoteDir,
-    ({ remotePath, size }) => {
-      uploaded += 1;
-      if (Number.isFinite(size) && size >= 0) totalBytes += size;
-      if (uploaded <= 5 || uploaded % 30 === 0) {
-        log?.('info', `已上传：${remotePath}`, 'upload');
-      }
-    },
-    {
-      excludeTopLevelNames: protectedSubDirs,
-      deferRootFileNames,
-      signal,
-    }
-  );
-  return {
-    fileCount: uploaded,
-    totalBytes,
-    archiveBytes: 0,
-    mode: 'sftpFallback',
-  };
+  return uploadFrontendArtifactViaSftpFallback(conn, artifactPath, remoteDir, {
+    protectedSubDirs,
+    deferRootFileNames,
+    signal,
+    log,
+  });
 }
 
 /**
