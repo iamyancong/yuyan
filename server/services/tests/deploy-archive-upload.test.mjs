@@ -1325,6 +1325,14 @@ test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实
     return;
   }
 
+  // Ubuntu 等发行版自带的 BusyBox 可能未启用 FEATURE_TAR_FROM（不支持 -T 清单参数），提前探测避免误报
+  const tarHelp = spawnSync(busyboxBin, ['tar', '--help'], { encoding: 'utf8' });
+  const tarHelpText = `${tarHelp.stdout || ''}\n${tarHelp.stderr || ''}`;
+  if (!/(?:^|\s)-T(?:\s|,|$)/m.test(tarHelpText)) {
+    t.skip('当前宿主机的 BusyBox tar 未启用 -T 参数（FEATURE_TAR_FROM），跳过真实 BusyBox -T 打包集成测试');
+    return;
+  }
+
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-busybox-e2e-'));
   t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
 

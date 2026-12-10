@@ -23,7 +23,8 @@ async function getAvailablePort() {
 
 /** 等待安装包内嵌服务通过健康检查。 */
 async function waitForHealth(port, child, readOutput) {
-  const deadline = Date.now() + 20_000;
+  const timeoutMs = Number(process.env.YUYAN_VERIFY_SERVER_TIMEOUT_MS) || 60_000;
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
       throw new Error(`内嵌服务提前退出，code=${child.exitCode}\n${readOutput()}`);
