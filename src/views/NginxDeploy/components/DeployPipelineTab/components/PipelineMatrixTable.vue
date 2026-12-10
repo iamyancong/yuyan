@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import {
+  CheckCircleOutlined,
   CloudSyncOutlined,
+  DownOutlined,
   EyeInvisibleOutlined,
   LinkOutlined,
   PlusOutlined,
   SearchOutlined,
+  StopOutlined,
   SwapOutlined,
+  SyncOutlined,
   UndoOutlined,
 } from '@ant-design/icons-vue';
 import message from 'ant-design-vue/es/message';
@@ -19,12 +23,21 @@ import {
 import { useTableHeight } from '@yss-ui/hooks';
 import type { DeployTarget } from '@/api/deploy';
 import type {
+  AutoSyncOverrideValue,
   DeployPipelineMatrix,
   DeployPipelineOverridePayload,
   PipelineMatrixRow,
   PipelineRowDiffStatus,
   PromotionSyncMode,
 } from '@/api/deployPipeline';
+import {
+  AUTO_SYNC_OVERRIDE_OPTIONS,
+  areSelectedKeysEqual,
+  describeRowAutoSync,
+  getAutoSyncOverrideLabel,
+  normalizeAutoSyncOverride,
+  resolveBatchAutoSyncReason,
+} from '@/views/DeployPipeline/hooks/pipelineAutoSyncPolicy';
 import {
   countPendingPromotionApps,
   getPromotionSyncModeLabel,
@@ -60,22 +73,36 @@ const props = defineProps<{
   readonly?: boolean;
   /** 中心服务不可用：写操作置灰并说明原因 */
   centralUnavailable?: boolean;
+  /** 批量设置自动同步请求进行中（防止重复提交） */
+  batchAutoSyncLoading?: boolean;
 }>();
 
+interface YTableExposedInstance {
+  getTableInstance?: () => {
+    getCheckboxRecords?: () => PipelineMatrixRow[];
+    clearCheckboxRow?: () => void | Promise<void>;
+    setCheckboxRow?: (rows: PipelineMatrixRow[], checked: boolean) => void | Promise<void>;
+  } | null;
+  clearSelection?: () => void;
+  setSelection?: (rowsOrKeys: unknown[]) => void;
+}
+
 const tableWrapRef = ref<HTMLElement>();
+const yTableRef = ref<YTableExposedInstance | null>(null);
 const { isReady: isTableHeightReady, tableHeight } = useTableHeight(
   computed(() => (props.fitContainer ? tableWrapRef.value : undefined)),
   { minHeight: 0 }
 );
 
 const emit = defineEmits<{
-  (e: 'update:filterPill', value: PipelineMatrixFilterPill): void;
-  (e: 'update:keyword', value: string): void;
-  (e: 'update:selectedSourceTargetIds', value: number[]): void;
-  (e: 'promoteRow', row: PipelineMatrixRow): void;
-  (e: 'openBatchPromote'): void;
-  (e: 'saveOverride', payload: DeployPipelineOverridePayload, tip?: string): void;
-  (e: 'deleteOverride', overrideId: number): void;
+  'update:filterPill': [value: PipelineMatrixFilterPill];
+  'update:keyword': [value: string];
+  'update:selectedSourceTargetIds': [value: number[]];
+  promoteRow: [row: PipelineMatrixRow];
+  openBatchPromote: [];
+  batchSetAutoSync: [value: AutoSyncOverrideValue];
+  saveOverride: [payload: DeployPipelineOverridePayload, tip?: string];
+  deleteOverride: [overrideId: number];
 }>();
 
 const fromEnvLabel = computed(() => props.matrix.activeTransition.fromEnvLabel);
@@ -110,6 +137,20 @@ const batchReason = computed(() =>
     selectedCount: props.selectedSourceTargetIds.length,
   })
 );
+/** 「批量设置」禁用原因：无权限 > 中心不可用 > 未勾选 */
+const batchAutoSyncReason = computed(() =>
+  resolveBatchAutoSyncReason({
+    readonly: props.readonly,
+    centralUnavailable: props.centralUnavailable,
+    selectedCount: props.selectedSourceTargetIds.length,
+  })
+);
+
+const handleBatchAutoSyncMenuClick = ({ key }: { key: string | number }) => {
+  if (batchAutoSyncReason.value || props.batchAutoSyncLoading) return;
+  const value = normalizeAutoSyncOverride(String(key));
+  emit('batchSetAutoSync', value);
+};
 
 const pendingCount = computed(() => countPendingPromotionApps(props.matrix.summary));
 const pills = computed<Array<{ key: PipelineMatrixFilterPill; label: string; count: number }>>(() => {
@@ -181,6 +222,7 @@ const confirmBindTarget = () => {
         toStageId: toStageId.value,
         targetId: null,
         syncMode: bindingRow.value.override?.syncMode || '',
+        autoSync: bindingRow.value.override?.autoSync ?? '',
         excluded: false,
         customRelativePath: '',
         customDeployRoot: cleanRoot,
@@ -201,6 +243,7 @@ const confirmBindTarget = () => {
       toStageId: toStageId.value,
       targetId: selectedCandidateId.value,
       syncMode: bindingRow.value.override?.syncMode || '',
+      autoSync: bindingRow.value.override?.autoSync ?? '',
       excluded: false,
       customDeployRoot: '',
     },
@@ -232,6 +275,7 @@ const confirmLinkSourceApp = () => {
       toStageId: toStageId.value,
       targetId: null,
       syncMode: '',
+      autoSync: '',
       excluded: false,
       customDeployRoot: cleanRoot,
     },
@@ -258,6 +302,7 @@ const toggleRowSyncMode = (row: PipelineMatrixRow) => {
       toStageId: toStageId.value,
       targetId: row.override?.targetId ?? null,
       syncMode: nextMode,
+      autoSync: row.override?.autoSync ?? '',
       excluded: false,
       customRelativePath: row.override?.customRelativePath || '',
       customDeployRoot: row.override?.customDeployRoot || '',
@@ -265,6 +310,31 @@ const toggleRowSyncMode = (row: PipelineMatrixRow) => {
     `已将该应用切换为「${getPromotionSyncModeLabel(nextMode)}」`
   );
 };
+
+const setRowAutoSync = (row: PipelineMatrixRow, nextAutoSync: AutoSyncOverrideValue) => {
+  emit(
+    'saveOverride',
+    {
+      sourceTargetId: row.sourceTarget.id,
+      toStageId: toStageId.value,
+      targetId: row.override?.targetId ?? null,
+      syncMode: row.override?.syncMode || '',
+      autoSync: nextAutoSync,
+      excluded: row.diffStatus === 'excluded',
+      customRelativePath: row.override?.customRelativePath || '',
+      customDeployRoot: row.override?.customDeployRoot || '',
+    },
+    `已将该应用自动同步设为「${getAutoSyncOverrideLabel(nextAutoSync)}」`
+  );
+};
+
+const resolveRowAutoSyncDisplay = (row: PipelineMatrixRow) =>
+  describeRowAutoSync({
+    syncMode: row.syncMode,
+    rowAutoSync: row.autoSync,
+    stageAutoSync: props.matrix.activeTransition.autoSync,
+    overrideAutoSync: row.override?.autoSync,
+  });
 
 const toggleRowExcluded = (row: PipelineMatrixRow) => {
   const nextExcluded = row.diffStatus !== 'excluded';
@@ -275,6 +345,7 @@ const toggleRowExcluded = (row: PipelineMatrixRow) => {
       toStageId: toStageId.value,
       targetId: row.override?.targetId ?? null,
       syncMode: row.override?.syncMode || '',
+      autoSync: row.override?.autoSync ?? '',
       excluded: nextExcluded,
       customRelativePath: row.override?.customRelativePath || '',
       customDeployRoot: row.override?.customDeployRoot || '',
@@ -283,10 +354,60 @@ const toggleRowExcluded = (row: PipelineMatrixRow) => {
   );
 };
 
+/** 受控选区回写防护：防止程序同步勾选状态时触发 selection-change 形成回环 */
+let isSyncingTableSelection = false;
+
+/** 将外部受控的 selectedSourceTargetIds 精确同步回 YTable / vxe-table 勾选态 */
+const syncSelectionToTable = async () => {
+  await nextTick();
+  const yTable = yTableRef.value;
+  if (!yTable) return;
+  const selectedSet = new Set(props.selectedSourceTargetIds || []);
+  const targetRows = (props.rows || []).filter(
+    (row) => selectedSet.has(row.sourceTarget.id) && isPipelineRowBatchSelectable(row)
+  );
+  const targetIds = targetRows.map((row) => row.sourceTarget.id);
+  const xTable = yTable.getTableInstance?.();
+
+  isSyncingTableSelection = true;
+  try {
+    if (xTable && typeof xTable.clearCheckboxRow === 'function' && typeof xTable.setCheckboxRow === 'function') {
+      const currentRecords =
+        typeof xTable.getCheckboxRecords === 'function' ? xTable.getCheckboxRecords() || [] : [];
+      const currentIds = currentRecords
+        .map((r) => r?.sourceTarget?.id)
+        .filter((id): id is number => typeof id === 'number');
+      if (!areSelectedKeysEqual(currentIds, targetIds)) {
+        await xTable.clearCheckboxRow();
+        if (targetRows.length > 0) {
+          await xTable.setCheckboxRow(targetRows, true);
+        }
+      }
+    } else if (targetRows.length === 0) {
+      yTable.clearSelection?.();
+    } else {
+      yTable.setSelection?.(targetRows);
+    }
+  } finally {
+    await nextTick();
+    isSyncingTableSelection = false;
+  }
+};
+
+watch(
+  [() => props.selectedSourceTargetIds, () => props.rows, () => yTableRef.value],
+  () => {
+    void syncSelectionToTable();
+  },
+  { deep: true, immediate: true, flush: 'post' }
+);
+
 const handleSelectionChange = (payload: YTableSelectionChangePayload<PipelineMatrixRow>) => {
+  if (isSyncingTableSelection) return;
   const ids = (payload?.selectedRows || [])
     .filter((row) => isPipelineRowBatchSelectable(row))
     .map((row) => row.sourceTarget.id);
+  if (areSelectedKeysEqual(ids, props.selectedSourceTargetIds)) return;
   emit('update:selectedSourceTargetIds', ids);
 };
 
@@ -328,6 +449,36 @@ const matrixRowActions = computed<RowActionButton[]>(() => [
     hideFn: ({ row }: { row: PipelineMatrixRow }) => row.diffStatus === 'excluded',
     disabledReasonFn: () => writeReason.value,
     clickFn: ({ row }: { row: PipelineMatrixRow }) => toggleRowSyncMode(row),
+  },
+  {
+    key: 'autoSyncInherit',
+    text: '自动同步：跟随流转边',
+    variant: 'menu',
+    icon: SyncOutlined,
+    hideFn: ({ row }: { row: PipelineMatrixRow }) => row.diffStatus === 'excluded',
+    disabledReasonFn: ({ row }: { row: PipelineMatrixRow }) =>
+      writeReason.value || (normalizeAutoSyncOverride(row.override?.autoSync) === '' ? '当前已是该设置' : ''),
+    clickFn: ({ row }: { row: PipelineMatrixRow }) => setRowAutoSync(row, ''),
+  },
+  {
+    key: 'autoSyncOn',
+    text: '自动同步：强制开启',
+    variant: 'menu',
+    icon: CheckCircleOutlined,
+    hideFn: ({ row }: { row: PipelineMatrixRow }) => row.diffStatus === 'excluded',
+    disabledReasonFn: ({ row }: { row: PipelineMatrixRow }) =>
+      writeReason.value || (normalizeAutoSyncOverride(row.override?.autoSync) === 'on' ? '当前已是该设置' : ''),
+    clickFn: ({ row }: { row: PipelineMatrixRow }) => setRowAutoSync(row, 'on'),
+  },
+  {
+    key: 'autoSyncOff',
+    text: '自动同步：强制关闭',
+    variant: 'menu',
+    icon: StopOutlined,
+    hideFn: ({ row }: { row: PipelineMatrixRow }) => row.diffStatus === 'excluded',
+    disabledReasonFn: ({ row }: { row: PipelineMatrixRow }) =>
+      writeReason.value || (normalizeAutoSyncOverride(row.override?.autoSync) === 'off' ? '当前已是该设置' : ''),
+    clickFn: ({ row }: { row: PipelineMatrixRow }) => setRowAutoSync(row, 'off'),
   },
   {
     key: 'exclude',
@@ -402,6 +553,37 @@ const matrixRowActions = computed<RowActionButton[]>(() => [
           纳管应用 ({{ linkableSourceTargets.length }})
         </YButton>
       </DisabledTip>
+      <DisabledTip :reason="batchAutoSyncReason" placement="bottom">
+        <a-dropdown
+          :trigger="['click']"
+          placement="bottomRight"
+          :disabled="Boolean(batchAutoSyncReason) || Boolean(batchAutoSyncLoading)"
+          overlay-class-name="pipeline-batch-auto-sync-overlay"
+        >
+          <YButton
+            :disabled="Boolean(batchAutoSyncReason) || Boolean(batchAutoSyncLoading)"
+            :loading="Boolean(batchAutoSyncLoading)"
+          >
+            <template #icon><SyncOutlined /></template>
+            批量设置{{ selectedSourceTargetIds.length ? ` (${selectedSourceTargetIds.length})` : '' }}
+            <DownOutlined style="font-size: 10px; margin-left: 4px" />
+          </YButton>
+          <template #overlay>
+            <a-menu class="pipeline-batch-auto-sync-menu" @click="handleBatchAutoSyncMenuClick">
+              <a-menu-item
+                v-for="opt in AUTO_SYNC_OVERRIDE_OPTIONS"
+                :key="opt.value || 'inherit'"
+                :disabled="Boolean(batchAutoSyncLoading)"
+              >
+                <div class="pipeline-batch-auto-sync-item">
+                  <div class="pipeline-batch-auto-sync-item__title">{{ opt.title }}</div>
+                  <div class="pipeline-batch-auto-sync-item__desc">{{ opt.description }}</div>
+                </div>
+              </a-menu-item>
+            </a-menu>
+          </template>
+        </a-dropdown>
+      </DisabledTip>
       <DisabledTip :reason="batchReason" placement="bottom">
         <YButton type="primary" :disabled="Boolean(batchReason)" @click="emit('openBatchPromote')">
           <template #icon><CloudSyncOutlined /></template>
@@ -414,6 +596,7 @@ const matrixRowActions = computed<RowActionButton[]>(() => [
   <div ref="tableWrapRef" class="pipeline-matrix-table-wrap" :class="{ 'is-fit-container': fitContainer }">
     <YTable
       v-if="!fitContainer || isTableHeightReady"
+      ref="yTableRef"
       :data="rows"
       :columns="columns"
       :loading="loading"
@@ -488,9 +671,27 @@ const matrixRowActions = computed<RowActionButton[]>(() => [
     </template>
 
     <template #syncMode="{ row }">
-      <a-tag :color="row.syncMode === 'rebuildCommit' ? 'orange' : 'geekblue'" :bordered="false">
-        {{ getPromotionSyncModeLabel(row.syncMode) }}
-      </a-tag>
+      <div class="pipeline-sync-mode-cell">
+        <a-tag
+          :color="row.syncMode === 'rebuildCommit' ? 'orange' : 'geekblue'"
+          :bordered="false"
+          class="pipeline-sync-mode-cell__tag"
+        >
+          <span class="pipeline-sync-mode-cell__label">{{ getPromotionSyncModeLabel(row.syncMode) }}</span>
+        </a-tag>
+        <a-tooltip
+          v-if="resolveRowAutoSyncDisplay(row).enabled"
+          :title="resolveRowAutoSyncDisplay(row).tooltip"
+        >
+          <a-tag
+            :color="resolveRowAutoSyncDisplay(row).isRebuildBlocked ? 'default' : 'success'"
+            :bordered="false"
+            class="pipeline-sync-mode-cell__tag pipeline-sync-mode-cell__auto-tag"
+          >
+            <span class="pipeline-sync-mode-cell__label">自动</span>
+          </a-tag>
+        </a-tooltip>
+      </div>
     </template>
 
       <template #diffStatus="{ row }">

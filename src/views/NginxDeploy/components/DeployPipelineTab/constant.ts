@@ -34,7 +34,7 @@ export function buildPipelineMatrixColumns(fromEnvLabel = 'SIT', toEnvLabel = 'U
     {
       field: 'syncMode',
       title: '同步方式',
-      width: 136,
+      width: 168,
       slots: { default: 'syncMode' },
     },
     {

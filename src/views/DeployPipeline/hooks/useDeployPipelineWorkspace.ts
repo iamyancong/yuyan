@@ -4,11 +4,19 @@
  * SSE 实时热刷新、@xyflow/vue 画布草稿编辑、资产拖拽建节点、激光连线校验与持久化，以及单应用/批量同步闭环。
  */
 
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, h, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { Modal } from 'ant-design-vue';
 import message from 'ant-design-vue/es/message';
 import { resolvePipelinePermissions } from '@/views/NginxDeploy/hooks/pipelinePermissionPolicy';
 import { interpolatePositions, type AutoLayoutOptions } from './pipelineAutoLayout';
+import {
+  areSelectedKeysEqual,
+  getAutoSyncOverrideLabel,
+  nextSelectionAfterBatch,
+  reconcileSelectedKeys,
+  summarizeBatchAutoSyncResult,
+} from './pipelineAutoSyncPolicy';
 import type { Connection } from '@xyflow/vue';
 import {
   listDeployServers,
@@ -18,6 +26,7 @@ import {
   type DeployTarget,
 } from '@/api/deploy';
 import {
+  batchSetDeployPipelineOverrideAutoSync,
   createDeployPipeline,
   deleteDeployPipeline,
   deleteDeployPipelineOverride,
@@ -25,6 +34,7 @@ import {
   listDeployPipelines,
   updateDeployPipeline,
   upsertDeployPipelineOverride,
+  type AutoSyncOverrideValue,
   type DeployPipeline,
   type DeployPipelineMatrix,
   type DeployPipelineOverridePayload,
@@ -45,6 +55,7 @@ import { useNginxDeployAuth } from '@/views/NginxDeploy/hooks/useNginxDeployAuth
 import {
   countPendingPromotionApps,
   filterPipelineMatrixRows,
+  isPipelineRowBatchSelectable,
   type PipelineMatrixFilterPill,
 } from '@/views/NginxDeploy/hooks/pipelineMatrixPolicy';
 import { usePromotionWorkbench } from '@/views/NginxDeploy/components/PromotionWorkbenchDrawer/hooks/usePromotionWorkbench';
@@ -94,6 +105,7 @@ export function useDeployPipelineWorkspace() {
   const assetsLoading = ref(false);
   const loadError = ref('');
   const saving = ref(false);
+  const batchAutoSyncLoading = ref(false);
 
   const servers = ref<DeployServer[]>([]);
   const allTargets = ref<DeployTarget[]>([]);
@@ -154,6 +166,18 @@ export function useDeployPipelineWorkspace() {
   const filteredMatrixRows = computed(() =>
     filterPipelineMatrixRows(matrix.value?.rows || [], filterPill.value, keyword.value)
   );
+
+  // 筛选条件、搜索词或矩阵数据刷新后，及时剔除已不可见或不可勾选的 ID，保证按钮上的「(N)」与表格勾选行严格一致
+  watch(filteredMatrixRows, (visibleRows) => {
+    if (!selectedSourceTargetIds.value.length) return;
+    const validIds = visibleRows
+      .filter((row) => isPipelineRowBatchSelectable(row))
+      .map((row) => row.sourceTarget.id);
+    const next = reconcileSelectedKeys(selectedSourceTargetIds.value, validIds);
+    if (!areSelectedKeysEqual(next, selectedSourceTargetIds.value)) {
+      selectedSourceTargetIds.value = next;
+    }
+  });
 
   /** 当前激活流转边的待同步总数 */
   const pendingCount = computed(() => countPendingPromotionApps(matrix.value?.summary));
@@ -224,6 +248,8 @@ export function useDeployPipelineWorkspace() {
       ...edge,
       data: {
         syncMode: edge.data?.syncMode || 'artifactSync',
+        autoSync: Boolean(edge.data?.autoSync),
+        autoSyncLastRun: edge.data?.autoSyncLastRun ?? null,
         toStageId: edge.data?.toStageId ?? null,
         fromEnvLabel: nodeMap.get(edge.source)?.data.envLabel || edge.data?.fromEnvLabel || '上游',
         toEnvLabel: nodeMap.get(edge.target)?.data.envLabel || edge.data?.toEnvLabel || '下游',
@@ -287,8 +313,12 @@ export function useDeployPipelineWorkspace() {
       );
       matrix.value = data;
       activeToStageId.value = data.activeTransition.toStageId;
-      const validIds = new Set(data.rows.filter((r) => r.canPromote).map((r) => r.sourceTarget.id));
-      selectedSourceTargetIds.value = selectedSourceTargetIds.value.filter((id) => validIds.has(id));
+      const validIds = new Set(
+        filterPipelineMatrixRows(data.rows, filterPill.value, keyword.value)
+          .filter((r) => isPipelineRowBatchSelectable(r))
+          .map((r) => r.sourceTarget.id)
+      );
+      selectedSourceTargetIds.value = reconcileSelectedKeys(selectedSourceTargetIds.value, validIds);
       if (!editable.value) {
         syncCanvasFromActivePipeline();
       }
@@ -838,6 +868,23 @@ export function useDeployPipelineWorkspace() {
     handleUpdateEdgeMode(edgeId, nextMode);
   };
 
+  /** 快捷切换连线自动同步开关（仅开启要求复用产物直推，任何模式下均允许关闭） */
+  const handleToggleEdgeAutoSync = (edgeId: string) => {
+    const target = edges.value.find((e) => e.id === edgeId);
+    if (!target) return;
+    const nextAutoSync = !target.data?.autoSync;
+    if (nextAutoSync && (target.data?.syncMode || 'artifactSync') === 'rebuildCommit') {
+      message.warning('自动同步仅支持复用产物直推');
+      return;
+    }
+    edges.value = edges.value.map((edge) =>
+      edge.id === edgeId
+        ? { ...edge, data: { ...(edge.data!), autoSync: nextAutoSync } }
+        : edge
+    );
+    isDirty.value = true;
+  };
+
   /** 断开连线 */
   const handleRemoveEdge = (edgeId: string) => {
     edges.value = edges.value.filter((e) => e.id !== edgeId);
@@ -1038,6 +1085,58 @@ export function useDeployPipelineWorkspace() {
       await refreshAll({ fitView: true });
     } catch (error) {
       message.error(getErrorMessage(error));
+    }
+  };
+
+  /** 批量设置已勾选应用的自动同步覆盖规则（防重复提交、支持部分失败保留失败勾选并自动刷新） */
+  const handleBatchSetAutoSync = async (autoSync: AutoSyncOverrideValue) => {
+    if (batchAutoSyncLoading.value) return;
+    const pid = activePipelineId.value;
+    const toStageId = matrix.value?.activeTransition?.toStageId;
+    if (!pid || !toStageId || !ensureWritable('override')) return;
+    const sourceTargetIds = [...selectedSourceTargetIds.value];
+    if (!sourceTargetIds.length) {
+      message.info('请先在下方矩阵勾选需要设置的应用');
+      return;
+    }
+
+    batchAutoSyncLoading.value = true;
+    try {
+      const result = await batchSetDeployPipelineOverrideAutoSync(pid, {
+        toStageId,
+        autoSync,
+        sourceTargetIds,
+      });
+      const label = getAutoSyncOverrideLabel(autoSync);
+      const summary = summarizeBatchAutoSyncResult(result, label);
+      if (summary.level === 'success') {
+        message.success(summary.message);
+        selectedSourceTargetIds.value = nextSelectionAfterBatch(result);
+      } else if (summary.level === 'warning') {
+        selectedSourceTargetIds.value = nextSelectionAfterBatch(result);
+        Modal.warning({
+          title: summary.message,
+          okText: '知道了',
+          content: h(
+            'div',
+            { style: 'max-height: 240px; overflow-y: auto; line-height: 1.6; font-size: 13px' },
+            summary.failedLines.map((line) => h('div', line))
+          ),
+        });
+      } else {
+        const detail = summary.failedLines.length ? `：${summary.failedLines.slice(0, 3).join('；')}` : '';
+        message.error(`${summary.message}${detail}`);
+      }
+    } catch (error) {
+      message.error(getErrorMessage(error));
+    } finally {
+      try {
+        await refreshAll({ silent: true });
+      } catch (refreshError) {
+        console.warn('[DeployPipeline] 批量设置自动同步后静默刷新失败:', refreshError);
+      } finally {
+        batchAutoSyncLoading.value = false;
+      }
     }
   };
 
@@ -1255,6 +1354,7 @@ export function useDeployPipelineWorkspace() {
     loadError,
     isAuthError,
     saving,
+    batchAutoSyncLoading,
     userName,
     servers,
     allTargets,
@@ -1307,6 +1407,7 @@ export function useDeployPipelineWorkspace() {
     handleRemoveNode,
     handleUpdateEdgeMode,
     handleToggleEdgeMode,
+    handleToggleEdgeAutoSync,
     handleRemoveEdge,
     handleSelectNode,
     handleSelectEdge,
@@ -1317,6 +1418,7 @@ export function useDeployPipelineWorkspace() {
     handleSaveDraft,
     handleDeleteActivePipeline,
     handleSaveOverride,
+    handleBatchSetAutoSync,
     handleDeleteOverride,
     handlePromoteRow,
     handleOpenBatchPromote,

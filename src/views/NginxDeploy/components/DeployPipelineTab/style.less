@@ -170,3 +170,64 @@
   color: var(--text-color-secondary);
   font-size: 12px;
 }
+
+@sync-mode-tag-height: 22px;
+
+.pipeline-sync-mode-cell {
+  --sync-mode-tag-h: @sync-mode-tag-height;
+
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  line-height: var(--sync-mode-tag-h);
+  vertical-align: middle;
+
+  :deep(.ant-tag) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    height: var(--sync-mode-tag-h);
+    margin: 0;
+    margin-inline-end: 0;
+    padding: 0 7px;
+    border: none;
+    line-height: var(--sync-mode-tag-h);
+    vertical-align: middle;
+  }
+}
+
+.pipeline-sync-mode-cell__auto-tag {
+  font-size: 11px;
+  padding-inline: 6px !important;
+}
+
+.pipeline-sync-mode-cell__label {
+  display: block;
+  height: var(--sync-mode-tag-h, @sync-mode-tag-height);
+  line-height: var(--sync-mode-tag-h, @sync-mode-tag-height);
+  margin: 0;
+}
+
+.pipeline-batch-auto-sync-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 280px;
+  padding: 2px 0;
+  white-space: normal;
+}
+
+.pipeline-batch-auto-sync-item__title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-color);
+}
+
+.pipeline-batch-auto-sync-item__desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-color-secondary);
+}

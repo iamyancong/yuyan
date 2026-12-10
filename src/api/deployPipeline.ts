@@ -20,6 +20,32 @@ import { CENTRAL_LIST_READ_TIMEOUT_MS } from '@/utils/centralReadRecovery';
 /** 晋级同步模式 */
 export type PromotionSyncMode = 'artifactSync' | 'rebuildCommit';
 
+/** 单应用自动同步覆盖三态（'' 跟随流转边 / 'on' 强制开启 / 'off' 强制关闭） */
+export type AutoSyncOverrideValue = '' | 'on' | 'off';
+
+/** 自动同步执行状态 */
+export type AutoSyncRunStatus =
+  | 'pending'
+  | 'running'
+  | 'retry_wait'
+  | 'success'
+  | 'failed'
+  | 'needs_confirmation'
+  | 'skipped'
+  | 'superseded'
+  | 'interrupted';
+
+/** 阶段最近一次自动同步摘要 */
+export interface StageAutoSyncLastRun {
+  status: AutoSyncRunStatus | string;
+  sourceRecordId: number;
+  batchId: string;
+  errorCode: string;
+  lastError: string;
+  attempts: number;
+  updatedAt: string;
+}
+
 /** 编排阶段应用发现作用域模式 */
 export type PipelineScopeMode = 'server' | 'root' | 'anchor';
 
@@ -60,6 +86,8 @@ export interface DeployPipelineStage {
   anchorNginxInstanceId: number;
   anchorVisitUrl: string;
   syncMode: PromotionSyncMode;
+  autoSync?: boolean;
+  autoSyncLastRun?: StageAutoSyncLastRun | null;
   positionX?: number | null;
   positionY?: number | null;
   createdAt: string;
@@ -74,6 +102,7 @@ export interface DeployPipelineOverride {
   toStageId: number;
   targetId: number | null;
   syncMode: PromotionSyncMode | '';
+  autoSync?: AutoSyncOverrideValue;
   excluded: boolean;
   customRelativePath: string;
   customDeployRoot: string;
@@ -110,6 +139,7 @@ export interface DeployPipelinePayload {
     serverId: number;
     anchorTargetId?: number | null;
     syncMode?: PromotionSyncMode;
+    autoSync?: boolean;
     positionX?: number | null;
     positionY?: number | null;
   }>;
@@ -119,6 +149,7 @@ export interface DeployPipelinePayload {
     toStageOrder?: number;
     targetId?: number | null;
     syncMode?: PromotionSyncMode | '';
+    autoSync?: AutoSyncOverrideValue;
     excluded?: boolean;
     customRelativePath?: string;
     customDeployRoot?: string;
@@ -131,9 +162,41 @@ export interface DeployPipelineOverridePayload {
   toStageId: number;
   targetId?: number | null;
   syncMode?: PromotionSyncMode | '';
+  autoSync?: AutoSyncOverrideValue;
   excluded?: boolean;
   customRelativePath?: string;
   customDeployRoot?: string;
+}
+
+/** 批量设置单应用自动同步覆盖请求参数 */
+export interface BatchAutoSyncOverridePayload {
+  toStageId: number;
+  autoSync: AutoSyncOverrideValue;
+  sourceTargetIds: number[];
+}
+
+/** 批量设置单应用自动同步覆盖单项状态 */
+export type BatchAutoSyncOverrideItemStatus = 'updated' | 'unchanged' | 'failed';
+
+/** 批量设置单应用自动同步覆盖单项结果 */
+export interface BatchAutoSyncOverrideItemResult {
+  sourceTargetId: number;
+  projectName: string;
+  status: BatchAutoSyncOverrideItemStatus;
+  code?: string;
+  message?: string;
+}
+
+/** 批量设置单应用自动同步覆盖响应结果 */
+export interface BatchAutoSyncOverrideResult {
+  pipelineId: number;
+  toStageId: number;
+  autoSync: AutoSyncOverrideValue;
+  total: number;
+  updated: number;
+  unchanged: number;
+  failed: number;
+  results: BatchAutoSyncOverrideItemResult[];
 }
 
 /** 矩阵内目标摘要 */
@@ -199,6 +262,7 @@ export interface PipelineMatrixRow {
   derivedDeployRoot: string;
   willAutoCreateTarget: boolean;
   syncMode: PromotionSyncMode;
+  autoSync?: boolean;
   candidates: PipelineCandidateTarget[];
   reason: string;
   diffStatus: PipelineRowDiffStatus;
@@ -219,6 +283,8 @@ export interface PipelineTransitionSummary {
   fromBaseRoot?: string;
   toBaseRoot?: string;
   defaultSyncMode: PromotionSyncMode;
+  autoSync?: boolean;
+  autoSyncLastRun?: StageAutoSyncLastRun | null;
 }
 
 /** 基准目录候选 */
@@ -527,6 +593,15 @@ export const upsertDeployPipelineOverride = (pipelineId: number, payload: Deploy
   deployApiClient
     .put(`/pipelines/${pipelineId}/overrides`, payload)
     .then(unwrapDeployResponse<DeployPipelineOverride>);
+
+/** 批量设置多个应用的自动同步覆盖规则 */
+export const batchSetDeployPipelineOverrideAutoSync = (
+  pipelineId: number,
+  payload: BatchAutoSyncOverridePayload
+) =>
+  deployApiClient
+    .put(`/pipelines/${pipelineId}/overrides/auto-sync-batch`, payload)
+    .then(unwrapDeployResponse<BatchAutoSyncOverrideResult>);
 
 /** 删除单项目例外覆盖规则 */
 export const deleteDeployPipelineOverride = (pipelineId: number, overrideId: number) =>

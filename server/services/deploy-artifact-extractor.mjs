@@ -18,6 +18,7 @@ import {
   resolveProtectedSubDirs,
 } from './deploy-service.mjs';
 import { isReservedDeployEntry } from './deploy-cleanup-policy.mjs';
+import { createTransferMetrics } from './deploy-transfer-metrics.mjs';
 import { execSsh, getSftp, shellQuote, withSsh } from './ssh-service.mjs';
 import { getTestHooks } from './test-hooks.mjs';
 
@@ -115,7 +116,7 @@ async function downloadRemoteFile(conn, remotePath, localPath) {
  * @param {Object|null} params.sourceNginxInstance - 源 Nginx 实例
  * @param {AbortSignal} [params.signal] - 中止信号
  * @param {(level: string, message: string, stage?: string) => void} [params.log] - 日志回调
- * @returns {Promise<{ artifactPath: string, fileCount: number, archiveBytes: number, realRoot: string, cleanup: () => Promise<void> }>}
+ * @returns {Promise<{ artifactPath: string, fileCount: number, archiveBytes: number, realRoot: string, transferPhases: Array<Object>, transferStartedAt: number, cleanup: () => Promise<void> }>}
  */
 export async function extractRemoteArtifactFromSource({
   sourceTarget,
@@ -133,6 +134,8 @@ export async function extractRemoteArtifactFromSource({
     throw new Error('同步任务已取消');
   }
 
+  const transferStartedAt = Date.now();
+  const transferMetrics = createTransferMetrics({ log, stage: 'extract-artifact' });
   const sourceUseSudo = resolveEffectiveDeploySudo(sourceServer, sourceNginxInstance);
   const protectedSubDirs = await resolveProtectedSubDirs(sourceTarget);
   const runId = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
@@ -219,18 +222,35 @@ export async function extractRemoteArtifactFromSource({
           'echo "PRESENT=$present MISSING=$missing"',
         ].join('\n');
 
-        const packRes = await execSsh(conn, `sh -c ${shellQuote(packScript)}`, {
-          label: '打包源环境线上产物',
-        });
-        const match = String(packRes.stdout || '').match(/PRESENT=(\d+)\s+MISSING=(\d+)/);
-        const present = match ? Number(match[1]) : cleanFiles.length;
-        const missing = match ? Number(match[2]) : 0;
-        fileCount = present;
+        const endPackPhase = transferMetrics.startPhase('extractPack', '提取打包');
+        let present = cleanFiles.length;
+        let missing = 0;
+        try {
+          const packRes = await execSsh(conn, `sh -c ${shellQuote(packScript)}`, {
+            label: '打包源环境线上产物',
+            signal: signal || undefined,
+          });
+          const match = String(packRes.stdout || '').match(/PRESENT=(\d+)\s+MISSING=(\d+)/);
+          present = match ? Number(match[1]) : cleanFiles.length;
+          missing = match ? Number(match[2]) : 0;
+          fileCount = present;
+          endPackPhase({ files: present });
+        } finally {
+          endPackPhase();
+        }
         if (missing > 0) {
           log('warn', `源环境有 ${missing} 个清单文件在磁盘已缺失，已跳过并打包其余 ${present} 个有效文件`, 'extract-artifact');
         }
         log('info', `源环境产物打包完成（${present} 个文件），正在中转传输至雨燕服务`, 'extract-artifact');
-        await downloadRemoteFile(conn, remoteArchivePath, localArchivePath);
+
+        const endDownloadPhase = transferMetrics.startPhase('extractDownload', '中转下载');
+        try {
+          await downloadRemoteFile(conn, remoteArchivePath, localArchivePath);
+          const downloadedStat = await fs.stat(localArchivePath).catch(() => null);
+          endDownloadPhase({ bytes: downloadedStat?.size });
+        } finally {
+          endDownloadPhase();
+        }
       } finally {
         await execSsh(
           conn,
@@ -245,14 +265,21 @@ export async function extractRemoteArtifactFromSource({
     }
 
     const archiveStat = await fs.stat(localArchivePath);
-    const listOut = await execFileAsync('tar', ['-tzf', localArchivePath], { maxBuffer: 16 * 1024 * 1024 });
-    const entries = String(listOut.stdout || '').split(/\r?\n/).filter(Boolean);
-    if (!entries.length) {
-      throw new Error('中转产物压缩包为空，已中止同步');
-    }
-    assertSafeTarEntries(entries);
+    const endUnpackPhase = transferMetrics.startPhase('extractUnpack', '本地解压');
+    let entries = [];
+    try {
+      const listOut = await execFileAsync('tar', ['-tzf', localArchivePath], { maxBuffer: 16 * 1024 * 1024 });
+      entries = String(listOut.stdout || '').split(/\r?\n/).filter(Boolean);
+      if (!entries.length) {
+        throw new Error('中转产物压缩包为空，已中止同步');
+      }
+      assertSafeTarEntries(entries);
 
-    await execFileAsync('tar', ['-xzf', localArchivePath, '-C', localArtifactDir], { maxBuffer: 16 * 1024 * 1024 });
+      await execFileAsync('tar', ['-xzf', localArchivePath, '-C', localArtifactDir], { maxBuffer: 16 * 1024 * 1024 });
+      endUnpackPhase({ files: entries.length });
+    } finally {
+      endUnpackPhase();
+    }
     log(
       'success',
       `源环境产物中转就绪（${fileCount || entries.length} 个文件，压缩体积 ${(archiveStat.size / 1024).toFixed(1)} KB）`,
@@ -264,6 +291,8 @@ export async function extractRemoteArtifactFromSource({
       fileCount: fileCount || entries.length,
       archiveBytes: archiveStat.size,
       realRoot,
+      transferPhases: transferMetrics.phases(),
+      transferStartedAt,
       cleanup,
     };
   } catch (error) {

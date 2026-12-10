@@ -5,10 +5,17 @@ import {
   CloseOutlined,
   ExclamationCircleFilled,
   RetweetOutlined,
+  SyncOutlined,
   ThunderboltFilled,
   ToolOutlined,
 } from '@ant-design/icons-vue';
 import { EdgeLabelRenderer, getBezierPath, type Position } from '@xyflow/vue';
+import {
+  canEnableEdgeAutoSync,
+  canToggleEdgeAutoSync,
+  formatAutoSyncLastRunMeta,
+  getEdgeAutoSyncToggleTitle,
+} from '../../hooks/pipelineAutoSyncPolicy';
 import type { PromotionEdgeData } from '../../types';
 
 defineOptions({ name: 'PipelinePromotionEdge' });
@@ -30,6 +37,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'selectEdge', edgeId: string): void;
   (e: 'toggleSyncMode', edgeId: string): void;
+  (e: 'toggleAutoSync', edgeId: string): void;
   (e: 'removeEdge', edgeId: string): void;
   (e: 'quickPromote', edgeId: string): void;
 }>();
@@ -54,6 +62,16 @@ const particleGradId = computed(() => `yuyan-edge-dot-${props.id.replace(/[^a-zA
 const arrowMarkerId = computed(() => `yuyan-edge-arrow-${props.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`);
 
 const isArtifactSync = computed(() => (props.data?.syncMode || 'artifactSync') === 'artifactSync');
+const canEnableAutoSync = computed(() => canEnableEdgeAutoSync(props.data?.syncMode));
+const isAutoSyncEnabled = computed(() => Boolean(props.data?.autoSync));
+const canToggleAutoSync = computed(() => canToggleEdgeAutoSync(props.data?.syncMode, isAutoSyncEnabled.value));
+const autoSyncButtonTitle = computed(() => getEdgeAutoSyncToggleTitle(props.data?.syncMode, isAutoSyncEnabled.value));
+const autoSyncBadgeTitle = computed(() =>
+  isArtifactSync.value
+    ? '已开启自动同步：上游发布生效后自动同步到下游'
+    : '已配置自动同步，但当前同步方式为「同 Commit 重建」，触发时将自动跳过'
+);
+const autoSyncLastRunDisplay = computed(() => formatAutoSyncLastRunMeta(props.data?.autoSyncLastRun));
 const isActive = computed(() => Boolean(props.data?.isActiveTransition || props.selected));
 const isSyncing = computed(() => Boolean(props.data?.syncing));
 const hasPending = computed(() => Number(props.data?.pendingCount || 0) > 0);
@@ -190,19 +208,52 @@ const stateToneClass = computed(() => {
           <ToolOutlined v-else />
         </span>
 
-        <span class="c4d-edge-pill__text">{{ syncModeLabel }}</span>
+        <span class="c4d-edge-pill__text">
+          <span class="c4d-edge-chip__label">{{ syncModeLabel }}</span>
+        </span>
+
+        <!-- 运维态自动同步徽标与最近执行结果 -->
+        <span
+          v-if="!data?.editable && isAutoSyncEnabled"
+          class="c4d-edge-pill__auto-badge"
+          :class="{ 'is-inactive': !isArtifactSync }"
+          :title="autoSyncBadgeTitle"
+        >
+          <SyncOutlined class="c4d-edge-chip__icon" />
+          <span class="c4d-edge-chip__label">自动</span>
+        </span>
+        <a-tooltip v-if="!data?.editable && autoSyncLastRunDisplay" placement="top">
+          <template #title>
+            <div class="c4d-edge-auto-tip">
+              <div class="c4d-edge-auto-tip__title">
+                最近自动同步：{{ autoSyncLastRunDisplay.label }}
+                <span v-if="autoSyncLastRunDisplay.attempts > 1">（第 {{ autoSyncLastRunDisplay.attempts }} 次）</span>
+              </div>
+              <div v-if="autoSyncLastRunDisplay.timeText" class="c4d-edge-auto-tip__meta">
+                时间：{{ autoSyncLastRunDisplay.timeText }}
+              </div>
+              <div v-if="autoSyncLastRunDisplay.errorSummary" class="c4d-edge-auto-tip__err">
+                {{ autoSyncLastRunDisplay.errorSummary }}
+              </div>
+            </div>
+          </template>
+          <span class="c4d-edge-pill__last-run" :class="`is-${autoSyncLastRunDisplay.tone}`">
+            <span class="c4d-edge-pill__last-run-dot" />
+            <span class="c4d-edge-chip__label">{{ autoSyncLastRunDisplay.label }}</span>
+          </span>
+        </a-tooltip>
 
         <!-- 实时对齐/待同步状态胶囊 -->
         <span v-if="hasPending && !data?.editable" class="c4d-edge-pill__metric is-pending">
-          {{ data?.pendingCount }} 待同步
+          <span class="c4d-edge-chip__label">{{ data?.pendingCount }} 待同步</span>
         </span>
         <span v-else-if="hasAmbiguous && !data?.editable" class="c4d-edge-pill__metric is-warning">
-          <ExclamationCircleFilled />
-          {{ data?.ambiguousCount }} 待绑定
+          <ExclamationCircleFilled class="c4d-edge-chip__icon" />
+          <span class="c4d-edge-chip__label">{{ data?.ambiguousCount }} 待绑定</span>
         </span>
         <span v-else-if="isAligned && !data?.editable" class="c4d-edge-pill__metric is-aligned">
-          <CheckCircleFilled />
-          已对齐
+          <CheckCircleFilled class="c4d-edge-chip__icon" />
+          <span class="c4d-edge-chip__label">已对齐</span>
         </span>
 
         <!-- 运维态下存在待同步应用时的极速触发按钮 -->
@@ -213,10 +264,10 @@ const stateToneClass = computed(() => {
           title="批量同步当前待更新应用"
           @click.stop="emit('quickPromote', id)"
         >
-          同步
+          <span class="c4d-edge-chip__label">同步</span>
         </button>
 
-        <!-- 编辑态快捷微按钮：切换同步方式 / 断开连线 -->
+        <!-- 编辑态快捷微按钮：切换同步方式 / 自动同步开关 / 断开连线 -->
         <div v-if="data?.editable" class="c4d-edge-pill__edit-ops">
           <button
             type="button"
@@ -225,6 +276,21 @@ const stateToneClass = computed(() => {
             @click.stop="emit('toggleSyncMode', id)"
           >
             <RetweetOutlined />
+          </button>
+          <button
+            type="button"
+            class="edge-op-btn is-auto-toggle"
+            :class="{
+              'is-auto-on': isAutoSyncEnabled,
+              'is-auto-warn': isAutoSyncEnabled && !canEnableAutoSync,
+              'is-auto-off': !isAutoSyncEnabled,
+            }"
+            :disabled="!canToggleAutoSync"
+            :title="autoSyncButtonTitle"
+            @click.stop="emit('toggleAutoSync', id)"
+          >
+            <SyncOutlined class="c4d-edge-chip__icon" />
+            <span class="edge-op-btn__label c4d-edge-chip__label">自动</span>
           </button>
           <button
             type="button"

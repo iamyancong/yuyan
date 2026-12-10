@@ -98,6 +98,8 @@ export const DEPLOY_ACTION_ENDPOINTS = {
   deletePipeline: ['DELETE', '/pipelines/0'],
   /** 发布编排：保存覆盖规则（绑定/路径/同步方式/排除） */
   saveOverride: ['PUT', '/pipelines/0/overrides'],
+  /** 发布编排：批量设置应用自动同步覆盖 */
+  batchSaveOverride: ['PUT', '/pipelines/0/overrides/auto-sync-batch'],
   /** 发布编排：删除覆盖规则 */
   deleteOverride: ['DELETE', '/pipelines/0/overrides/0'],
   /** 发布编排：批量同步 */

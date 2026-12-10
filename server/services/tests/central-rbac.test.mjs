@@ -165,6 +165,7 @@ test('发布编排：只读预检全角色开放，删除覆盖规则降为运�
   assert.deepEqual(getRequiredRoles('POST', '/pipelines'), ['operator', 'admin']);
   assert.deepEqual(getRequiredRoles('PUT', '/pipelines/3'), ['operator', 'admin']);
   assert.deepEqual(getRequiredRoles('PUT', '/pipelines/3/overrides'), ['operator', 'admin']);
+  assert.deepEqual(getRequiredRoles('PUT', '/pipelines/3/overrides/auto-sync-batch'), ['operator', 'admin']);
   assert.deepEqual(getRequiredRoles('DELETE', '/pipelines/3/overrides/9'), ['operator', 'admin']);
   assert.deepEqual(getRequiredRoles('DELETE', '/pipelines/3'), ['admin']);
   // 预检白名单不能被前缀/后缀绕过
@@ -178,7 +179,7 @@ test('发布编排 /pipelines/:id 按团队隔离解析根资源，非数字段�
   assert.equal(resolveResourceLookup('/pipelines/suggestions'), null);
   assert.equal(resolveResourceLookup('/pipelines/preview-draft'), null);
   assert.equal(resolveResourceLookup('/pipelines/batches/abc'), null);
-  for (const path of ['/pipelines/7', '/pipelines/7/matrix', '/pipelines/7/overrides/2']) {
+  for (const path of ['/pipelines/7', '/pipelines/7/matrix', '/pipelines/7/overrides/2', '/pipelines/7/overrides/auto-sync-batch']) {
     const lookup = resolveResourceLookup(path);
     assert.equal(lookup?.type, 'pipeline', path);
     assert.equal(lookup?.id, 7, path);

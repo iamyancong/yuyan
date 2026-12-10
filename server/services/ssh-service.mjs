@@ -893,10 +893,129 @@ export async function writeRemoteTextWithBackup(conn, server, filePath, content)
  * 创建远程目录
  * @param {Client} conn - SSH 客户端
  * @param {string} dirPath - 目录路径
+ * @param {{ signal?: AbortSignal }} [options={}] - 选项
  * @returns {Promise<void>}
  */
-export async function ensureRemoteDir(conn, dirPath) {
-  await execSsh(conn, `mkdir -p ${shellQuote(dirPath)}`, { label: `创建目录 ${dirPath}` });
+export async function ensureRemoteDir(conn, dirPath, options = {}) {
+  await execSsh(conn, `mkdir -p ${shellQuote(dirPath)}`, {
+    label: `创建目录 ${dirPath}`,
+    signal: options.signal,
+  });
+}
+
+/**
+ * 创建与 Web AbortSignal 语义一致的取消错误。
+ * @param {string} label - 操作描述
+ * @returns {Error} 带 AbortError/ERR_CANCELED 标记的错误对象
+ */
+function createSftpAbortError(label) {
+  const error = new Error(`${label || 'SFTP 传输'}已取消`);
+  error.name = 'AbortError';
+  error.code = 'ERR_CANCELED';
+  return error;
+}
+
+/**
+ * 安全关闭 SFTP 子系统通道，避免泄漏 SSH 会话通道或阻塞中止。
+ * @param {Object} sftp - SFTP 实例
+ */
+function closeSftpChannel(sftp) {
+  try {
+    if (typeof sftp?.end === 'function') sftp.end();
+    else if (typeof sftp?.destroy === 'function') sftp.destroy();
+  } catch {}
+}
+
+/**
+ * 使用支持取消信号和部署租约守卫的方式执行 sftp.fastPut。
+ * @param {Object} sftp - SFTP 实例
+ * @param {string} localPath - 本地文件路径
+ * @param {string} remotePath - 远程文件路径
+ * @param {{ signal?: AbortSignal, label?: string, onAbort?: () => void }} [options={}] - 选项
+ * @returns {Promise<void>}
+ */
+function runSftpFastPut(sftp, localPath, remotePath, options = {}) {
+  const lease = getDeployLeaseGuard();
+  const leaseSignal = lease?.signal;
+  const userSignal = options?.signal || null;
+  const label = options?.label || `上传文件 ${remotePath}`;
+
+  const getAbortReason = () => {
+    if (leaseSignal?.aborted) return leaseSignal.reason || createSftpAbortError(label);
+    return createSftpAbortError(label);
+  };
+
+  if (leaseSignal?.aborted || userSignal?.aborted) {
+    return Promise.reject(getAbortReason());
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+
+    /** 移除租约与外部取消监听，防止内存和监听器泄漏。 */
+    const cleanupListeners = () => {
+      leaseSignal?.removeEventListener('abort', handleAbort);
+      userSignal?.removeEventListener('abort', handleAbort);
+    };
+
+    const finishReject = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      reject(error);
+    };
+
+    const finishResolve = () => {
+      if (settled) return;
+      try {
+        lease?.assertCurrent();
+      } catch (error) {
+        finishReject(error);
+        return;
+      }
+      if (userSignal?.aborted) {
+        finishReject(createSftpAbortError(label));
+        return;
+      }
+      settled = true;
+      cleanupListeners();
+      resolve();
+    };
+
+    function handleAbort() {
+      const reason = getAbortReason();
+      if (typeof options?.onAbort === 'function') {
+        try { options.onAbort(); } catch {}
+      } else {
+        closeSftpChannel(sftp);
+      }
+      finishReject(reason);
+    }
+
+    leaseSignal?.addEventListener('abort', handleAbort, { once: true });
+    userSignal?.addEventListener('abort', handleAbort, { once: true });
+
+    if (leaseSignal?.aborted || userSignal?.aborted) {
+      handleAbort();
+      return;
+    }
+
+    try {
+      sftp.fastPut(localPath, remotePath, (error) => {
+        if (error) {
+          if (leaseSignal?.aborted || userSignal?.aborted) {
+            finishReject(getAbortReason());
+            return;
+          }
+          finishReject(error);
+          return;
+        }
+        finishResolve();
+      });
+    } catch (error) {
+      finishReject(error);
+    }
+  });
 }
 
 /**
@@ -904,45 +1023,61 @@ export async function ensureRemoteDir(conn, dirPath) {
  * @param {Client} conn - SSH 客户端
  * @param {string} localDir - 本地目录
  * @param {string} remoteDir - 远程目录
- * @param {(info: Object) => void} onFile - 文件上传回调
+ * @param {(info: { localPath: string, remotePath: string, size?: number }) => void} onFile - 文件上传回调
  * @param {Object} options - 上传选项
  * @param {string[]} options.excludeTopLevelNames - 跳过上传的顶层目录或文件名
  * @param {string[]} options.deferRootFileNames - 延后上传的根目录文件名
+ * @param {AbortSignal} [options.signal] - 取消信号
  * @returns {Promise<void>}
  */
 export async function uploadDirectory(conn, localDir, remoteDir, onFile, options = {}) {
-  const sftp = await getSftp(conn);
-  await ensureRemoteDir(conn, remoteDir);
-  const excludeTopLevelNames = new Set((options.excludeTopLevelNames || []).map((name) => String(name || '').trim()).filter(Boolean));
-  const deferRootFileNames = new Set((options.deferRootFileNames || []).map((name) => String(name || '').trim()).filter(Boolean));
+  const signal = options.signal || null;
+  const lease = getDeployLeaseGuard();
+  if (lease?.signal?.aborted) throw lease.signal.reason || createSftpAbortError('上传目录');
+  if (signal?.aborted) throw createSftpAbortError('上传目录');
 
-  const walk = async (currentLocal, currentRemote) => {
-    await ensureRemoteDir(conn, currentRemote);
-    const sourceEntries = await fs.readdir(currentLocal, { withFileTypes: true });
-    const entries = currentLocal === localDir
-      ? orderUploadEntries(sourceEntries, deferRootFileNames)
-      : sourceEntries;
-    for (const entry of entries) {
-      if (currentLocal === localDir && excludeTopLevelNames.has(entry.name)) continue;
-      const localPath = path.join(currentLocal, entry.name);
-      const remotePath = remoteJoin(currentRemote, entry.name);
-      if (entry.isDirectory()) {
-        await walk(localPath, remotePath);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      getDeployLeaseSignal();
-      await new Promise((resolve, reject) => {
-        sftp.fastPut(localPath, remotePath, (error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-      onFile?.({ localPath, remotePath });
-    }
+  const sftp = await getSftp(conn);
+  let sftpClosed = false;
+  const closeSftpOnce = () => {
+    if (sftpClosed) return;
+    sftpClosed = true;
+    closeSftpChannel(sftp);
   };
 
-  await walk(localDir, remoteDir);
+  try {
+    await ensureRemoteDir(conn, remoteDir, { signal });
+    const excludeTopLevelNames = new Set((options.excludeTopLevelNames || []).map((name) => String(name || '').trim()).filter(Boolean));
+    const deferRootFileNames = new Set((options.deferRootFileNames || []).map((name) => String(name || '').trim()).filter(Boolean));
+
+    const walk = async (currentLocal, currentRemote) => {
+      await ensureRemoteDir(conn, currentRemote, { signal });
+      const sourceEntries = await fs.readdir(currentLocal, { withFileTypes: true });
+      const entries = currentLocal === localDir
+        ? orderUploadEntries(sourceEntries, deferRootFileNames)
+        : sourceEntries;
+      for (const entry of entries) {
+        if (currentLocal === localDir && excludeTopLevelNames.has(entry.name)) continue;
+        const localPath = path.join(currentLocal, entry.name);
+        const remotePath = remoteJoin(currentRemote, entry.name);
+        if (entry.isDirectory()) {
+          await walk(localPath, remotePath);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const fileStat = await fs.lstat(localPath).catch(() => null);
+        await runSftpFastPut(sftp, localPath, remotePath, {
+          signal,
+          label: `上传文件 ${remotePath}`,
+          onAbort: closeSftpOnce,
+        });
+        onFile?.({ localPath, remotePath, size: fileStat?.size });
+      }
+    };
+
+    await walk(localDir, remoteDir);
+  } finally {
+    closeSftpOnce();
+  }
 }
 
 /**
@@ -966,16 +1101,39 @@ export function orderUploadEntries(entries, deferFileNames = new Set()) {
  * @param {Client} conn - SSH 客户端
  * @param {string} localPath - 本地文件路径
  * @param {string} remotePath - 远程文件路径
+ * @param {{ signal?: AbortSignal, ensureDir?: boolean, label?: string }} [options={}] - 上传选项
  * @returns {Promise<void>}
  */
-export async function uploadFile(conn, localPath, remotePath) {
+export async function uploadFile(conn, localPath, remotePath, options = {}) {
+  const signal = options?.signal || null;
+  const label = options?.label || `上传文件 ${remotePath}`;
+  const lease = getDeployLeaseGuard();
+  if (lease?.signal?.aborted) {
+    throw lease.signal.reason || createSftpAbortError(label);
+  }
+  if (signal?.aborted) {
+    throw createSftpAbortError(label);
+  }
+
+  if (options?.ensureDir !== false) {
+    await ensureRemoteDir(conn, path.posix.dirname(remotePath), { signal });
+  }
+
   const sftp = await getSftp(conn);
-  await ensureRemoteDir(conn, path.posix.dirname(remotePath));
-  getDeployLeaseSignal();
-  await new Promise((resolve, reject) => {
-    sftp.fastPut(localPath, remotePath, (error) => {
-      if (error) reject(error);
-      else resolve();
+  let sftpClosed = false;
+  const closeSftpOnce = () => {
+    if (sftpClosed) return;
+    sftpClosed = true;
+    closeSftpChannel(sftp);
+  };
+
+  try {
+    await runSftpFastPut(sftp, localPath, remotePath, {
+      signal,
+      label,
+      onAbort: closeSftpOnce,
     });
-  });
+  } finally {
+    closeSftpOnce();
+  }
 }

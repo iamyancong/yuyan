@@ -4,6 +4,7 @@
  */
 
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -61,6 +62,7 @@ const SHARED_DEPLOY_WORKSPACE_TABLES = [
   'deploy_pipeline_stages',
   'deploy_pipeline_overrides',
   'deploy_promotion_batches',
+  'deploy_auto_sync_runs',
 ];
 
 /**
@@ -551,6 +553,7 @@ export function getCurrentVersionsByTarget(db, targetIds) {
         action: mapped.action || 'deploy',
         operator: mapped.operator || '',
         finishedAt: mapped.finishedAt || mapped.startedAt || '',
+        releaseState: mapped.releaseState || '',
         verifyStatus: mapped.verifyStatus ?? null,
       });
     });
@@ -1767,6 +1770,7 @@ function applyPromotionPipelineSchemaMigration(db) {
       server_id INTEGER NOT NULL,
       anchor_target_id INTEGER NOT NULL,
       sync_mode TEXT NOT NULL DEFAULT 'artifactSync',
+      auto_sync INTEGER NOT NULL DEFAULT 0,
       pos_x REAL,
       pos_y REAL,
       created_at TEXT NOT NULL,
@@ -1786,6 +1790,7 @@ function applyPromotionPipelineSchemaMigration(db) {
       to_stage_id INTEGER NOT NULL,
       target_id INTEGER,
       sync_mode TEXT NOT NULL DEFAULT '',
+      auto_sync TEXT NOT NULL DEFAULT '',
       excluded INTEGER NOT NULL DEFAULT 0,
       custom_relative_path TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -1809,6 +1814,27 @@ function applyPromotionPipelineSchemaMigration(db) {
       finished_at TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_deploy_promotion_batches_team_pipeline ON deploy_promotion_batches(team_id, pipeline_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS deploy_auto_sync_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id TEXT NOT NULL DEFAULT 'legacy-team',
+      pipeline_id INTEGER NOT NULL,
+      to_stage_id INTEGER NOT NULL,
+      source_target_id INTEGER NOT NULL,
+      source_record_id INTEGER NOT NULL,
+      downstream_target_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      batch_id TEXT NOT NULL DEFAULT '',
+      error_code TEXT NOT NULL DEFAULT '',
+      last_error TEXT NOT NULL DEFAULT '',
+      trigger_operator TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      finished_at TEXT NOT NULL DEFAULT '',
+      UNIQUE(pipeline_id, to_stage_id, source_target_id, source_record_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_deploy_auto_sync_runs_team_stage ON deploy_auto_sync_runs(team_id, pipeline_id, to_stage_id, created_at DESC);
   `);
 
   const stageColumns = getTableColumns(db, 'deploy_pipeline_stages');
@@ -1827,10 +1853,16 @@ function applyPromotionPipelineSchemaMigration(db) {
   if (!stageColumns.includes('nginx_instance_id')) {
     db.exec('ALTER TABLE deploy_pipeline_stages ADD COLUMN nginx_instance_id INTEGER');
   }
+  if (!stageColumns.includes('auto_sync')) {
+    db.exec('ALTER TABLE deploy_pipeline_stages ADD COLUMN auto_sync INTEGER NOT NULL DEFAULT 0');
+  }
 
   const overrideColumns = getTableColumns(db, 'deploy_pipeline_overrides');
   if (!overrideColumns.includes('custom_deploy_root')) {
     db.exec("ALTER TABLE deploy_pipeline_overrides ADD COLUMN custom_deploy_root TEXT NOT NULL DEFAULT ''");
+  }
+  if (!overrideColumns.includes('auto_sync')) {
+    db.exec("ALTER TABLE deploy_pipeline_overrides ADD COLUMN auto_sync TEXT NOT NULL DEFAULT ''");
   }
 
   const targetColumns = getTableColumns(db, 'deploy_targets');
@@ -2084,6 +2116,19 @@ async function reconcileInterruptedDeployExecutions(db) {
        SET last_status = 'failed', last_error = '服务重启中断'
        WHERE last_status = 'running'`
     ).run();
+  }
+
+  // 服务重启时将未到达终态的自动同步记录收口为 interrupted，不自动恢复
+  if (hasTable(db, 'deploy_auto_sync_runs')) {
+    db.prepare(
+      `UPDATE deploy_auto_sync_runs
+       SET status = 'interrupted',
+           error_code = 'service_restarted',
+           last_error = CASE WHEN last_error <> '' THEN last_error ELSE '雨燕服务重启，自动同步任务已中断' END,
+           updated_at = ?,
+           finished_at = ?
+       WHERE status IN ('pending', 'running', 'retry_wait')`
+    ).run(interruptedAt, interruptedAt);
   }
 }
 
@@ -4698,6 +4743,74 @@ export async function updateRecord(id, patch) {
     Number(id)
   );
   return getRecord(id);
+}
+
+/**
+ * 同步事务内向既有发布记录追加日志条目（保持原日志顺序，兼容内联 logs 与 log_path 文件存储）。
+ * 任何读写异常仅记 warn，绝不外抛影响调用方主流程。
+ * @param {number} recordId - 发布记录 ID
+ * @param {Array<{ level?: string, message: string, stage?: string, source?: string, code?: string, timestamp?: string }>} entries - 待追加日志条目
+ * @returns {Promise<boolean>} 是否追加成功
+ */
+export async function appendRecordLogs(recordId, entries = []) {
+  const normalizedId = normalizeRecordId(recordId);
+  if (!normalizedId || !Array.isArray(entries) || entries.length === 0) return false;
+  try {
+    const db = await getDeployDb();
+    const teamId = getRequestTeamId();
+    const ts = now();
+    const normalizedEntries = entries
+      .filter((entry) => entry && typeof entry === 'object' && String(entry.message || '').trim())
+      .map((entry) => ({
+        level: String(entry.level || 'info'),
+        message: String(entry.message || ''),
+        stage: String(entry.stage || 'auto-sync'),
+        ...(entry.source ? { source: String(entry.source) } : {}),
+        ...(entry.code ? { code: String(entry.code) } : {}),
+        timestamp: entry.timestamp || ts,
+      }));
+    if (!normalizedEntries.length) return false;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = db
+        .prepare('SELECT id, logs, log_path FROM deploy_records WHERE id = ? AND team_id = ?')
+        .get(normalizedId, teamId);
+      if (!row) {
+        db.exec('COMMIT');
+        return false;
+      }
+
+      let existingLogs = [];
+      if (row.log_path) {
+        try {
+          const content = fsSync.readFileSync(row.log_path, 'utf8');
+          if (content) existingLogs = parseJson(content, []);
+        } catch {
+          existingLogs = parseJson(row.logs, []);
+        }
+      } else {
+        existingLogs = parseJson(row.logs, []);
+      }
+      if (!Array.isArray(existingLogs)) existingLogs = [];
+
+      const nextLogs = [...existingLogs, ...normalizedEntries];
+      const nextLogPath = row.log_path || getRecordLogPath(normalizedId);
+      fsSync.mkdirSync(path.dirname(nextLogPath), { recursive: true });
+      fsSync.writeFileSync(nextLogPath, JSON.stringify(nextLogs), 'utf8');
+
+      db.prepare('UPDATE deploy_records SET logs = ?, log_path = ? WHERE id = ? AND team_id = ?')
+        .run('[]', nextLogPath, normalizedId, teamId);
+      db.exec('COMMIT');
+      return true;
+    } catch (txError) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw txError;
+    }
+  } catch (error) {
+    console.warn(`[deploy-store] 追加发布记录 #${normalizedId} 日志失败:`, error?.message || error);
+    return false;
+  }
 }
 
 /**

@@ -103,6 +103,8 @@ import {
   withSsh,
   writeRemoteTextWithBackup,
 } from './ssh-service.mjs';
+import { createTransferMetrics } from './deploy-transfer-metrics.mjs';
+import { emitReleaseEffective } from './deploy-release-hooks.mjs';
 import {
   assertSafeBackupName,
   computeContentSha256,
@@ -687,16 +689,6 @@ export function buildLocalTarExcludeArgs(protectedSubDirs = [], deferredRootFile
 }
 
 /**
- * 统计可上传的产物文件数量。
- * @param {string} localDir - 本地产物目录
- * @param {string[]} protectedSubDirs - 需要跳过的顶层目录
- * @returns {Promise<number>} 文件数量
- */
-async function countUploadableArtifactFiles(localDir, protectedSubDirs = []) {
-  return (await collectUploadableArtifactFiles(localDir, protectedSubDirs)).length;
-}
-
-/**
  * 收集可上传产物文件相对路径。
  * @param {string} localDir - 本地产物目录
  * @param {string[]} protectedSubDirs - 需要跳过的顶层目录
@@ -730,8 +722,97 @@ async function collectUploadableArtifactFiles(localDir, protectedSubDirs = []) {
   return files.sort((a, b) => a.localeCompare(b));
 }
 
+/** 识别远端 tar 不支持扩展选项（如 --no-same-owner / --no-overwrite-dir）的错误匹配正则 */
+const UNSUPPORTED_TAR_OPTION_RE = /no-same-owner|no-overwrite-dir|unrecognized option|unknown option|illegal option|invalid option/i;
+
 /**
- * 创建本地产物压缩包。
+ * 扫描本地产物目录，收集与 uploadDirectory 完全一致的目录、归档文件与延后发布根文件集合。
+ * 仅包含普通目录与普通文件（不含符号链接、socket 等），跳过顶层受保护目录。
+ * @param {string} localDir - 本地产物目录
+ * @param {Object} [options={}] - 扫描选项
+ * @param {string[]} [options.excludeTopLevelNames=[]] - 跳过上传的顶层目录或文件名
+ * @param {string[]} [options.deferRootFileNames=[]] - 延后发布的根目录文件名
+ * @param {boolean} [options.rejectNewlineNames=true] - 是否在发现含换行/回车字符的路径时直接报错中止
+ * @returns {Promise<{
+ *   directories: string[],
+ *   archiveFiles: string[],
+ *   deferredFiles: string[],
+ *   fileCount: number,
+ *   totalBytes: number,
+ * }>} 产物扫描结果
+ */
+export async function scanUploadableArtifact(localDir, options = {}) {
+  const excludeTopLevelNames = new Set(
+    (options.excludeTopLevelNames || []).map((name) => String(name || '').trim()).filter(Boolean)
+  );
+  const deferRootList = [...new Set(
+    (options.deferRootFileNames || []).map((name) => String(name || '').trim()).filter(Boolean)
+  )];
+  const deferRootSet = new Set(deferRootList);
+  const rejectNewlineNames = options.rejectNewlineNames !== false;
+
+  const directories = [];
+  const archiveFiles = [];
+  const deferredFound = new Set();
+  let totalBytes = 0;
+
+  /**
+   * 校验相对路径不含换行或回车符。
+   * @param {string} name - 当前条目名
+   * @param {string} relPath - 相对 POSIX 路径
+   */
+  const assertSafeEntryName = (name, relPath) => {
+    if (rejectNewlineNames && /[\r\n]/.test(name)) {
+      throw new Error(`产物文件名包含不支持的换行符或回车符，已中止打包上传：${JSON.stringify(relPath)}`);
+    }
+  };
+
+  /**
+   * 递归扫描产物目录（不跟随符号链接）。
+   * @param {string} currentDir - 当前目录
+   * @param {boolean} rootLevel - 是否产物根目录
+   */
+  const walk = async (currentDir, rootLevel) => {
+    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (rootLevel && excludeTopLevelNames.has(entry.name)) continue;
+      const entryPath = path.join(currentDir, entry.name);
+      const relPath = path.relative(localDir, entryPath).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        assertSafeEntryName(entry.name, relPath);
+        directories.push(relPath);
+        await walk(entryPath, false);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      assertSafeEntryName(entry.name, relPath);
+      const stat = await fs.lstat(entryPath);
+      if (!stat.isFile()) continue;
+      totalBytes += stat.size;
+      if (rootLevel && deferRootSet.has(entry.name)) {
+        deferredFound.add(entry.name);
+      } else {
+        archiveFiles.push(relPath);
+      }
+    }
+  };
+
+  await walk(localDir, true);
+  directories.sort((a, b) => a.localeCompare(b));
+  archiveFiles.sort((a, b) => a.localeCompare(b));
+  const deferredFiles = deferRootList.filter((name) => deferredFound.has(name));
+
+  return {
+    directories,
+    archiveFiles,
+    deferredFiles,
+    fileCount: archiveFiles.length + deferredFiles.length,
+    totalBytes,
+  };
+}
+
+/**
+ * 创建本地产物压缩包（sudo 兼容路径，保留原有 exclude 参数方式）。
  * @param {string} artifactPath - 本地产物目录
  * @param {string} archivePath - 压缩包路径
  * @param {string[]} protectedSubDirs - 需要跳过的顶层目录
@@ -745,93 +826,493 @@ async function createArtifactArchive(artifactPath, archivePath, protectedSubDirs
   await runLocalCommand(`tar -czf ${shellQuote(archivePath)} ${excludeArgs} -C ${shellQuote(artifactPath)} .`, {
     label: '打包发布产物',
     signal,
+    env: { COPYFILE_DISABLE: '1' },
   });
 }
 
 /**
- * 使用 sudo 解压远程产物包。
+ * 按显式 NUL 分隔文件清单创建本地产物压缩包（同时兼容 GNU tar 与 macOS bsdtar）。
+ * @param {string} artifactPath - 本地产物目录
+ * @param {string} archivePath - 压缩包输出路径
+ * @param {string} fileListPath - NUL 分隔文件清单路径
+ * @param {AbortSignal} [signal] - 停止信号
+ * @returns {Promise<void>}
+ */
+async function createArtifactArchiveFromList(artifactPath, archivePath, fileListPath, signal) {
+  await fs.rm(archivePath, { force: true }).catch(() => {});
+  await runLocalCommand(
+    `tar -czf ${shellQuote(archivePath)} -C ${shellQuote(artifactPath)} --null -T ${shellQuote(fileListPath)}`,
+    {
+      label: '打包发布产物',
+      signal,
+      env: { COPYFILE_DISABLE: '1' },
+    }
+  );
+}
+
+/**
+ * 在远端部署目录下创建根目录及全部相对子目录（用于空产物或仅含延后根文件场景，不触发打包与文件上传）。
+ * @param {Object} conn - SSH 连接
+ * @param {string} remoteDir - 远程部署根目录
+ * @param {string[]} [directories=[]] - 相对目录列表
+ * @param {{ useSudo?: boolean, signal?: AbortSignal }} [options={}] - 选项
+ * @returns {Promise<void>}
+ */
+async function createRemoteDirectories(conn, remoteDir, directories = [], options = {}) {
+  const { useSudo = false, signal } = options;
+  if (!directories.length) {
+    await execSsh(conn, buildRemoteShellCommand('mkdir -p -- "$1"', [remoteDir], useSudo), {
+      label: '创建远程部署目录',
+      signal,
+    });
+    return;
+  }
+
+  const batchSize = 200;
+  for (let offset = 0; offset < directories.length; offset += batchSize) {
+    const batch = directories.slice(offset, offset + batchSize).map((dir) => `./${dir}`);
+    const script = [
+      'set -eu',
+      'root="$1"',
+      'shift',
+      'mkdir -p -- "$root"',
+      'cd -- "$root"',
+      'mkdir -p -- "$@"',
+    ].join('\n');
+    await execSsh(conn, buildRemoteShellCommand(script, [remoteDir, ...batch], useSudo), {
+      label: '创建远程产物目录结构',
+      signal,
+    });
+  }
+}
+
+/**
+ * 构建非 sudo 远程解压、建目录、设权限与自动清理临时文件的 POSIX Shell 脚本。
+ * tar 扩展选项降级在脚本内部完成，确保 trap 在退出清理前就能直接重试，无需二次 SSH。
+ * @returns {string} POSIX Shell 脚本
+ */
+function buildNonSudoRemoteExtractScript() {
+  return [
+    'set -eu',
+    'root="$1"',
+    'archive="$2"',
+    'dir_list="$3"',
+    'file_list="$4"',
+    'cleanup() {',
+    '  [ -n "$archive" ] && rm -f -- "$archive" 2>/dev/null || true',
+    '  [ -n "$dir_list" ] && rm -f -- "$dir_list" 2>/dev/null || true',
+    '  [ -n "$file_list" ] && rm -f -- "$file_list" 2>/dev/null || true',
+    '}',
+    'trap cleanup EXIT HUP INT TERM',
+    'mkdir -p -- "$root"',
+    'if [ -n "$dir_list" ] && [ -s "$dir_list" ]; then',
+    '  (cd -- "$root" && xargs -0 mkdir -p -- < "$dir_list")',
+    'fi',
+    'if [ -n "$archive" ]; then',
+    '  if ! tar_err=$(tar --no-same-owner --no-overwrite-dir -m -xzf "$archive" -C "$root" 2>&1); then',
+    '    lower_err=$(printf \'%s\' "$tar_err" | tr \'A-Z\' \'a-z\')',
+    '    case "$lower_err" in',
+    '      *no-same-owner*|*no-overwrite-dir*|*unrecognized\\ option*|*unknown\\ option*|*illegal\\ option*|*invalid\\ option*|*busybox*)',
+    '        printf \'%s\\n\' "__YUYAN_TAR_FALLBACK__:$tar_err" >&2',
+    '        if ! tar_err2=$(tar -m -xzf "$archive" -C "$root" 2>&1); then',
+    '          lower_err2=$(printf \'%s\' "$tar_err2" | tr \'A-Z\' \'a-z\')',
+    '          case "$lower_err2" in',
+    '            *unrecognized\\ option*|*unknown\\ option*|*illegal\\ option*|*invalid\\ option*|*busybox*)',
+    '              printf \'%s\\n\' "__YUYAN_TAR_FALLBACK_PLAIN__:$tar_err2" >&2',
+    '              tar -xzf "$archive" -C "$root"',
+    '              ;;',
+    '            *)',
+    '              printf \'%s\\n\' "$tar_err2" >&2',
+    '              exit 1',
+    '              ;;',
+    '          esac',
+    '        fi',
+    '        ;;',
+    '      *)',
+    '        printf \'%s\\n\' "$tar_err" >&2',
+    '        exit 1',
+    '        ;;',
+    '    esac',
+    '  fi',
+    'fi',
+    'if [ -n "$file_list" ] && [ -s "$file_list" ]; then',
+    '  (cd -- "$root" && xargs -0 chmod =rw -- < "$file_list")',
+    'fi',
+  ].join('\n');
+}
+
+/**
+ * 解压远程产物压缩包（支持 sudo 与非 sudo 两种模式）。
  * @param {Object} conn - SSH 连接
  * @param {string} remoteArchivePath - 远程压缩包路径
  * @param {string} remoteDir - 远程部署目录
+ * @param {Object} [options={}] - 解压选项
+ * @param {boolean} [options.useSudo=false] - 是否使用 sudo 解压
+ * @param {string} [options.remoteDirListPath=''] - 远程 NUL 分隔目录清单路径（非 sudo 使用）
+ * @param {string} [options.remoteFileListPath=''] - 远程 NUL 分隔文件清单路径（非 sudo 使用）
+ * @param {AbortSignal} [options.signal] - 停止信号
+ * @param {(level: string, message: string, stage?: string) => void} [options.log] - 日志函数
  * @returns {Promise<void>}
  */
-async function extractRemoteArchiveWithSudo(conn, remoteArchivePath, remoteDir) {
-  const primary = await execSsh(conn, `sudo -n tar --no-same-owner -xzf ${shellQuote(remoteArchivePath)} -C ${shellQuote(remoteDir)}`, {
-    allowFailure: true,
-    label: '解压发布产物',
-  });
-  if (primary.code === 0) return;
+export async function extractRemoteArchive(conn, remoteArchivePath, remoteDir, options = {}) {
+  const {
+    useSudo = false,
+    remoteDirListPath = '',
+    remoteFileListPath = '',
+    signal,
+    log,
+  } = options;
 
-  const primaryOutput = `${primary.stderr || ''}${primary.stdout || ''}`;
-  const unsupportedNoSameOwner = /no-same-owner|unrecognized option|unknown option|illegal option/i.test(primaryOutput);
-  if (unsupportedNoSameOwner) {
-    const fallback = await execSsh(conn, `sudo -n tar -xzf ${shellQuote(remoteArchivePath)} -C ${shellQuote(remoteDir)}`, {
+  if (useSudo) {
+    const primary = await execSsh(conn, `sudo -n tar --no-same-owner -xzf ${shellQuote(remoteArchivePath)} -C ${shellQuote(remoteDir)}`, {
       allowFailure: true,
       label: '解压发布产物',
+      signal,
     });
-    if (fallback.code === 0) return;
-    throw new Error(`解压发布产物执行失败，退出码 ${fallback.code}\n${fallback.stderr || fallback.stdout}`);
+    if (primary.code === 0) return;
+
+    const primaryOutput = `${primary.stderr || ''}${primary.stdout || ''}`;
+    if (UNSUPPORTED_TAR_OPTION_RE.test(primaryOutput)) {
+      log?.('warn', '远端 tar 不支持 --no-same-owner，已降级选项重试解压', 'upload');
+      const fallback = await execSsh(conn, `sudo -n tar -xzf ${shellQuote(remoteArchivePath)} -C ${shellQuote(remoteDir)}`, {
+        allowFailure: true,
+        label: '解压发布产物',
+        signal,
+      });
+      if (fallback.code === 0) return;
+      throw new Error(`解压发布产物执行失败，退出码 ${fallback.code}\n${fallback.stderr || fallback.stdout}`);
+    }
+
+    throw new Error(`解压发布产物执行失败，退出码 ${primary.code}\n${primary.stderr || primary.stdout}`);
+  }
+
+  const primaryCmd = buildRemoteShellCommand(
+    buildNonSudoRemoteExtractScript(),
+    [remoteDir, remoteArchivePath, remoteDirListPath, remoteFileListPath],
+    false
+  );
+  const primary = await execSsh(conn, primaryCmd, {
+    allowFailure: true,
+    label: '解压发布产物',
+    signal,
+  });
+  const primaryOutput = `${primary.stderr || ''}${primary.stdout || ''}`;
+
+  if (primary.code === 0) {
+    if (primaryOutput.includes('__YUYAN_TAR_FALLBACK__')) {
+      log?.('warn', '远端 tar 不支持 --no-same-owner / --no-overwrite-dir 等扩展选项，已自动降级参数完成解压', 'upload');
+    }
+    return;
   }
 
   throw new Error(`解压发布产物执行失败，退出码 ${primary.code}\n${primary.stderr || primary.stdout}`);
 }
 
 /**
- * 通过 /tmp 临时包和 sudo tar 上传产物。
+ * 通过「本地打包 → 单文件上传 → 远端解压」方式上传前端产物（支持 sudo 与非 sudo 模式）。
  * @param {Object} conn - SSH 连接
  * @param {string} artifactPath - 本地产物目录
  * @param {string} remoteDir - 远程部署目录
- * @param {Object} options - 上传选项
- * @param {string} options.archivePath - 本地压缩包路径
- * @param {string} options.releaseName - 发布版本名
- * @param {string[]} options.protectedSubDirs - 需要跳过的顶层目录
- * @param {AbortSignal} options.signal - 停止信号
- * @param {(level: string, message: string, stage?: string) => void} options.log - 日志函数
- * @param {string[]} options.deferRootFileNames - 需要延后发布的根目录文件名
- * @returns {Promise<number>} 上传文件数量
+ * @param {Object} [options={}] - 上传选项
+ * @param {boolean} [options.useSudo=false] - 是否使用 sudo tar 与 sudo cp
+ * @param {string} [options.archivePath] - 本地压缩包临时路径（缺省时自动生成在系统临时目录）
+ * @param {string} [options.releaseName] - 发布版本名
+ * @param {string[]} [options.protectedSubDirs=[]] - 需要跳过的顶层目录
+ * @param {AbortSignal} [options.signal] - 停止信号
+ * @param {(level: string, message: string, stage?: string) => void} [options.log] - 日志函数
+ * @param {string[]} [options.deferRootFileNames=[]] - 需要延后发布的根目录文件名
+ * @returns {Promise<{ fileCount: number, totalBytes: number, archiveBytes: number }>} 上传统计结果
  */
-async function uploadDirectoryWithSudoTar(conn, artifactPath, remoteDir, options = {}) {
+export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, options = {}) {
+  const useSudo = Boolean(options.useSudo);
   const protectedSubDirs = options.protectedSubDirs || [];
-  const archivePath = options.archivePath;
-  const releaseName = options.releaseName || createReleaseName();
-  const remoteArchivePath = `/tmp/yuyan-deploy-${releaseName}-${Math.random().toString(16).slice(2)}.tar.gz`;
   const deferRootFileNames = options.deferRootFileNames || [];
-  const deferredTempPaths = [];
-  if (!archivePath) throw new Error('sudo 上传产物缺少本地临时压缩包路径');
-  const fileCount = await countUploadableArtifactFiles(artifactPath, protectedSubDirs);
+  const releaseName = options.releaseName || createReleaseName();
+  const token = crypto.randomBytes(6).toString('hex');
+  const archivePath = options.archivePath || path.join(os.tmpdir(), `yuyan-deploy-${releaseName}-${token}.tar.gz`);
+  const localDirListPath = `${archivePath}.dirs.nul`;
+  const localFileListPath = `${archivePath}.files.nul`;
+  const remoteTmpPrefix = `/tmp/yuyan-deploy-${releaseName}-${token}`;
+  const remoteArchivePath = `${remoteTmpPrefix}.tar.gz`;
+  const remoteDirListPath = `${remoteTmpPrefix}-dirs.nul`;
+  const remoteFileListPath = `${remoteTmpPrefix}-files.nul`;
+  const remoteTmpPaths = [];
+  const localTmpPaths = [archivePath, localDirListPath, localFileListPath];
+
+  const scan = await scanUploadableArtifact(artifactPath, {
+    excludeTopLevelNames: protectedSubDirs,
+    deferRootFileNames,
+    rejectNewlineNames: !useSudo,
+  });
+
+  if (options.signal?.aborted) {
+    throw createDeployStoppedError(options.signal);
+  }
+
+  // 空产物或仅含延后根文件：跳过打包与压缩包上传，仅创建目录并照常发布 deferRoot 文件
+  if (scan.archiveFiles.length === 0) {
+    try {
+      await createRemoteDirectories(conn, remoteDir, scan.directories, {
+        useSudo,
+        signal: options.signal,
+      });
+      for (const fileName of scan.deferredFiles) {
+        const localEntryPath = path.join(artifactPath, fileName);
+        if (useSudo) {
+          const remoteTempPath = `${remoteTmpPrefix}-entry-${path.basename(fileName)}`;
+          remoteTmpPaths.push(remoteTempPath);
+          await uploadFile(conn, localEntryPath, remoteTempPath, {
+            signal: options.signal,
+            ensureDir: false,
+            label: `上传入口临时文件 ${fileName}`,
+          });
+          await execSsh(conn, `sudo -n cp ${shellQuote(remoteTempPath)} ${shellQuote(path.posix.join(remoteDir, fileName))}`, {
+            label: `发布入口文件 ${fileName}`,
+            signal: options.signal,
+          });
+        } else {
+          await uploadFile(conn, localEntryPath, path.posix.join(remoteDir, fileName), {
+            signal: options.signal,
+            ensureDir: false,
+            label: `发布入口文件 ${fileName}`,
+          });
+        }
+        options.log?.('info', `已最后发布入口文件：${fileName}`, 'upload');
+      }
+      return {
+        fileCount: scan.fileCount,
+        totalBytes: scan.totalBytes,
+        archiveBytes: 0,
+      };
+    } finally {
+      if (remoteTmpPaths.length) {
+        await execSsh(conn, `rm -f -- ${remoteTmpPaths.map((filePath) => shellQuote(filePath)).join(' ')}`, {
+          allowFailure: true,
+          label: '清理远程临时部署文件',
+        }).catch(() => {});
+      }
+    }
+  }
+
+  let archiveBytes = 0;
 
   try {
-    await createArtifactArchive(artifactPath, archivePath, protectedSubDirs, options.signal, deferRootFileNames);
-    options.log?.('info', `已打包发布产物：${fileCount} 个文件`, 'upload');
-    await uploadFile(conn, archivePath, remoteArchivePath);
-    options.log?.('info', `产物包已上传到临时目录：${remoteArchivePath}`, 'upload');
-    await extractRemoteArchiveWithSudo(conn, remoteArchivePath, remoteDir);
-    for (const fileName of deferRootFileNames) {
-      const localEntryPath = path.join(artifactPath, fileName);
-      const entryStat = await fs.stat(localEntryPath).catch(() => null);
-      if (!entryStat?.isFile()) continue;
-      const remoteTempPath = `/tmp/yuyan-deploy-entry-${releaseName}-${Math.random().toString(16).slice(2)}-${path.basename(fileName)}`;
-      deferredTempPaths.push(remoteTempPath);
-      await uploadFile(conn, localEntryPath, remoteTempPath);
-      await execSsh(conn, `sudo -n cp ${shellQuote(remoteTempPath)} ${shellQuote(path.posix.join(remoteDir, fileName))}`, {
-        label: `发布入口文件 ${fileName}`,
+    if (useSudo) {
+      await createArtifactArchive(artifactPath, archivePath, protectedSubDirs, options.signal, deferRootFileNames);
+      archiveBytes = (await fs.stat(archivePath).catch(() => null))?.size || 0;
+      options.log?.('info', `已打包发布产物：${scan.fileCount} 个文件`, 'upload');
+
+      remoteTmpPaths.push(remoteArchivePath);
+      await uploadFile(conn, archivePath, remoteArchivePath, {
+        signal: options.signal,
+        ensureDir: false,
+        label: '上传产物压缩包',
       });
-      options.log?.('info', `已最后发布入口文件：${fileName}`, 'upload');
+      options.log?.('info', `产物包已上传到临时目录：${remoteArchivePath}`, 'upload');
+
+      await extractRemoteArchive(conn, remoteArchivePath, remoteDir, {
+        useSudo: true,
+        signal: options.signal,
+        log: options.log,
+      });
+
+      for (const fileName of deferRootFileNames) {
+        const localEntryPath = path.join(artifactPath, fileName);
+        const entryStat = await fs.stat(localEntryPath).catch(() => null);
+        if (!entryStat?.isFile()) continue;
+        const remoteTempPath = `${remoteTmpPrefix}-entry-${path.basename(fileName)}`;
+        remoteTmpPaths.push(remoteTempPath);
+        await uploadFile(conn, localEntryPath, remoteTempPath, {
+          signal: options.signal,
+          ensureDir: false,
+          label: `上传入口临时文件 ${fileName}`,
+        });
+        await execSsh(conn, `sudo -n cp ${shellQuote(remoteTempPath)} ${shellQuote(path.posix.join(remoteDir, fileName))}`, {
+          label: `发布入口文件 ${fileName}`,
+          signal: options.signal,
+        });
+        options.log?.('info', `已最后发布入口文件：${fileName}`, 'upload');
+      }
+    } else {
+      const fileListPayload = `${scan.archiveFiles.map((file) => `./${file}`).join('\0')}\0`;
+      await fs.writeFile(localFileListPath, fileListPayload);
+
+      let activeRemoteDirListPath = '';
+      if (scan.directories.length > 0) {
+        const dirListPayload = `${scan.directories.map((dir) => `./${dir}`).join('\0')}\0`;
+        await fs.writeFile(localDirListPath, dirListPayload);
+        activeRemoteDirListPath = remoteDirListPath;
+      }
+
+      await createArtifactArchiveFromList(artifactPath, archivePath, localFileListPath, options.signal);
+      archiveBytes = (await fs.stat(archivePath).catch(() => null))?.size || 0;
+      options.log?.('info', `已打包发布产物：${scan.fileCount} 个文件`, 'upload');
+
+      remoteTmpPaths.push(remoteArchivePath);
+      await uploadFile(conn, archivePath, remoteArchivePath, {
+        signal: options.signal,
+        ensureDir: false,
+        label: '上传产物压缩包',
+      });
+      options.log?.('info', `产物包已上传到临时目录：${remoteArchivePath}`, 'upload');
+
+      remoteTmpPaths.push(remoteFileListPath);
+      await uploadFile(conn, localFileListPath, remoteFileListPath, {
+        signal: options.signal,
+        ensureDir: false,
+        label: '上传产物文件清单',
+      });
+
+      if (activeRemoteDirListPath) {
+        remoteTmpPaths.push(activeRemoteDirListPath);
+        await uploadFile(conn, localDirListPath, activeRemoteDirListPath, {
+          signal: options.signal,
+          ensureDir: false,
+          label: '上传产物目录清单',
+        });
+      }
+
+      await extractRemoteArchive(conn, remoteArchivePath, remoteDir, {
+        useSudo: false,
+        remoteDirListPath: activeRemoteDirListPath,
+        remoteFileListPath,
+        signal: options.signal,
+        log: options.log,
+      });
+
+      for (const fileName of scan.deferredFiles) {
+        const localEntryPath = path.join(artifactPath, fileName);
+        await uploadFile(conn, localEntryPath, path.posix.join(remoteDir, fileName), {
+          signal: options.signal,
+          ensureDir: false,
+          label: `发布入口文件 ${fileName}`,
+        });
+        options.log?.('info', `已最后发布入口文件：${fileName}`, 'upload');
+      }
     }
-    return fileCount;
+
+    return {
+      fileCount: scan.fileCount,
+      totalBytes: scan.totalBytes,
+      archiveBytes,
+    };
   } finally {
-    await fs.rm(archivePath, { force: true }).catch(() => {});
-    await execSsh(conn, `rm -f ${shellQuote(remoteArchivePath)}`, {
-      allowFailure: true,
-      label: '清理远程临时产物包',
-    }).catch(() => {});
-    if (deferredTempPaths.length) {
-      await execSsh(conn, `rm -f ${deferredTempPaths.map((filePath) => shellQuote(filePath)).join(' ')}`, {
+    await Promise.all(localTmpPaths.map((filePath) => fs.rm(filePath, { force: true }).catch(() => {})));
+    if (remoteTmpPaths.length) {
+      await execSsh(conn, `rm -f -- ${remoteTmpPaths.map((filePath) => shellQuote(filePath)).join(' ')}`, {
         allowFailure: true,
-        label: '清理远程入口临时文件',
+        label: '清理远程临时部署文件',
       }).catch(() => {});
     }
   }
+}
+
+/**
+ * 探测远端服务器是否可执行 tar（非取消/租约异常时不抛错）。
+ * @param {Object} conn - SSH 连接
+ * @param {{ useSudo?: boolean, signal?: AbortSignal }} [options={}] - 探测选项
+ * @returns {Promise<{ available: boolean, output: string }>} 探测结果
+ */
+export async function probeRemoteTarAvailable(conn, options = {}) {
+  const { useSudo = false, signal } = options;
+  const cmd = useSudo
+    ? 'command -v tar >/dev/null 2>&1 && sudo -n tar --help >/dev/null 2>&1'
+    : 'command -v tar >/dev/null 2>&1';
+  try {
+    const result = await execSsh(conn, cmd, {
+      allowFailure: true,
+      label: '校验远程 tar',
+      signal,
+    });
+    const output = `${result.stderr || ''}${result.stdout || ''}`.trim();
+    return { available: result.code === 0, output };
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.code === 'ERR_CANCELED' || error?.code === 'deploy_lease_lost') {
+      throw error;
+    }
+    return { available: false, output: error?.message || String(error) };
+  }
+}
+
+/**
+ * 统一调度前端产物上传：sudoTar 走 sudo 打包上传；sftp（用户可写）优先走非 sudo 打包上传，远端无 tar 时自动回退逐文件上传。
+ * @param {Object} conn - SSH 连接
+ * @param {string} artifactPath - 本地产物目录
+ * @param {string} remoteDir - 远程部署目录
+ * @param {Object} [options={}] - 上传选项
+ * @param {'sftp'|'sudoTar'} [options.uploadMode='sftp'] - 部署目录访问模式
+ * @param {string} [options.archivePath] - 本地压缩包临时路径
+ * @param {string} [options.releaseName] - 发布版本名
+ * @param {string[]} [options.protectedSubDirs=[]] - 受保护的顶层目录
+ * @param {string[]} [options.deferRootFileNames=['index.html']] - 延后发布的根目录文件名
+ * @param {AbortSignal} [options.signal] - 停止信号
+ * @param {(level: string, message: string, stage?: string) => void} [options.log] - 日志回调
+ * @returns {Promise<{ fileCount: number, totalBytes: number, archiveBytes: number, mode: 'sudoTar'|'archive'|'sftpFallback' }>} 上传结果
+ */
+export async function uploadFrontendArtifact(conn, artifactPath, remoteDir, options = {}) {
+  const {
+    uploadMode = 'sftp',
+    archivePath,
+    releaseName,
+    protectedSubDirs = [],
+    deferRootFileNames = ['index.html'],
+    signal,
+    log,
+  } = options;
+
+  if (uploadMode === 'sudoTar') {
+    const result = await uploadDirectoryAsArchive(conn, artifactPath, remoteDir, {
+      useSudo: true,
+      archivePath,
+      releaseName,
+      protectedSubDirs,
+      deferRootFileNames,
+      signal,
+      log,
+    });
+    return { ...result, mode: 'sudoTar' };
+  }
+
+  const tarProbe = await probeRemoteTarAvailable(conn, { useSudo: false, signal });
+  if (tarProbe.available) {
+    const result = await uploadDirectoryAsArchive(conn, artifactPath, remoteDir, {
+      useSudo: false,
+      archivePath,
+      releaseName,
+      protectedSubDirs,
+      deferRootFileNames,
+      signal,
+      log,
+    });
+    return { ...result, mode: 'archive' };
+  }
+
+  log?.('warn', '远端缺少 tar，回退逐文件上传', 'upload');
+  let uploaded = 0;
+  let totalBytes = 0;
+  await uploadDirectory(
+    conn,
+    artifactPath,
+    remoteDir,
+    ({ remotePath, size }) => {
+      uploaded += 1;
+      if (Number.isFinite(size) && size >= 0) totalBytes += size;
+      if (uploaded <= 5 || uploaded % 30 === 0) {
+        log?.('info', `已上传：${remotePath}`, 'upload');
+      }
+    },
+    {
+      excludeTopLevelNames: protectedSubDirs,
+      deferRootFileNames,
+      signal,
+    }
+  );
+  return {
+    fileCount: uploaded,
+    totalBytes,
+    archiveBytes: 0,
+    mode: 'sftpFallback',
+  };
 }
 
 /**
@@ -1807,12 +2288,8 @@ function buildRemoteShellCommand(script, args = [], useSudo = false) {
  * @returns {Promise<void>}
  */
 async function assertRemoteTarAvailable(conn) {
-  const result = await execSsh(conn, 'command -v tar >/dev/null 2>&1 && sudo -n tar --help >/dev/null 2>&1', {
-    allowFailure: true,
-    label: '校验远程 tar',
-  });
-  if (result.code === 0) return;
-  const output = `${result.stderr || ''}${result.stdout || ''}`.trim();
+  const { available, output } = await probeRemoteTarAvailable(conn, { useSudo: true });
+  if (available) return;
   throw new Error(`远程服务器未安装 tar，或 sudo 环境无法执行 tar，不能使用 sudo 上传产物。${output ? `\n${output}` : ''}`);
 }
 
@@ -2566,6 +3043,26 @@ export async function cleanupExpiredStagingAndTrash(conn, rootPath, useSudo = fa
   } catch (error) {
     if (typeof log === 'function') {
       log('warn', `清理过期暂存目录失败：${error.message || error}`, 'cleanup');
+    }
+  }
+}
+
+/**
+ * 尽力清理远端 /tmp 下属于当前 SSH 用户、超过 120 分钟的残留部署临时文件（yuyan-deploy-*）。
+ * 用于兜底租约丢失导致连接被销毁、finally 无法执行 rm 的残留清理。
+ * @param {Object} conn - SSH 连接
+ * @param {Function} [log] - 日志记录函数
+ */
+export async function cleanupExpiredRemoteDeployTempFiles(conn, log = null) {
+  const cmd = `find /tmp -maxdepth 1 -type f -name 'yuyan-deploy-*' -user "$(id -un)" -mmin +120 -exec rm -f {} +`;
+  try {
+    await execSsh(conn, cmd, {
+      allowFailure: true,
+      label: '清理过期远程临时部署文件',
+    });
+  } catch (error) {
+    if (typeof log === 'function') {
+      log('warn', `清理过期远程临时部署文件失败：${error?.message || error}`, 'cleanup');
     }
   }
 }
@@ -4100,6 +4597,7 @@ function requireEditableNginxConfPath(target, nginxInstance) {
  * @returns {Promise<{content: string, path: string, sha256: string, exists: boolean, encodingWarning: boolean}>} 配置内容
  */
 export async function readNginxConfig(targetId) {
+  const deployStartedAt = Date.now();
   const { target, server, nginxInstance } = await getTargetContext(targetId);
   const confPath = requireEditableNginxConfPath(target, nginxInstance);
   const useSudo = resolveNginxConfUseSudo(server, nginxInstance);
@@ -4121,6 +4619,7 @@ export async function readNginxConfig(targetId) {
  * @returns {Promise<Object>} 快照详情
  */
 export async function getTargetNginxCentralSnapshot(targetId) {
+  const deployStartedAt = Date.now();
   const { target, server, nginxInstance } = await getTargetContext(targetId);
   const confPath = requireEditableNginxConfPath(target, nginxInstance);
   return readNginxConfigSnapshot({ serverId: server.id, filePath: confPath, teamId: target.team_id });
@@ -4132,6 +4631,7 @@ export async function getTargetNginxCentralSnapshot(targetId) {
  * @returns {Promise<Object>} 历史列表与当前文件摘要
  */
 export async function listNginxConfigHistory(targetId) {
+  const deployStartedAt = Date.now();
   const { target, server, nginxInstance } = await getTargetContext(targetId);
   const confPath = requireEditableNginxConfPath(target, nginxInstance);
   const useSudo = resolveNginxConfUseSudo(server, nginxInstance);
@@ -4157,6 +4657,7 @@ export async function listNginxConfigHistory(targetId) {
  * @returns {Promise<Object>} 历史版本内容
  */
 export async function readNginxConfigHistoryItem(targetId, name) {
+  const deployStartedAt = Date.now();
   const { target, server, nginxInstance } = await getTargetContext(targetId);
   const confPath = requireEditableNginxConfPath(target, nginxInstance);
   // 先做词法校验，非法文件名不建立 SSH 连接
@@ -4298,6 +4799,7 @@ export async function performNginxConfigSave(conn, { server, nginxInstance, conf
  * @returns {Promise<Object>} 保存结果（含新的线上摘要 sha256）
  */
 export async function saveNginxConfig(targetId, payload) {
+  const deployStartedAt = Date.now();
   const { target, server, nginxInstance } = await getTargetContext(targetId);
   const confPath = requireEditableNginxConfPath(target, nginxInstance);
   const testHooks = getTestHooks();
@@ -4361,7 +4863,11 @@ export async function testTargetNginx(targetId) {
  */
 export async function deployTarget(targetId, payload, emit) {
   // 发布期间持有工作区租约，闲置清理不会删除该目标的构建工作区（#42）
-  return withTargetWorkspaceLease(targetId, () => deployTargetInLease(targetId, payload, emit));
+  const record = await withTargetWorkspaceLease(targetId, () => deployTargetInLease(targetId, payload, emit));
+  if (record) {
+    emitReleaseEffective({ record, requestContext: getRequestContext() });
+  }
+  return record;
 }
 
 /** reload 执行期间租约丢失时写入日志与记录的统一提示。 */
@@ -4424,6 +4930,7 @@ async function finalizeEffectiveRecordSafely(recordId, payload, log) {
  * @returns {Promise<Object>} 发布结果
  */
 async function deployTargetInLease(targetId, payload, emit) {
+  const deployStartedAt = Date.now();
   const { target, server, nginxInstance } = await getTargetContext(targetId);
   if (target.projectType === 'backend') return deployBackendTarget(targetId, payload, emit);
   const protectedSubDirs = await resolveProtectedSubDirs(target);
@@ -4442,6 +4949,11 @@ async function deployTargetInLease(targetId, payload, emit) {
     logs.push({ level, message, stage, ...(source ? { source } : {}), ...(extra?.code ? { code: extra.code } : {}), timestamp: new Date().toISOString() });
     emit?.log(level, message, stage, source, extra);
   };
+  const autoSyncNote = String(payload.autoSyncNote || '').trim();
+  if (autoSyncNote) {
+    // 由上游自动同步触发时写入目标发布记录日志，供 UAT 记录溯源（SSE 事件已由 executePreparedPromotion 提前发出）
+    logs.push({ level: 'info', message: autoSyncNote, stage: 'validate', timestamp: new Date().toISOString() });
+  }
   log('info', `操作人 ${operator} 发起发布`, 'validate');
   log('info', `保留子目录：${protectedSubDirs.length ? protectedSubDirs.join('、') : '无'}`, 'validate');
   log('info', `资源上传策略：${getUploadStrategyLabel(uploadStrategy)}`, 'validate');
@@ -4495,6 +5007,17 @@ async function deployTargetInLease(targetId, payload, emit) {
   let cleanupPlan = null;
   let uploadableFiles = [];
   let deployAccess = { useSudo: deployUseSudo, uploadMode: 'sftp', userWritable: false };
+  const transferMetrics = createTransferMetrics({ log, stage: 'upload' });
+  if (Array.isArray(preparedArtifact?.transferPhases)) {
+    for (const phase of preparedArtifact.transferPhases) {
+      transferMetrics.addPhase(phase);
+    }
+  }
+  const transferWallClockOrigin = Number(preparedArtifact?.transferStartedAt) > 0
+    ? Number(preparedArtifact.transferStartedAt)
+    : deployStartedAt;
+  const getTransferWallClockMs = () => Math.max(0, Date.now() - transferWallClockOrigin);
+  let transferSummaryLogged = false;
   let currentStage = 'validate';
   let currentPercent = 0;
 
@@ -4522,11 +5045,17 @@ async function deployTargetInLease(targetId, payload, emit) {
       const isSharedRoot = isSharedDeployRoot({ target, allServerTargets, nginxInstance });
       const hasExtraCleanup = Array.isArray(payload.extraCleanupNames) && payload.extraCleanupNames.length > 0;
       if (hasExtraCleanup && payload.cleanReplaceConfirmed !== true) {
-        throw new Error('额外清理项需要二次确认后才能发布');
+        throw Object.assign(new Error('额外清理项需要二次确认后才能发布'), {
+          code: 'extra_cleanup_confirmation_required',
+          cleanupGate: true,
+        });
       }
       if (isSharedRoot) {
         if (!target.cleanupConfirmedFingerprint && payload.cleanReplaceConfirmed !== true) {
-          throw new Error('该共享根目录此前未确认过清理范围或服务器目录已有变化，请先前往界面确认发布一次');
+          throw Object.assign(new Error('该共享根目录此前未确认过清理范围或服务器目录已有变化，请先前往界面确认发布一次'), {
+            code: 'first_confirmation_required',
+            cleanupGate: true,
+          });
         }
       }
     }
@@ -4895,8 +5424,9 @@ async function deployTargetInLease(targetId, payload, emit) {
           if (isBackend) {
           throw new Error('后端目标必须使用版本化后端发布流程');
         } else {
-          // 拿到锁之后、探测之前，清理过期的暂存与垃圾箱目录（超过 60 分钟）
+          // 拿到锁之后、探测之前，清理过期的暂存与垃圾箱目录（超过 60 分钟）及残留 /tmp 临时部署文件（超过 120 分钟）
           await cleanupExpiredStagingAndTrash(conn, currentRealRoot, deployUseSudo, log);
+          await cleanupExpiredRemoteDeployTempFiles(conn, log);
 
           // 加锁后重新探测部署根目录的真实路径与顶层条目（优先读取固定/外置仓清单，同步传入 otherTargetRoots）
           const probe = await detectDeployRoot(conn, target.deployRoot, deployUseSudo, {
@@ -5021,7 +5551,10 @@ async function deployTargetInLease(targetId, payload, emit) {
           });
 
           if (!publishGateResult.allowed) {
-            throw new Error(publishGateResult.reason || '清理范围门禁校验未通过，已中止发布');
+            throw Object.assign(new Error(publishGateResult.reason || '清理范围门禁校验未通过，已中止发布'), {
+              code: publishGateResult.code || 'cleanup_gate_blocked',
+              cleanupGate: true,
+            });
           }
 
           cleanupPlan = computeCleanupPlan({
@@ -5092,55 +5625,60 @@ async function deployTargetInLease(targetId, payload, emit) {
           }
 
           // 4. 拆成两次独立执行：备份成功后立刻置 backupCreated = true，再执行暂存/清空
-          if (useCasBackup) {
-            const casRes = await execSsh(
-              conn,
-              buildCasBackupDeployRootCommand({
-                rootPath: realRoot,
-                backupPath,
-                objectsDir: activeStateLayout.objectsDir,
-                manifestDir: activeStateLayout.manifestDir,
-                legacyManifestDir: activeStateLayout.legacyManifestDir,
-                kind: backupKind,
-                protectedSubDirs,
-                namesToBackup,
-                hashedDirs,
-                meta: { releaseName, branch, commitSha },
-                useSudo: deployUseSudo,
-              }),
-              { label: '执行外置 CAS 去重备份' }
-            );
-            backupCreated = true;
-            const casStats = parseCasBackupOutput(casRes.stdout);
-            const logicalMb = (casStats.logicalBytes / (1024 * 1024)).toFixed(2);
-            const newMb = (casStats.newObjectBytes / (1024 * 1024)).toFixed(2);
-            const savedPct = casStats.logicalBytes > 0
-              ? Math.round((casStats.dedupSavedBytes / casStats.logicalBytes) * 100)
-              : 0;
-            log(
-              'info',
-              `CAS 备份已完成（类型：${backupKind}，路径：${backupPath}，条目：${namesToBackup.join('、') || '无'}，逻辑体积 ${logicalMb} MB / 新增对象 ${newMb} MB / 去重节省 ${savedPct}%）`,
-              'upload'
-            );
-          } else {
-            await execSsh(
-              conn,
-              [
-                buildRemoteMkdirCommand(backupPath, deployUseSudo),
-                buildBackupDeployRootCommand(realRoot, backupPath, protectedSubDirs, deployUseSudo, {
+          const endBackupPhase = transferMetrics.startPhase('backup', '备份');
+          try {
+            if (useCasBackup) {
+              const casRes = await execSsh(
+                conn,
+                buildCasBackupDeployRootCommand({
+                  rootPath: realRoot,
+                  backupPath,
+                  objectsDir: activeStateLayout.objectsDir,
+                  manifestDir: activeStateLayout.manifestDir,
+                  legacyManifestDir: activeStateLayout.legacyManifestDir,
                   kind: backupKind,
+                  protectedSubDirs,
                   namesToBackup,
-                  isOverlayUpload,
                   hashedDirs,
-                  manifestDir: activeStateLayout?.manifestDir || '',
+                  meta: { releaseName, branch, commitSha },
+                  useSudo: deployUseSudo,
                 }),
-              ].join(' && '),
-              {
-                label: '备份部署目录',
-              }
-            );
-            backupCreated = true;
-            log('info', `备份已完成（路径：${backupPath}，包含顶层条目：${namesToBackup.join('、') || '无'}）`, 'upload');
+                { label: '执行外置 CAS 去重备份' }
+              );
+              backupCreated = true;
+              const casStats = parseCasBackupOutput(casRes.stdout);
+              const logicalMb = (casStats.logicalBytes / (1024 * 1024)).toFixed(2);
+              const newMb = (casStats.newObjectBytes / (1024 * 1024)).toFixed(2);
+              const savedPct = casStats.logicalBytes > 0
+                ? Math.round((casStats.dedupSavedBytes / casStats.logicalBytes) * 100)
+                : 0;
+              log(
+                'info',
+                `CAS 备份已完成（类型：${backupKind}，路径：${backupPath}，条目：${namesToBackup.join('、') || '无'}，逻辑体积 ${logicalMb} MB / 新增对象 ${newMb} MB / 去重节省 ${savedPct}%）`,
+                'upload'
+              );
+            } else {
+              await execSsh(
+                conn,
+                [
+                  buildRemoteMkdirCommand(backupPath, deployUseSudo),
+                  buildBackupDeployRootCommand(realRoot, backupPath, protectedSubDirs, deployUseSudo, {
+                    kind: backupKind,
+                    namesToBackup,
+                    isOverlayUpload,
+                    hashedDirs,
+                    manifestDir: activeStateLayout?.manifestDir || '',
+                  }),
+                ].join(' && '),
+                {
+                  label: '备份部署目录',
+                }
+              );
+              backupCreated = true;
+              log('info', `备份已完成（路径：${backupPath}，包含顶层条目：${namesToBackup.join('、') || '无'}）`, 'upload');
+            }
+          } finally {
+            endBackupPhase();
           }
 
           if (!isOverlayUpload) {
@@ -5171,40 +5709,55 @@ async function deployTargetInLease(targetId, payload, emit) {
             log('info', '覆盖上传模式已跳过清空部署目录，旧 hash 静态资源将暂时保留', 'upload');
           }
 
+          const endUploadPhase = transferMetrics.startPhase('upload', '上传');
           let uploaded = 0;
-          if (deployAccess.uploadMode === 'sudoTar') {
-            uploaded = await uploadDirectoryWithSudoTar(conn, artifactPath, realRoot, {
+          try {
+            const uploadResult = await uploadFrontendArtifact(conn, artifactPath, realRoot, {
+              uploadMode: deployAccess.uploadMode,
               archivePath: path.join(workspaceRoot, `artifact-${releaseName}.tar.gz`),
               releaseName,
               protectedSubDirs,
+              deferRootFileNames: ['index.html'],
               signal,
               log,
-              deferRootFileNames: ['index.html'],
             });
-          } else {
-            await uploadDirectory(conn, artifactPath, realRoot, ({ remotePath }) => {
-              uploaded += 1;
-              if (uploaded <= 5 || uploaded % 30 === 0) {
-                log('info', `已上传：${remotePath}`, 'upload');
-              }
-            }, { excludeTopLevelNames: protectedSubDirs, deferRootFileNames: ['index.html'] });
+            uploaded = uploadResult.fileCount;
+            endUploadPhase({
+              files: uploadResult.fileCount,
+              bytes: uploadResult.totalBytes,
+              ...(uploadResult.archiveBytes > 0 ? { archiveBytes: uploadResult.archiveBytes } : {}),
+            });
+          } finally {
+            endUploadPhase();
           }
           log('success', `产物上传完成，共 ${uploaded} 个文件`, 'upload');
 
           if (target.enableNginxTest) {
             stage('nginx', 82, '校验 Nginx', `执行 ${getNginxCommandLabel(server, nginxInstance, 'test')}`);
-            const testResult = await runNginxTest(conn, server, nginxInstance);
-            log('success', `${testResult.stderr || testResult.stdout}`.trim() || 'nginx -t 校验通过', 'nginx');
+            const endNginxTestPhase = transferMetrics.startPhase('nginxTest', 'Nginx 校验', { stage: 'nginx' });
+            try {
+              const testResult = await runNginxTest(conn, server, nginxInstance);
+              log('success', `${testResult.stderr || testResult.stdout}`.trim() || 'nginx -t 校验通过', 'nginx');
+            } finally {
+              endNginxTestPhase();
+            }
           }
 
           if (target.enableNginxReload) {
             stage('reload', 92, '重载 Nginx', `执行 ${getNginxCommandLabel(server, nginxInstance, 'reload')}`);
-            reloadInFlight = true;
-            await reloadNginx(conn, server, nginxInstance);
-            reloadInFlight = false;
-            log('success', 'Nginx 重载完成', 'reload');
+            const endReloadPhase = transferMetrics.startPhase('reload', 'Reload', { stage: 'reload' });
+            try {
+              reloadInFlight = true;
+              await reloadNginx(conn, server, nginxInstance);
+              reloadInFlight = false;
+              log('success', 'Nginx 重载完成', 'reload');
+            } finally {
+              endReloadPhase();
+            }
           }
           releaseEffective = true;
+          transferMetrics.logSummary(undefined, { wallClockMs: getTransferWallClockMs() });
+          transferSummaryLogged = true;
           await markReleaseStateSafely(record.id, RECORD_RELEASE_STATES.effective, {
             commitSha,
             commitMessage,
@@ -5216,6 +5769,10 @@ async function deployTargetInLease(targetId, payload, emit) {
           }, log);
         }
         } catch (deployError) {
+          if (!transferSummaryLogged) {
+            transferMetrics.logSummary('失败前', { wallClockMs: getTransferWallClockMs() });
+            transferSummaryLogged = true;
+          }
           if (!releaseEffective && reloadInFlight && isReloadOutcomeUnknownError(deployError)) {
             // reload 可能已在服务器执行完毕：不自动恢复目录（租约已失效，恢复会覆盖接管方的操作），只留证据请人工确认
             log('error', `${RELOAD_OUTCOME_UNKNOWN_MESSAGE}；本次不自动恢复部署目录${backupPath ? `，发布前备份保留在：${backupPath}` : ''}`, 'reload');

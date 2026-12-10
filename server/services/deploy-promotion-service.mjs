@@ -519,6 +519,11 @@ export async function executePreparedPromotion(prepared, payload = {}, emit = nu
   const operator = String(payload.operator || '').trim() || '未知操作人';
   const signal = payload.signal;
   const log = (level, message, stage = '') => emit?.log?.(level, message, stage);
+  const autoSyncNote = String(payload.autoSyncNote || '').trim();
+
+  if (autoSyncNote) {
+    log('info', autoSyncNote, 'validate');
+  }
 
   if (createdManagedTarget) {
     log('info', `已在 ${toStage.envLabel} 自动派生编排托管目标 #${downstreamTarget.id}：${downstreamTarget.deployRoot}`, 'validate');
@@ -551,6 +556,7 @@ export async function executePreparedPromotion(prepared, payload = {}, emit = nu
       forceInstallDependencies: Boolean(payload.forceInstallDependencies),
       recordAction: 'promote',
       promotionMeta,
+      ...(autoSyncNote ? { autoSyncNote } : {}),
       signal,
     };
 
@@ -575,6 +581,8 @@ export async function executePreparedPromotion(prepared, payload = {}, emit = nu
         commitSha: sourceVersion.commitSha || '',
         commitMessage: sourceVersion.commitMessage || latestSourceRecord?.commitMessage || '',
         commitAuthor: latestSourceRecord?.commitAuthor || sourceVersion.operator || '',
+        transferPhases: Array.isArray(extracted.transferPhases) ? extracted.transferPhases : [],
+        ...(Number(extracted.transferStartedAt) > 0 ? { transferStartedAt: Number(extracted.transferStartedAt) } : {}),
       };
     } else {
       if (!sourceVersion.commitSha) {
@@ -675,11 +683,11 @@ export function computeBatchOverallStatus(items = []) {
  * 发起批量同步任务：每项独立走统一调度器与目录锁，单项失败不阻断其余项，结果持久化可查可重试。
  * @param {number} pipelineId - 编排链路 ID
  * @param {Object} payload - 批量请求参数
- * @param {{ scheduleTargetTask: Function, gitlabToken?: string }} deps - 调度器注入依赖
+ * @param {{ scheduleTargetTask: Function, gitlabToken?: string, onItemSettled?: (itemState: Object, info: { batchId: string, record?: Object, error?: Error }) => (void | Promise<void>) }} deps - 调度器注入依赖
  * @returns {Promise<Object>} 创建后的批次对象
  */
 export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
-  const { scheduleTargetTask, gitlabToken = '' } = deps;
+  const { scheduleTargetTask, gitlabToken = '', onItemSettled = null } = deps;
   if (typeof scheduleTargetTask !== 'function') {
     throw new Error('缺少批量任务调度器依赖');
   }
@@ -702,8 +710,20 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
   const operator = String(payload.operator || '').trim() || '未知操作人';
   const batchId = `batch-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const reqCtx = getRequestContext();
+  const notifyItemSettled = (itemState, info = {}) => {
+    if (typeof onItemSettled !== 'function') return;
+    try {
+      const maybePromise = onItemSettled({ ...itemState }, { batchId, ...info });
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {});
+      }
+    } catch {
+      // 回调异常绝不影响批量同步主流程
+    }
+  };
 
   const preparedEntries = [];
+  const precheckFailedSettlements = [];
   const initialItems = [];
 
   for (const rawItem of rawItems) {
@@ -733,6 +753,7 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
         message: '等待调度执行',
         recordId: 0,
         taskId: null,
+        errorCode: '',
         error: '',
         startedAt: new Date().toISOString(),
         finishedAt: '',
@@ -741,7 +762,7 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
       preparedEntries.push({ prepared, rawItem, itemState });
     } catch (error) {
       const fallbackTarget = await getTarget(sourceTargetId).catch(() => null);
-      initialItems.push({
+      const failedItem = {
         sourceTargetId,
         downstreamTargetId: 0,
         projectName: fallbackTarget?.projectName || `#${sourceTargetId}`,
@@ -757,10 +778,13 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
         message: '预检校验失败',
         recordId: 0,
         taskId: null,
+        errorCode: String(error?.code || ''),
         error: error?.message || '初始化同步失败',
         startedAt: new Date().toISOString(),
         finishedAt: new Date().toISOString(),
-      });
+      };
+      initialItems.push(failedItem);
+      precheckFailedSettlements.push({ itemState: failedItem, error });
     }
   }
 
@@ -776,6 +800,10 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
     finishedAt: overallInitStatus === 'running' ? '' : new Date().toISOString(),
   });
 
+  for (const failedEntry of precheckFailedSettlements) {
+    notifyItemSettled(failedEntry.itemState, { error: failedEntry.error });
+  }
+
   // 串行写盘更新锁，防止多任务并发 finish 时互相覆盖 items_json
   let persistChain = Promise.resolve();
   const persistBatchSnapshot = () => {
@@ -790,8 +818,11 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
     return persistChain;
   };
 
+  const scheduleFailedSettlements = [];
+
   for (const entry of preparedEntries) {
     const { prepared, rawItem, itemState } = entry;
+    const itemAutoSyncNote = String(rawItem?.autoSyncNote || payload.autoSyncNote || '').trim();
     try {
       const { task, promise } = await scheduleTargetTask({
         targetId: prepared.downstreamTarget.id,
@@ -812,6 +843,7 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
                 extraCleanupNames: rawItem.extraCleanupNames,
                 cleanReplaceConfirmed: rawItem.cleanReplaceConfirmed,
                 confirmedFingerprint: rawItem.confirmedFingerprint,
+                ...(itemAutoSyncNote ? { autoSyncNote: itemAutoSyncNote } : {}),
                 signal,
               },
               emit
@@ -826,34 +858,46 @@ export async function startBatchPromotion(pipelineId, payload = {}, deps = {}) {
 
       promise
         .then((record) => {
-          itemState.status = record?.status === 'stopped' ? 'stopped' : 'success';
-          itemState.stage = record?.status === 'stopped' ? 'cancel' : 'finish';
-          itemState.percent = record?.status === 'stopped' ? itemState.percent : 100;
+          const stopped = record?.status === 'stopped';
+          itemState.status = stopped ? 'stopped' : 'success';
+          itemState.stage = stopped ? 'cancel' : 'finish';
+          itemState.percent = stopped ? itemState.percent : 100;
           itemState.recordId = Number(record?.id || 0);
-          itemState.message = record?.status === 'stopped' ? '任务已停止' : '同步成功';
+          itemState.message = stopped ? '任务已停止' : '同步成功';
+          itemState.errorCode = stopped ? 'stopped' : '';
           itemState.error = '';
           itemState.finishedAt = new Date().toISOString();
-          return persistBatchSnapshot();
+          return persistBatchSnapshot().then(() => {
+            notifyItemSettled(itemState, { record });
+          });
         })
         .catch((err) => {
           itemState.status = 'failed';
           itemState.stage = 'error';
           itemState.recordId = Number(err?.deployRecord?.id || itemState.recordId || 0);
+          itemState.errorCode = String(err?.code || '');
           itemState.error = err?.message || '同步执行失败';
           itemState.message = itemState.error;
           itemState.finishedAt = new Date().toISOString();
-          return persistBatchSnapshot();
+          return persistBatchSnapshot().then(() => {
+            notifyItemSettled(itemState, { error: err });
+          });
         });
     } catch (scheduleErr) {
       itemState.status = 'failed';
       itemState.stage = 'queued';
+      itemState.errorCode = String(scheduleErr?.code || '');
       itemState.error = scheduleErr?.message || '任务调度失败';
       itemState.message = itemState.error;
       itemState.finishedAt = new Date().toISOString();
+      scheduleFailedSettlements.push({ itemState, error: scheduleErr });
     }
   }
 
   await persistBatchSnapshot();
+  for (const failedEntry of scheduleFailedSettlements) {
+    notifyItemSettled(failedEntry.itemState, { error: failedEntry.error });
+  }
   return getPromotionBatch(batchId);
 }
 

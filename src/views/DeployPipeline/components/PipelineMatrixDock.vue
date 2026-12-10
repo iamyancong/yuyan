@@ -8,6 +8,7 @@ import {
 } from '@ant-design/icons-vue';
 import type { DeployTarget } from '@/api/deploy';
 import type {
+  AutoSyncOverrideValue,
   DeployPipelineMatrix,
   DeployPipelineOverridePayload,
   PipelineMatrixRow,
@@ -33,17 +34,20 @@ const props = defineProps<{
   readonly?: boolean;
   /** 中心服务不可用 / 数据加载失败：批量同步等写操作置灰并说明 */
   centralUnavailable?: boolean;
+  /** 批量设置自动同步进行中 */
+  batchAutoSyncLoading?: boolean;
 }>();
 
 const emit = defineEmits<{
-  (e: 'update:filterPill', value: PipelineMatrixFilterPill): void;
-  (e: 'update:keyword', value: string): void;
-  (e: 'update:selectedSourceTargetIds', value: number[]): void;
-  (e: 'promoteRow', row: PipelineMatrixRow): void;
-  (e: 'openBatchPromote'): void;
-  (e: 'saveOverride', payload: DeployPipelineOverridePayload, tip?: string): void;
-  (e: 'deleteOverride', overrideId: number): void;
-  (e: 'goDeployCenter'): void;
+  'update:filterPill': [value: PipelineMatrixFilterPill];
+  'update:keyword': [value: string];
+  'update:selectedSourceTargetIds': [value: number[]];
+  promoteRow: [row: PipelineMatrixRow];
+  openBatchPromote: [];
+  batchSetAutoSync: [value: AutoSyncOverrideValue];
+  saveOverride: [payload: DeployPipelineOverridePayload, tip?: string];
+  deleteOverride: [overrideId: number];
+  goDeployCenter: [];
 }>();
 
 const collapsed = ref(false);
@@ -163,12 +167,14 @@ onUnmounted(() => {
         :selected-source-target-ids="selectedSourceTargetIds"
         :readonly="readonly"
         :central-unavailable="centralUnavailable"
+        :batch-auto-sync-loading="batchAutoSyncLoading"
         fit-container
         @update:filter-pill="(v) => emit('update:filterPill', v)"
         @update:keyword="(v) => emit('update:keyword', v)"
         @update:selected-source-target-ids="(v) => emit('update:selectedSourceTargetIds', v)"
         @promote-row="(row) => emit('promoteRow', row)"
         @open-batch-promote="emit('openBatchPromote')"
+        @batch-set-auto-sync="(val) => emit('batchSetAutoSync', val)"
         @save-override="(payload, tip) => emit('saveOverride', payload, tip)"
         @delete-override="(oid) => emit('deleteOverride', oid)"
       />

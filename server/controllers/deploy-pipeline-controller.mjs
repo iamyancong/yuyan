@@ -33,7 +33,12 @@ import {
   getActiveTargetTaskSnapshot,
   scheduleBackgroundTargetTask,
 } from './deploy-controller.mjs';
+import { configureAutoSync } from '../services/deploy-auto-sync-service.mjs';
+import { batchSetPipelineOverrideAutoSync } from '../services/deploy-pipeline-override-batch.mjs';
 import { publishDeployEvent } from '../services/deploy-event-service.mjs';
+
+// 注入后台任务调度器并注册发布生效监听（幂等，避免 service → controller 循环依赖）
+configureAutoSync({ scheduleTargetTask: scheduleBackgroundTargetTask });
 
 /**
  * 统一错误响应输出。
@@ -158,6 +163,16 @@ export async function handleUpsertPipelineOverride(req, res) {
   try {
     const data = await upsertPipelineOverride(Number(req.params.id), req.body || {});
     publishDeployEvent({ domains: ['pipelines'] });
+    res.json({ success: true, data });
+  } catch (error) {
+    sendPipelineError(res, error, 400);
+  }
+}
+
+/** 批量设置多个应用的自动同步覆盖规则 */
+export async function handleBatchSetPipelineOverrideAutoSync(req, res) {
+  try {
+    const data = await batchSetPipelineOverrideAutoSync(Number(req.params.id), req.body || {});
     res.json({ success: true, data });
   } catch (error) {
     sendPipelineError(res, error, 400);

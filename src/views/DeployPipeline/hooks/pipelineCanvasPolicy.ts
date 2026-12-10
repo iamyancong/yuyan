@@ -920,10 +920,17 @@ export function buildGraphFromPipeline(
     };
   });
 
+  const matrixStageById = new Map(
+    matrix?.pipeline?.id === pipeline.id
+      ? (matrix.pipeline.stages || []).map((st) => [Number(st.id), st])
+      : []
+  );
+
   const edges: PipelinePromotionFlowEdge[] = [];
   for (let i = 1; i < stages.length; i += 1) {
     const prev = stages[i - 1];
     const curr = stages[i];
+    const matrixCurr = matrixStageById.get(Number(curr.id));
     const sourceId = buildStageNodeId(prev.id, i - 1);
     const targetId = buildStageNodeId(curr.id, i);
     const isActive = Boolean(activeTransition && Number(activeTransition.toStageId) === Number(curr.id));
@@ -935,6 +942,11 @@ export function buildGraphFromPipeline(
       type: 'promotion',
       data: {
         syncMode: curr.syncMode || 'artifactSync',
+        autoSync: Boolean(matrixCurr ? matrixCurr.autoSync : curr.autoSync),
+        autoSyncLastRun:
+          (matrixCurr && 'autoSyncLastRun' in matrixCurr
+            ? matrixCurr.autoSyncLastRun
+            : curr.autoSyncLastRun) ?? null,
         toStageId: curr.id,
         fromEnvLabel: prev.envLabel,
         toEnvLabel: curr.envLabel,
@@ -1078,6 +1090,8 @@ export function buildTemplateGraph(
       type: 'promotion',
       data: {
         syncMode: 'artifactSync',
+        autoSync: false,
+        autoSyncLastRun: null,
         toStageId: null,
         fromEnvLabel: prev.data.envLabel,
         toEnvLabel: curr.data.envLabel,
@@ -1167,6 +1181,8 @@ export function connectCanvasEdge(
     type: 'promotion',
     data: {
       syncMode: defaultSyncMode,
+      autoSync: false,
+      autoSyncLastRun: null,
       toStageId: targetNode.data.stageId ?? null,
       fromEnvLabel: sourceNode.data.envLabel || '上游',
       toEnvLabel: targetNode.data.envLabel || '下游',
@@ -1209,6 +1225,8 @@ export function autoLayoutLinearGraph(
     const d = edge.data;
     labelWidths[edge.id] = estimateEdgeLabelWidth({
       syncMode: d?.syncMode,
+      autoSync: Boolean(d?.autoSync),
+      hasAutoSyncLastRun: Boolean(d?.autoSyncLastRun),
       pendingCount: d?.pendingCount,
       ambiguousCount: d?.ambiguousCount,
       isAligned: Boolean(d?.isActiveTransition && (d?.totalCount || 0) > 0 && !d?.pendingCount && !d?.ambiguousCount),
@@ -1406,6 +1424,7 @@ export function resolveLinearStagesFromGraph(
       serverId: Number(node.data.serverId),
       anchorTargetId: node.data.anchorTargetId ? Number(node.data.anchorTargetId) : null,
       syncMode: i === 0 ? 'artifactSync' : incomingEdge?.data?.syncMode || 'artifactSync',
+      autoSync: i === 0 ? false : Boolean(incomingEdge?.data?.autoSync),
       positionX: Math.round(node.position.x * 10) / 10,
       positionY: Math.round(node.position.y * 10) / 10,
     });

@@ -119,6 +119,7 @@ import {
   handleDeletePipeline,
   handleGetPipelineMatrix,
   handleUpsertPipelineOverride,
+  handleBatchSetPipelineOverrideAutoSync,
   handleDeletePipelineOverride,
   handleGetTargetPipelines,
   handlePreviewPromotion,
@@ -256,6 +257,7 @@ router.post('/pipelines/:id/promote', handlePromoteTarget);
 router.post('/pipelines/:id/batch-preview', handlePreviewBatchPromotion);
 router.post('/pipelines/:id/batch-promote', handleStartBatchPromotion);
 router.put('/pipelines/:id/overrides', handleUpsertPipelineOverride);
+router.put('/pipelines/:id/overrides/auto-sync-batch', handleBatchSetPipelineOverrideAutoSync);
 router.delete('/pipelines/:id/overrides/:overrideId', handleDeletePipelineOverride);
 router.post('/targets/:id/inspect', handleInspectBackendTarget);
 router.get('/targets/:id/service-status', handleGetBackendServiceStatus);

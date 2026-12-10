@@ -79,6 +79,8 @@ export function estimateTextWidth(text: string, fontSize = 10.5): number {
 
 export interface EdgeLabelEstimateInput {
   syncMode?: string;
+  autoSync?: boolean;
+  hasAutoSyncLastRun?: boolean;
   pendingCount?: number;
   ambiguousCount?: number;
   isAligned?: boolean;
@@ -96,10 +98,16 @@ export function estimateEdgeLabelWidth(input: EdgeLabelEstimateInput): number {
   let width = PILL_PADDING_X + ICON + GAP;
   width += estimateTextWidth(input.syncMode === 'rebuildCommit' ? '同 Commit 重建' : '复用产物直推');
   if (input.editable) {
-    width += GAP + 2 * 18 + 4; // 两个编辑微按钮
+    width += GAP + 2 * 18 + 42 + 8; // 切换模式 + 自动同步开关 + 断开连线
     return width;
   }
   const metricPadding = 12;
+  if (input.autoSync) {
+    width += GAP + metricPadding + 12 + estimateTextWidth('自动', 10);
+  }
+  if (input.hasAutoSyncLastRun) {
+    width += GAP + metricPadding + 8 + estimateTextWidth('需人工确认', 10);
+  }
   if ((input.pendingCount || 0) > 0) {
     width += GAP + metricPadding + estimateTextWidth(`${input.pendingCount} 待同步`, 10);
     if (input.canQuickSync) width += GAP + 16 + estimateTextWidth('同步', 10);

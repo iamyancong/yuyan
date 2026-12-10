@@ -3,7 +3,7 @@
  */
 
 import type { Edge, Node } from '@xyflow/vue';
-import type { PipelineScopeMode, PromotionSyncMode } from '@/api/deployPipeline';
+import type { PipelineScopeMode, PromotionSyncMode, StageAutoSyncLastRun } from '@/api/deployPipeline';
 
 /** 阶段节点在拓扑链路中的角色 */
 export type StageNodeRole = 'source' | 'middle' | 'terminal' | 'orphan';
@@ -60,6 +60,10 @@ export interface StageNodeData extends Record<string, unknown> {
 export interface PromotionEdgeData extends Record<string, unknown> {
   /** 同步模式 */
   syncMode: PromotionSyncMode;
+  /** 是否开启自动同步（对应下游阶段的 autoSync 配置） */
+  autoSync?: boolean;
+  /** 最近一次自动同步执行摘要（运维态展示） */
+  autoSyncLastRun?: StageAutoSyncLastRun | null;
   /** 后端下游阶段 ID（新建草稿边为空） */
   toStageId?: number | null;
   /** 上游环境名 */

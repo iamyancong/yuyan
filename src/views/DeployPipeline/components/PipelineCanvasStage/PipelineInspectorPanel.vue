@@ -21,6 +21,12 @@ import {
   createServerSelectOptions,
 } from '@/utils/selectOptions';
 import { EDGE_SYNC_MODE_CARDS, ENV_LABEL_PRESETS, STAGE_SCOPE_MODE_OPTIONS } from '../../constant';
+import {
+  AUTO_SYNC_REBUILD_DISABLED_TIP,
+  canEnableEdgeAutoSync,
+  canToggleEdgeAutoSync,
+  formatAutoSyncLastRunMeta,
+} from '../../hooks/pipelineAutoSyncPolicy';
 import { countStageScopedApps, inferLocalServerBaseRoot } from '../../hooks/pipelineCanvasPolicy';
 import type {
   CanvasSelection,
@@ -45,12 +51,11 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: 'close'): void;
-  (e: 'enterEdit'): void;
-  (e: 'refreshAssets'): void;
-  (e: 'updateMeta', patch: Partial<PipelineMetaDraft>): void;
-  (
-    e: 'updateNode',
+  close: [];
+  enterEdit: [];
+  refreshAssets: [];
+  updateMeta: [patch: Partial<PipelineMetaDraft>];
+  updateNode: [
     nodeId: string,
     patch: {
       envLabel?: string;
@@ -58,11 +63,12 @@ const emit = defineEmits<{
       baseDeployRoot?: string;
       serverId?: number;
       anchorTargetId?: number | null;
-    }
-  ): void;
-  (e: 'removeNode', nodeId: string): void;
-  (e: 'updateEdgeMode', edgeId: string, syncMode: PromotionSyncMode): void;
-  (e: 'removeEdge', edgeId: string): void;
+    },
+  ];
+  removeNode: [nodeId: string];
+  updateEdgeMode: [edgeId: string, syncMode: PromotionSyncMode];
+  toggleEdgeAutoSync: [edgeId: string];
+  removeEdge: [edgeId: string];
 }>();
 
 /** 当前选中的节点对象 */
@@ -185,6 +191,19 @@ const edgeMappingExample = computed(() => {
     to: `${toRoot}/micro-app`,
   };
 });
+
+/** 当前选中连线是否允许开启自动同步 */
+const selectedEdgeCanAutoSync = computed(() => canEnableEdgeAutoSync(selectedEdge.value?.data?.syncMode));
+
+/** 当前选中连线是否允许切换自动同步（已开启时任何模式均允许关闭） */
+const selectedEdgeCanToggleAutoSync = computed(() =>
+  canToggleEdgeAutoSync(selectedEdge.value?.data?.syncMode, Boolean(selectedEdge.value?.data?.autoSync))
+);
+
+/** 当前选中连线最近一次自动同步摘要 */
+const selectedEdgeAutoSyncLastRun = computed(() =>
+  formatAutoSyncLastRunMeta(selectedEdge.value?.data?.autoSyncLastRun)
+);
 
 /** 检查器标题 */
 const headerTitle = computed(() => {
@@ -455,6 +474,51 @@ const handleScopeModeChange = (mode: PipelineScopeMode) => {
               </a-tag>
             </div>
             <p class="sync-mode-card__desc">{{ card.description }}</p>
+          </div>
+        </div>
+
+        <div class="inspector-field">
+          <span class="inspector-field__label">
+            <span>自动同步到下游</span>
+            <a-switch
+              :checked="Boolean(selectedEdge.data?.autoSync)"
+              :disabled="!editable || !selectedEdgeCanToggleAutoSync"
+              size="small"
+              @change="() => emit('toggleEdgeAutoSync', selectedEdge!.id)"
+            />
+          </span>
+          <span class="inspector-field__hint">
+            {{
+              selectedEdgeCanAutoSync
+                ? '开启后，上游环境常规发布生效时将自动触发同步到下游（支持应用级覆盖）。'
+                : selectedEdge.data?.autoSync
+                  ? `${AUTO_SYNC_REBUILD_DISABLED_TIP}（当前为开启状态，可点击开关关闭）。`
+                  : AUTO_SYNC_REBUILD_DISABLED_TIP
+            }}
+          </span>
+        </div>
+
+        <div v-if="selectedEdgeAutoSyncLastRun" class="inspector-field">
+          <span class="inspector-field__label">
+            <span>最近一次自动同步</span>
+            <a-tag
+              :bordered="false"
+              :color="selectedEdgeAutoSyncLastRun.tone"
+              class="inspector-auto-sync-tag"
+            >
+              <span class="c4d-edge-chip__label">{{ selectedEdgeAutoSyncLastRun.label }}</span>
+            </a-tag>
+          </span>
+          <div class="inspector-mapping-box">
+            <div v-if="selectedEdgeAutoSyncLastRun.timeText">
+              时间：{{ selectedEdgeAutoSyncLastRun.timeText }}
+            </div>
+            <div v-if="selectedEdgeAutoSyncLastRun.attempts > 1">
+              尝试次数：第 {{ selectedEdgeAutoSyncLastRun.attempts }} 次
+            </div>
+            <div v-if="selectedEdgeAutoSyncLastRun.errorSummary">
+              说明：{{ selectedEdgeAutoSyncLastRun.errorSummary }}
+            </div>
           </div>
         </div>
 

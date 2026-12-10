@@ -25,6 +25,7 @@ import {
   normalizeStageScopeMode,
   PIPELINE_SCOPE_MODES,
   PROMOTION_SYNC_MODES,
+  resolveEffectiveAutoSync,
 } from './deploy-pipeline-store.mjs';
 
 /**
@@ -942,6 +943,7 @@ export async function buildPipelineMatrix(pipelineId, options = {}) {
       derivedDeployRoot: mapping.derivedDeployRoot,
       willAutoCreateTarget: Boolean(mapping.willAutoCreateTarget),
       syncMode: mapping.syncMode,
+      autoSync: resolveEffectiveAutoSync(toStage.autoSync, override?.autoSync),
       candidates: mapping.candidates || [],
       reason: mapping.reason || '',
       diffStatus,
@@ -970,6 +972,8 @@ export async function buildPipelineMatrix(pipelineId, options = {}) {
       ),
       toBaseRoot: resolveStageBaseRoot(toStage, toAnchorTarget),
       defaultSyncMode: toStage.syncMode,
+      autoSync: Boolean(toStage.autoSync),
+      autoSyncLastRun: toStage.autoSyncLastRun || null,
     },
     transitions: transitions.map((item) => ({
       fromStageId: item.fromStage.id,
@@ -977,6 +981,8 @@ export async function buildPipelineMatrix(pipelineId, options = {}) {
       fromEnvLabel: item.fromStage.envLabel,
       toEnvLabel: item.toStage.envLabel,
       defaultSyncMode: item.toStage.syncMode,
+      autoSync: Boolean(item.toStage.autoSync),
+      autoSyncLastRun: item.toStage.autoSyncLastRun || null,
     })),
     summary,
     rows,

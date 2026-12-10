@@ -7,6 +7,35 @@
 import { getDeployDb } from './deploy-store.mjs';
 import { getRequestTeamId } from './request-context.mjs';
 import { normalizeDeployRootPath } from './deploy-cleanup-policy.mjs';
+import { isTestHookAllowed } from './test-hooks.mjs';
+import {
+  AUTO_SYNC_RUN_STATUSES,
+  getAutoSyncRun,
+  getLatestAutoSyncRunsByStage,
+  insertAutoSyncRunIfAbsent,
+  listAutoSyncRuns,
+  markInterruptedAutoSyncRuns,
+  queryLatestAutoSyncRunsByPipelinesSync,
+  toStageAutoSyncLastRunSummary,
+  updateAutoSyncRun,
+} from './deploy-auto-sync-store.mjs';
+
+export {
+  AUTO_SYNC_RUN_STATUSES,
+  getAutoSyncRun,
+  getLatestAutoSyncRunsByStage,
+  insertAutoSyncRunIfAbsent,
+  listAutoSyncRuns,
+  markInterruptedAutoSyncRuns,
+  updateAutoSyncRun,
+};
+
+/** 单应用自动同步覆盖取值（空串继承流转边设置，on 强制开启，off 强制关闭） */
+export const AUTO_SYNC_OVERRIDE_VALUES = Object.freeze({
+  inherit: '',
+  on: 'on',
+  off: 'off',
+});
 
 /** 支持的晋级同步模式 */
 export const PROMOTION_SYNC_MODES = Object.freeze({
@@ -98,11 +127,38 @@ function normalizeOptionalCoord(value) {
 }
 
 /**
+ * 规范化应用级自动同步覆盖值（非法值一律归一为空串，即继承流转边设置）。
+ * @param {unknown} value - 原始覆盖值
+ * @returns {''|'on'|'off'} 规范化值
+ */
+export function normalizeOverrideAutoSync(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (normalized === AUTO_SYNC_OVERRIDE_VALUES.on) return AUTO_SYNC_OVERRIDE_VALUES.on;
+  if (normalized === AUTO_SYNC_OVERRIDE_VALUES.off) return AUTO_SYNC_OVERRIDE_VALUES.off;
+  return AUTO_SYNC_OVERRIDE_VALUES.inherit;
+}
+
+/**
+ * 计算单个应用在目标流转边上的有效自动同步开关。
+ * @param {boolean} stageAutoSync - 流转边（目标阶段）是否开启自动同步
+ * @param {unknown} overrideAutoSync - 应用级覆盖值（'' | 'on' | 'off'）
+ * @returns {boolean} 有效开关
+ */
+export function resolveEffectiveAutoSync(stageAutoSync, overrideAutoSync) {
+  const normalized = normalizeOverrideAutoSync(overrideAutoSync);
+  if (normalized === AUTO_SYNC_OVERRIDE_VALUES.on) return true;
+  if (normalized === AUTO_SYNC_OVERRIDE_VALUES.off) return false;
+  return Boolean(stageAutoSync);
+}
+
+/**
  * 映射编排阶段数据库行。
  * @param {Object} row - 阶段记录行
+ * @param {Object|null} [lastRun=null] - 该阶段入边最近一次自动同步运行记录
  * @returns {Object} 阶段对象
  */
-function mapStageRow(row) {
+function mapStageRow(row, lastRun = null) {
+  const stageOrder = Number(row.stage_order);
   const anchorTargetId = normalizeOptionalId(row.anchor_target_id);
   const scopeMode = normalizeStageScopeMode(
     row.scope_mode,
@@ -113,7 +169,7 @@ function mapStageRow(row) {
   return {
     id: Number(row.id),
     pipelineId: Number(row.pipeline_id),
-    stageOrder: Number(row.stage_order),
+    stageOrder,
     envLabel: String(row.env_label || ''),
     scopeMode,
     baseDeployRoot,
@@ -129,6 +185,8 @@ function mapStageRow(row) {
     anchorNginxInstanceId: Number(row.anchor_nginx_instance_id || 0),
     anchorVisitUrl: String(row.anchor_visit_url || ''),
     syncMode: normalizePromotionSyncMode(row.sync_mode, PROMOTION_SYNC_MODES.artifactSync),
+    autoSync: stageOrder === 0 ? false : Boolean(row.auto_sync),
+    autoSyncLastRun: stageOrder === 0 ? null : toStageAutoSyncLastRunSummary(lastRun),
     positionX: normalizeOptionalCoord(row.pos_x),
     positionY: normalizeOptionalCoord(row.pos_y),
     createdAt: row.created_at || '',
@@ -149,6 +207,7 @@ function mapOverrideRow(row) {
     toStageId: Number(row.to_stage_id),
     targetId: normalizeOptionalId(row.target_id),
     syncMode: normalizePromotionSyncMode(row.sync_mode, ''),
+    autoSync: normalizeOverrideAutoSync(row.auto_sync),
     excluded: Boolean(row.excluded),
     customRelativePath: String(row.custom_relative_path || ''),
     customDeployRoot: String(row.custom_deploy_root || ''),
@@ -218,11 +277,14 @@ function hydratePipelines(db, pipelineRows, teamId) {
     )
     .all(teamId, ...pipelineIds);
 
+  const latestRunsByStage = queryLatestAutoSyncRunsByPipelinesSync(db, pipelineIds, teamId);
+
   const stagesByPipeline = new Map();
   stageRows.forEach((row) => {
     const pid = Number(row.pipeline_id);
     if (!stagesByPipeline.has(pid)) stagesByPipeline.set(pid, []);
-    stagesByPipeline.get(pid).push(mapStageRow(row));
+    const lastRun = latestRunsByStage.get(Number(row.id)) || null;
+    stagesByPipeline.get(pid).push(mapStageRow(row, lastRun));
   });
 
   const overridesByPipeline = new Map();
@@ -423,6 +485,8 @@ function validatePipelinePayload(db, payload, teamId) {
       normalizeOptionalId(anchorTarget?.nginx_instance_id) ||
       null;
 
+    const hasExplicitAutoSync = Object.prototype.hasOwnProperty.call(rawStage, 'autoSync') && rawStage.autoSync !== undefined;
+
     normalizedStages.push({
       id: normalizeOptionalId(rawStage.id),
       stageOrder: index,
@@ -435,6 +499,7 @@ function validatePipelinePayload(db, payload, teamId) {
       syncMode: index === 0
         ? PROMOTION_SYNC_MODES.artifactSync
         : normalizePromotionSyncMode(rawStage.syncMode, PROMOTION_SYNC_MODES.artifactSync),
+      autoSync: index === 0 ? false : (hasExplicitAutoSync ? Boolean(rawStage.autoSync) : undefined),
       positionX: normalizeOptionalCoord(rawStage.positionX),
       positionY: normalizeOptionalCoord(rawStage.positionY),
     });
@@ -459,6 +524,7 @@ function validatePipelinePayload(db, payload, teamId) {
       toStageOrder,
       targetId,
       syncMode: normalizePromotionSyncMode(ov.syncMode, ''),
+      autoSync: normalizeOverrideAutoSync(ov.autoSync),
       excluded: ov.excluded ? 1 : 0,
       customRelativePath,
       customDeployRoot,
@@ -528,8 +594,8 @@ export async function createPipeline(payload) {
     const pipelineId = Number(result.lastInsertRowid);
     const insertStage = db.prepare(
       `INSERT INTO deploy_pipeline_stages
-       (team_id, pipeline_id, stage_order, env_label, scope_mode, base_deploy_root, nginx_instance_id, server_id, anchor_target_id, sync_mode, pos_x, pos_y, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (team_id, pipeline_id, stage_order, env_label, scope_mode, base_deploy_root, nginx_instance_id, server_id, anchor_target_id, sync_mode, auto_sync, pos_x, pos_y, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const stageIdByOrder = new Map();
     validated.stages.forEach((stage) => {
@@ -544,6 +610,7 @@ export async function createPipeline(payload) {
         stage.serverId,
         stage.anchorTargetId,
         stage.syncMode,
+        stage.stageOrder === 0 ? 0 : (stage.autoSync ? 1 : 0),
         stage.positionX,
         stage.positionY,
         ts,
@@ -555,8 +622,8 @@ export async function createPipeline(payload) {
     if (validated.initialOverrides.length > 0) {
       const insertOv = db.prepare(
         `INSERT OR REPLACE INTO deploy_pipeline_overrides
-         (team_id, pipeline_id, source_target_id, to_stage_id, target_id, sync_mode, excluded, custom_relative_path, custom_deploy_root, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (team_id, pipeline_id, source_target_id, to_stage_id, target_id, sync_mode, auto_sync, excluded, custom_relative_path, custom_deploy_root, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       validated.initialOverrides.forEach((ov) => {
         const toStageId = stageIdByOrder.get(ov.toStageOrder);
@@ -568,6 +635,7 @@ export async function createPipeline(payload) {
           toStageId,
           ov.targetId,
           ov.syncMode,
+          ov.autoSync,
           ov.excluded,
           ov.customRelativePath,
           ov.customDeployRoot,
@@ -601,9 +669,10 @@ export async function updatePipeline(pipelineId, payload) {
   const validated = validatePipelinePayload(db, payload, teamId);
   const ts = now();
   const existingStages = db
-    .prepare('SELECT id FROM deploy_pipeline_stages WHERE pipeline_id = ? AND team_id = ?')
+    .prepare('SELECT id, auto_sync FROM deploy_pipeline_stages WHERE pipeline_id = ? AND team_id = ?')
     .all(id, teamId);
   const existingStageIds = new Set(existingStages.map((row) => Number(row.id)));
+  const existingAutoSyncById = new Map(existingStages.map((row) => [Number(row.id), Boolean(row.auto_sync)]));
 
   db.exec('BEGIN');
   try {
@@ -621,17 +690,22 @@ export async function updatePipeline(pipelineId, payload) {
     const keptStageIds = new Set();
     const updateStage = db.prepare(
       `UPDATE deploy_pipeline_stages
-       SET stage_order = ?, env_label = ?, scope_mode = ?, base_deploy_root = ?, nginx_instance_id = ?, server_id = ?, anchor_target_id = ?, sync_mode = ?, pos_x = ?, pos_y = ?, updated_at = ?
+       SET stage_order = ?, env_label = ?, scope_mode = ?, base_deploy_root = ?, nginx_instance_id = ?, server_id = ?, anchor_target_id = ?, sync_mode = ?, auto_sync = ?, pos_x = ?, pos_y = ?, updated_at = ?
        WHERE id = ? AND pipeline_id = ? AND team_id = ?`
     );
     const insertStage = db.prepare(
       `INSERT INTO deploy_pipeline_stages
-       (team_id, pipeline_id, stage_order, env_label, scope_mode, base_deploy_root, nginx_instance_id, server_id, anchor_target_id, sync_mode, pos_x, pos_y, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (team_id, pipeline_id, stage_order, env_label, scope_mode, base_deploy_root, nginx_instance_id, server_id, anchor_target_id, sync_mode, auto_sync, pos_x, pos_y, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     validated.stages.forEach((stage) => {
       if (stage.id && existingStageIds.has(stage.id) && !keptStageIds.has(stage.id)) {
+        const nextAutoSync = stage.stageOrder === 0
+          ? 0
+          : stage.autoSync === undefined
+            ? (existingAutoSyncById.get(stage.id) ? 1 : 0)
+            : (stage.autoSync ? 1 : 0);
         updateStage.run(
           stage.stageOrder,
           stage.envLabel,
@@ -641,6 +715,7 @@ export async function updatePipeline(pipelineId, payload) {
           stage.serverId,
           stage.anchorTargetId,
           stage.syncMode,
+          nextAutoSync,
           stage.positionX,
           stage.positionY,
           ts,
@@ -661,6 +736,7 @@ export async function updatePipeline(pipelineId, payload) {
           stage.serverId,
           stage.anchorTargetId,
           stage.syncMode,
+          stage.stageOrder === 0 ? 0 : (stage.autoSync ? 1 : 0),
           stage.positionX,
           stage.positionY,
           ts,
@@ -674,6 +750,8 @@ export async function updatePipeline(pipelineId, payload) {
     if (removedStageIds.length > 0) {
       const ph = removedStageIds.map(() => '?').join(',');
       db.prepare(`DELETE FROM deploy_pipeline_overrides WHERE pipeline_id = ? AND team_id = ? AND to_stage_id IN (${ph})`)
+        .run(id, teamId, ...removedStageIds);
+      db.prepare(`DELETE FROM deploy_auto_sync_runs WHERE pipeline_id = ? AND team_id = ? AND to_stage_id IN (${ph})`)
         .run(id, teamId, ...removedStageIds);
       db.prepare(`DELETE FROM deploy_pipeline_stages WHERE pipeline_id = ? AND team_id = ? AND id IN (${ph})`)
         .run(id, teamId, ...removedStageIds);
@@ -706,6 +784,7 @@ export async function deletePipeline(pipelineId) {
     db.prepare('DELETE FROM deploy_pipeline_overrides WHERE pipeline_id = ? AND team_id = ?').run(id, teamId);
     db.prepare('DELETE FROM deploy_pipeline_stages WHERE pipeline_id = ? AND team_id = ?').run(id, teamId);
     db.prepare('DELETE FROM deploy_promotion_batches WHERE pipeline_id = ? AND team_id = ?').run(id, teamId);
+    db.prepare('DELETE FROM deploy_auto_sync_runs WHERE pipeline_id = ? AND team_id = ?').run(id, teamId);
     const res = db.prepare('DELETE FROM deploy_pipelines WHERE id = ? AND team_id = ?').run(id, teamId);
     db.exec('COMMIT');
     return { deletedPipelines: Number(res.changes || 0) };
@@ -779,15 +858,22 @@ export async function upsertPipelineOverride(pipelineId, payload) {
   const ts = now();
 
   const existing = db
-    .prepare('SELECT id FROM deploy_pipeline_overrides WHERE pipeline_id = ? AND source_target_id = ? AND to_stage_id = ? AND team_id = ?')
+    .prepare('SELECT id, auto_sync FROM deploy_pipeline_overrides WHERE pipeline_id = ? AND source_target_id = ? AND to_stage_id = ? AND team_id = ?')
     .get(id, sourceTargetId, toStageId, teamId);
+
+  const hasAutoSyncField = payload && Object.prototype.hasOwnProperty.call(payload, 'autoSync') && payload.autoSync !== undefined;
+  const autoSync = hasAutoSyncField
+    ? normalizeOverrideAutoSync(payload.autoSync)
+    : existing
+      ? normalizeOverrideAutoSync(existing.auto_sync)
+      : AUTO_SYNC_OVERRIDE_VALUES.inherit;
 
   if (existing) {
     db.prepare(
       `UPDATE deploy_pipeline_overrides
-       SET target_id = ?, sync_mode = ?, excluded = ?, custom_relative_path = ?, custom_deploy_root = ?, updated_at = ?
+       SET target_id = ?, sync_mode = ?, auto_sync = ?, excluded = ?, custom_relative_path = ?, custom_deploy_root = ?, updated_at = ?
        WHERE id = ? AND team_id = ?`
-    ).run(targetId, syncMode, excluded, customRelativePath, customDeployRoot, ts, Number(existing.id), teamId);
+    ).run(targetId, syncMode, autoSync, excluded, customRelativePath, customDeployRoot, ts, Number(existing.id), teamId);
     const updated = db.prepare('SELECT * FROM deploy_pipeline_overrides WHERE id = ?').get(Number(existing.id));
     return mapOverrideRow(updated);
   }
@@ -795,12 +881,105 @@ export async function upsertPipelineOverride(pipelineId, payload) {
   const res = db
     .prepare(
       `INSERT INTO deploy_pipeline_overrides
-       (team_id, pipeline_id, source_target_id, to_stage_id, target_id, sync_mode, excluded, custom_relative_path, custom_deploy_root, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (team_id, pipeline_id, source_target_id, to_stage_id, target_id, sync_mode, auto_sync, excluded, custom_relative_path, custom_deploy_root, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(teamId, id, sourceTargetId, toStageId, targetId, syncMode, excluded, customRelativePath, customDeployRoot, ts, ts);
+    .run(teamId, id, sourceTargetId, toStageId, targetId, syncMode, autoSync, excluded, customRelativePath, customDeployRoot, ts, ts);
   const created = db.prepare('SELECT * FROM deploy_pipeline_overrides WHERE id = ?').get(Number(res.lastInsertRowid));
   return mapOverrideRow(created);
+}
+
+/**
+ * 在单一数据库事务中批量更新多个应用的自动同步覆盖值（'' 跟随流转边 / 'on' 强制开启 / 'off' 强制关闭）。
+ * 语义：
+ * - 已有覆盖行：仅更新 `auto_sync` 与 `updated_at`，绝不改动 target_id / sync_mode / excluded / custom_* 字段；值相同记为 unchanged；
+ * - 无覆盖行且目标为 'on' / 'off'：插入默认覆盖行并记为 updated；
+ * - 无覆盖行且目标为 ''：不新建行，记为 unchanged；
+ * - 事务中任一步抛错即整体 ROLLBACK 并上抛异常。
+ * @param {number} pipelineId - 编排链路 ID
+ * @param {number} toStageId - 目标下游阶段 ID
+ * @param {''|'on'|'off'} autoSync - 严格校验后的自动同步覆盖值
+ * @param {Array<{ sourceTargetId: number, projectName?: string }>} items - 已通过权限与范围校验的应用列表
+ * @param {{ onAfterItemWrite?: (ctx: { index: number, item: Object, status: string }) => void }} [options={}] - 仅测试用的事务内钩子
+ * @returns {Promise<Array<{ sourceTargetId: number, projectName: string, status: 'updated'|'unchanged' }>>} 每项落库结果
+ */
+export async function batchUpdatePipelineOverrideAutoSync(pipelineId, toStageId, autoSync, items, options = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const pid = normalizeOptionalId(pipelineId);
+  const stageId = normalizeOptionalId(toStageId);
+  if (!pid || !stageId) {
+    const error = new Error('编排链路 ID 或目标阶段 ID 无效');
+    error.status = 400;
+    throw error;
+  }
+
+  const db = await getDeployDb();
+  const teamId = getRequestTeamId();
+  const ts = now();
+  const selectStage = db.prepare(
+    'SELECT id FROM deploy_pipeline_stages WHERE id = ? AND pipeline_id = ? AND team_id = ?'
+  );
+  const selectExisting = db.prepare(
+    'SELECT id, auto_sync FROM deploy_pipeline_overrides WHERE pipeline_id = ? AND source_target_id = ? AND to_stage_id = ? AND team_id = ?'
+  );
+  const updateOnlyAutoSync = db.prepare(
+    'UPDATE deploy_pipeline_overrides SET auto_sync = ?, updated_at = ? WHERE id = ? AND team_id = ?'
+  );
+  const insertDefaultOverride = db.prepare(
+    `INSERT INTO deploy_pipeline_overrides
+     (team_id, pipeline_id, source_target_id, to_stage_id, target_id, sync_mode, auto_sync, excluded, custom_relative_path, custom_deploy_root, created_at, updated_at)
+     VALUES (?, ?, ?, ?, NULL, '', ?, 0, '', '', ?, ?)`
+  );
+
+  const testHook = typeof options?.onAfterItemWrite === 'function' && isTestHookAllowed()
+    ? options.onAfterItemWrite
+    : null;
+
+  const outcomes = [];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // 事务内再次核实目标阶段仍存在，防止校验后到写入前发生并发编排修改留下孤儿覆盖行
+    const stageRow = selectStage.get(stageId, pid, teamId);
+    if (!stageRow) {
+      const error = new Error('编排已被修改，请刷新后重试');
+      error.status = 409;
+      error.code = 'stage_changed';
+      throw error;
+    }
+
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      const sourceTargetId = Number(item.sourceTargetId);
+      const projectName = String(item.projectName || '');
+      const existing = selectExisting.get(pid, sourceTargetId, stageId, teamId);
+      let status = 'unchanged';
+
+      if (existing) {
+        const currentAutoSync = normalizeOverrideAutoSync(existing.auto_sync);
+        if (currentAutoSync !== autoSync) {
+          updateOnlyAutoSync.run(autoSync, ts, Number(existing.id), teamId);
+          status = 'updated';
+        }
+      } else if (autoSync !== AUTO_SYNC_OVERRIDE_VALUES.inherit) {
+        insertDefaultOverride.run(teamId, pid, sourceTargetId, stageId, autoSync, ts, ts);
+        status = 'updated';
+      }
+
+      if (testHook) {
+        testHook({ index, item, status });
+      }
+      outcomes.push({ sourceTargetId, projectName, status });
+    }
+    db.exec('COMMIT');
+    return outcomes;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // 忽略回滚清理时的二次异常
+    }
+    throw error;
+  }
 }
 
 /**

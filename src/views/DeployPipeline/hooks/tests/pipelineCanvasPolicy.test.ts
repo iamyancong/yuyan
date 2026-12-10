@@ -358,3 +358,85 @@ test('inferLocalServerBaseRoot / countStageScopedApps / buildServerScopeAssets �
     assert.equal(resolved.stages[1].anchorTargetId, null);
   }
 });
+
+test('buildGraphFromPipeline 与 resolveLinearStagesFromGraph 正确透传 autoSync 与 autoSyncLastRun', () => {
+  const lastRun = {
+    status: 'needs_confirmation',
+    sourceRecordId: 88,
+    batchId: 'batch-88',
+    errorCode: 'extra_cleanup_confirmation_required',
+    lastError: '检测到额外清理项，需要人工确认',
+    attempts: 1,
+    updatedAt: '2026-12-09T11:30:00.000Z',
+  };
+  const pipeline: DeployPipeline = {
+    id: 20,
+    name: '自动同步链路',
+    description: '',
+    enabled: true,
+    createdBy: 'dev',
+    createdAt: '',
+    updatedAt: '',
+    overrides: [],
+    stages: [
+      {
+        id: 21,
+        pipelineId: 20,
+        stageOrder: 0,
+        envLabel: 'SIT',
+        scopeMode: 'anchor',
+        baseDeployRoot: '',
+        serverId: 1,
+        serverName: 'SIT',
+        serverHost: '192.168.165.13',
+        anchorTargetId: 101,
+        anchorTargetName: 'chinalife-portal',
+        anchorProjectPath: '',
+        anchorDeployRoot: '/opt/html/portal',
+        anchorApplicationKind: 'main',
+        anchorNginxInstanceId: 0,
+        anchorVisitUrl: '',
+        syncMode: 'artifactSync',
+        autoSync: false,
+        autoSyncLastRun: null,
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 22,
+        pipelineId: 20,
+        stageOrder: 1,
+        envLabel: 'UAT',
+        scopeMode: 'anchor',
+        baseDeployRoot: '',
+        serverId: 2,
+        serverName: 'UAT',
+        serverHost: '192.168.165.60',
+        anchorTargetId: 201,
+        anchorTargetName: 'chinalife-portal',
+        anchorProjectPath: '',
+        anchorDeployRoot: '/opt/yuyan/html/portal',
+        anchorApplicationKind: 'main',
+        anchorNginxInstanceId: 0,
+        anchorVisitUrl: '',
+        syncMode: 'artifactSync',
+        autoSync: true,
+        autoSyncLastRun: lastRun,
+        createdAt: '',
+        updatedAt: '',
+      },
+    ],
+  };
+
+  const { nodes, edges } = buildGraphFromPipeline(pipeline, { allTargets: mockTargets });
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0].data?.autoSync, true);
+  assert.deepEqual(edges[0].data?.autoSyncLastRun, lastRun);
+
+  const resolved = resolveLinearStagesFromGraph(nodes, edges);
+  assert.equal(resolved.ok, true);
+  if (resolved.ok) {
+    assert.equal(resolved.stages[0].autoSync, false);
+    assert.equal(resolved.stages[1].autoSync, true);
+  }
+});

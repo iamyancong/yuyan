@@ -105,6 +105,7 @@ const emit = defineEmits<{
   (e: 'removeNode', nodeId: string): void;
   (e: 'updateEdgeMode', edgeId: string, syncMode: PromotionSyncMode): void;
   (e: 'toggleEdgeMode', edgeId: string): void;
+  (e: 'toggleEdgeAutoSync', edgeId: string): void;
   (e: 'removeEdge', edgeId: string): void;
   (e: 'deleteSelected'): void;
   (e: 'quickPromoteEdge', edgeId: string): void;
@@ -496,6 +497,7 @@ onUnmounted(() => {
             :selected="edgeProps.selected"
             @select-edge="(id) => emit('selectEdge', id)"
             @toggle-sync-mode="(id) => emit('toggleEdgeMode', id)"
+            @toggle-auto-sync="(id) => emit('toggleEdgeAutoSync', id)"
             @remove-edge="(id) => emit('removeEdge', id)"
             @quick-promote="(id) => emit('quickPromoteEdge', id)"
           />
@@ -642,6 +644,7 @@ onUnmounted(() => {
       @update-node="(id, patch) => emit('updateNode', id, patch)"
       @remove-node="(id) => emit('removeNode', id)"
       @update-edge-mode="(id, mode) => emit('updateEdgeMode', id, mode)"
+      @toggle-edge-auto-sync="(id) => emit('toggleEdgeAutoSync', id)"
       @remove-edge="(id) => emit('removeEdge', id)"
     />
         </div>
