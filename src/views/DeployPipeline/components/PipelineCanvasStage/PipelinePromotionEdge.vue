@@ -229,6 +229,9 @@ const stateToneClass = computed(() => {
                 最近自动同步：{{ autoSyncLastRunDisplay.label }}
                 <span v-if="autoSyncLastRunDisplay.attempts > 1">（第 {{ autoSyncLastRunDisplay.attempts }} 次）</span>
               </div>
+              <div v-if="autoSyncLastRunDisplay.sourceNote" class="c4d-edge-auto-tip__meta">
+                来源：{{ autoSyncLastRunDisplay.sourceNote }}
+              </div>
               <div v-if="autoSyncLastRunDisplay.timeText" class="c4d-edge-auto-tip__meta">
                 时间：{{ autoSyncLastRunDisplay.timeText }}
               </div>

@@ -47,6 +47,7 @@ import { startAppUpdatePreloadScheduler } from './services/app-update-release-se
 import { disableDynamicApiCache } from './services/http-cache-policy.mjs';
 import { httpMetricsMiddleware } from './services/runtime-metrics.mjs';
 import { isTicketedFsDownloadRequest } from './services/remote-fs-service.mjs';
+import { reconcileAutoSyncOnStartup } from './services/deploy-auto-sync-service.mjs';
 
 // 创建 Express 应用
 const app = express();
@@ -551,6 +552,13 @@ async function bootstrap() {
       stopCentralBackupScheduler = startCentralBackupScheduler();
       stopUpdatePreloadScheduler = startAppUpdatePreloadScheduler();
     }
+
+    // 数据库迁移、启动中断收口及路由控制器 configureAutoSync 均已就绪，非阻塞触发启动自动同步对账
+    setImmediate(() => {
+      void reconcileAutoSyncOnStartup().catch((error) => {
+        console.warn('[bootstrap] 自动同步启动对账异常（不影响服务运行）:', error?.message || error);
+      });
+    });
 
     // 根据运行环境动态选择监听地址：
     // - Tauri 桌面端：绑定 127.0.0.1 防止局域网外部访问并规避 Windows 防火墙弹窗

@@ -27,7 +27,7 @@ import {
 import '@xyflow/vue/style.css';
 import { YButton, YSplitPane } from '@yss-ui/components/lite';
 import type { DeployServer, DeployTarget } from '@/api/deploy';
-import type { PipelineScopeMode, PromotionSyncMode } from '@/api/deployPipeline';
+import type { DeployPipelineMatrix, PipelineScopeMode, PromotionSyncMode } from '@/api/deployPipeline';
 import { computeFitViewport, type AutoLayoutOptions } from '../../hooks/pipelineAutoLayout';
 import { PIPELINE_ASSET_DRAG_MIME, PIPELINE_TEMPLATES } from '../../constant';
 import type {
@@ -59,6 +59,7 @@ const props = defineProps<{
   assetDockOpen: boolean;
   assetsLoading?: boolean;
   meta: PipelineMetaDraft;
+  matrix?: DeployPipelineMatrix | null;
   servers: DeployServer[];
   allTargets: DeployTarget[];
   portalAssets: ServerPortalAsset[];
@@ -632,6 +633,7 @@ onUnmounted(() => {
       :editable="editable"
       :readonly="readonly"
       :meta="meta"
+      :matrix="matrix"
       :nodes="nodes"
       :edges="edges"
       :servers="servers"

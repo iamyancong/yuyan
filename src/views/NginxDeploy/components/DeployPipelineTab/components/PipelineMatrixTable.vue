@@ -34,6 +34,7 @@ import {
   AUTO_SYNC_OVERRIDE_OPTIONS,
   areSelectedKeysEqual,
   describeRowAutoSync,
+  formatAutoSyncLastRunMeta,
   getAutoSyncOverrideLabel,
   normalizeAutoSyncOverride,
   resolveBatchAutoSyncReason,
@@ -335,6 +336,9 @@ const resolveRowAutoSyncDisplay = (row: PipelineMatrixRow) =>
     stageAutoSync: props.matrix.activeTransition.autoSync,
     overrideAutoSync: row.override?.autoSync,
   });
+
+const resolveRowAutoSyncLastRun = (row: PipelineMatrixRow) =>
+  formatAutoSyncLastRunMeta(row.autoSyncLastRun);
 
 const toggleRowExcluded = (row: PipelineMatrixRow) => {
   const nextExcluded = row.diffStatus !== 'excluded';
@@ -689,6 +693,34 @@ const matrixRowActions = computed<RowActionButton[]>(() => [
             class="pipeline-sync-mode-cell__tag pipeline-sync-mode-cell__auto-tag"
           >
             <span class="pipeline-sync-mode-cell__label">自动</span>
+          </a-tag>
+        </a-tooltip>
+        <a-tooltip v-if="resolveRowAutoSyncLastRun(row)" placement="top">
+          <template #title>
+            <div class="pipeline-auto-sync-tip">
+              <div class="pipeline-auto-sync-tip__title">
+                最近自动同步：{{ resolveRowAutoSyncLastRun(row)!.label }}
+                <span v-if="resolveRowAutoSyncLastRun(row)!.attempts > 1">
+                  （第 {{ resolveRowAutoSyncLastRun(row)!.attempts }} 次）
+                </span>
+              </div>
+              <div v-if="resolveRowAutoSyncLastRun(row)!.sourceNote" class="pipeline-auto-sync-tip__meta">
+                来源：{{ resolveRowAutoSyncLastRun(row)!.sourceNote }}
+              </div>
+              <div v-if="resolveRowAutoSyncLastRun(row)!.timeText" class="pipeline-auto-sync-tip__meta">
+                时间：{{ resolveRowAutoSyncLastRun(row)!.timeText }}
+              </div>
+              <div v-if="resolveRowAutoSyncLastRun(row)!.errorSummary" class="pipeline-auto-sync-tip__err">
+                说明：{{ resolveRowAutoSyncLastRun(row)!.errorSummary }}
+              </div>
+            </div>
+          </template>
+          <a-tag
+            :color="resolveRowAutoSyncLastRun(row)!.tone"
+            :bordered="false"
+            class="pipeline-sync-mode-cell__tag pipeline-sync-mode-cell__run-tag"
+          >
+            <span class="pipeline-sync-mode-cell__label">{{ resolveRowAutoSyncLastRun(row)!.label }}</span>
           </a-tag>
         </a-tooltip>
       </div>

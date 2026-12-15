@@ -27,6 +27,11 @@ import {
   PROMOTION_SYNC_MODES,
   resolveEffectiveAutoSync,
 } from './deploy-pipeline-store.mjs';
+import {
+  queryLatestAutoSyncRunsBySourceTargetSync,
+  toStageAutoSyncLastRunSummary,
+} from './deploy-auto-sync-store.mjs';
+import { getRequestTeamId } from './request-context.mjs';
 
 /**
  * 安全标准化 POSIX 部署路径（不抛出，非法时返回空串）。
@@ -903,6 +908,12 @@ export async function buildPipelineMatrix(pipelineId, options = {}) {
 
   const db = await getDeployDb();
   const versionsMap = getCurrentVersionsByTarget(db, targetIdsForVersion);
+  const latestAutoSyncRunsByTarget = queryLatestAutoSyncRunsBySourceTargetSync(
+    db,
+    pipeline.id,
+    toStage.id,
+    getRequestTeamId()
+  );
 
   const summary = {
     total: 0,
@@ -944,6 +955,9 @@ export async function buildPipelineMatrix(pipelineId, options = {}) {
       willAutoCreateTarget: Boolean(mapping.willAutoCreateTarget),
       syncMode: mapping.syncMode,
       autoSync: resolveEffectiveAutoSync(toStage.autoSync, override?.autoSync),
+      autoSyncLastRun: toStageAutoSyncLastRunSummary(
+        latestAutoSyncRunsByTarget.get(Number(sourceApp.target.id)) || null
+      ),
       candidates: mapping.candidates || [],
       reason: mapping.reason || '',
       diffStatus,

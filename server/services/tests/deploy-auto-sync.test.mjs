@@ -622,7 +622,8 @@ test('B3 幂等去重、固定窗口去抖合批（不顺延）、执行前重�
   assert.equal(out.firstBatchItemCount, 2, 'microA 去重保留最新 + microB 合并共 2 项');
   assert.deepEqual(out.firstBatchSourceRecords, out.expectedMergedSourceRecords, 'microA 必须使用最新记录 recA2');
   assert.equal(out.firstBatchOperator, '自动同步（触发人：王五）');
-  assert.deepEqual(out.firstRunsStatuses, ['success', 'success']);
+  // #74 触发即落库：窗口内 recA1 触发时即写入 pending，recA2 到达后将 recA1 标为 superseded，最终 3 条分别为 recB1/recA2(success) 与 recA1(superseded)
+  assert.deepEqual(out.firstRunsStatuses, ['success', 'success', 'superseded']);
   assert.ok(
     out.sitA2Logs.some((m) => m.includes(`已触发自动同步 UAT（${out.firstBatchId}）`)),
     `SIT 日志应追加触发批次号：${out.sitA2Logs.join(' | ')}`
@@ -1035,6 +1036,7 @@ test('F1 并发不丢更新：v1 运行中发 v2 挂起 pendingRecheck 写 SIT �
         countAfterV2Flush,
         v2LogsWhileQueued,
         v2RunsBeforeV1FinishCount: v2RunsBeforeV1Finish.length,
+        v2RunBeforeV1FinishStatus: v2RunsBeforeV1Finish[0]?.status || '',
         countRightAfterV1Done,
         countAfterV2Debounce,
         v1RunStatus: v1Run?.status || '',
@@ -1052,7 +1054,9 @@ test('F1 并发不丢更新：v1 运行中发 v2 挂起 pendingRecheck 写 SIT �
     '同版本重复触发不应写排队提示日志'
   );
   assert.equal(out.countAfterV2Flush, 1, 'v1 运行期间 flush v2 不得立即调度');
-  assert.equal(out.v2RunsBeforeV1FinishCount, 0, 'v1 完成前不应提前创建 v2 的 run 行');
+  // #74 触发即落库（场景 2）：v2 触发时即落库 pending，在 v1 运行期间登记 pendingRecheck 后仍保持 pending，重启后可由对账恢复
+  assert.equal(out.v2RunsBeforeV1FinishCount, 1, 'v2 触发即落库，v1 完成前库中应已存在 v2 的 pending 行');
+  assert.equal(out.v2RunBeforeV1FinishStatus, 'pending', 'v1 运行期间 v2 登记 pendingRecheck 时应保持 pending 状态');
   assert.ok(
     out.v2LogsWhileQueued.some((m) => m.includes('UAT 正在同步上一版本，完成后将自动同步本版本')),
     'v2 SIT 记录必须记录排队等待上一版本完成的提示'

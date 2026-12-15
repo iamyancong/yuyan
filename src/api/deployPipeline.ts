@@ -35,9 +35,13 @@ export type AutoSyncRunStatus =
   | 'superseded'
   | 'interrupted';
 
-/** 阶段最近一次自动同步摘要 */
+/** 自动同步触发来源类型（空串为常规触发，reconcile 为重启后自动对账补同步） */
+export type AutoSyncTriggerKind = '' | 'reconcile';
+
+/** 阶段或单应用最近一次自动同步摘要 */
 export interface StageAutoSyncLastRun {
   status: AutoSyncRunStatus | string;
+  triggerKind?: AutoSyncTriggerKind | string;
   sourceRecordId: number;
   batchId: string;
   errorCode: string;
@@ -263,6 +267,7 @@ export interface PipelineMatrixRow {
   willAutoCreateTarget: boolean;
   syncMode: PromotionSyncMode;
   autoSync?: boolean;
+  autoSyncLastRun?: StageAutoSyncLastRun | null;
   candidates: PipelineCandidateTarget[];
   reason: string;
   diffStatus: PipelineRowDiffStatus;

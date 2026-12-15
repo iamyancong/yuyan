@@ -13,7 +13,7 @@ import {
 } from '@ant-design/icons-vue';
 import { YButton } from '@yss-ui/components/lite';
 import type { DeployServer, DeployTarget } from '@/api/deploy';
-import type { PipelineScopeMode, PromotionSyncMode } from '@/api/deployPipeline';
+import type { DeployPipelineMatrix, PipelineScopeMode, PromotionSyncMode } from '@/api/deployPipeline';
 import {
   YUYAN_SELECT_CLASS,
   YUYAN_SELECT_DROPDOWN_CLASS,
@@ -23,6 +23,7 @@ import {
 import { EDGE_SYNC_MODE_CARDS, ENV_LABEL_PRESETS, STAGE_SCOPE_MODE_OPTIONS } from '../../constant';
 import {
   AUTO_SYNC_REBUILD_DISABLED_TIP,
+  buildAppAutoSyncRunItems,
   canEnableEdgeAutoSync,
   canToggleEdgeAutoSync,
   formatAutoSyncLastRunMeta,
@@ -43,6 +44,7 @@ const props = defineProps<{
   /** 只读账号：不显示「进入编排」入口 */
   readonly?: boolean;
   meta: PipelineMetaDraft;
+  matrix?: DeployPipelineMatrix | null;
   nodes: PipelineStageFlowNode[];
   edges: PipelinePromotionFlowEdge[];
   servers: DeployServer[];
@@ -204,6 +206,14 @@ const selectedEdgeCanToggleAutoSync = computed(() =>
 const selectedEdgeAutoSyncLastRun = computed(() =>
   formatAutoSyncLastRunMeta(selectedEdge.value?.data?.autoSyncLastRun)
 );
+
+/** 当前选中连线各应用最近一次自动同步列表（来自当前流转边矩阵行） */
+const selectedEdgeAppAutoSyncRuns = computed(() => {
+  const edgeToStageId = Number(selectedEdge.value?.data?.toStageId || 0);
+  const matrixToStageId = Number(props.matrix?.activeTransition?.toStageId || 0);
+  if (!edgeToStageId || !matrixToStageId || edgeToStageId !== matrixToStageId) return [];
+  return buildAppAutoSyncRunItems(props.matrix?.rows);
+});
 
 /** 检查器标题 */
 const headerTitle = computed(() => {
@@ -510,6 +520,9 @@ const handleScopeModeChange = (mode: PipelineScopeMode) => {
             </a-tag>
           </span>
           <div class="inspector-mapping-box">
+            <div v-if="selectedEdgeAutoSyncLastRun.sourceNote">
+              来源：{{ selectedEdgeAutoSyncLastRun.sourceNote }}
+            </div>
             <div v-if="selectedEdgeAutoSyncLastRun.timeText">
               时间：{{ selectedEdgeAutoSyncLastRun.timeText }}
             </div>
@@ -519,6 +532,57 @@ const handleScopeModeChange = (mode: PipelineScopeMode) => {
             <div v-if="selectedEdgeAutoSyncLastRun.errorSummary">
               说明：{{ selectedEdgeAutoSyncLastRun.errorSummary }}
             </div>
+          </div>
+        </div>
+
+        <div v-if="selectedEdgeAppAutoSyncRuns.length > 0" class="inspector-field">
+          <span class="inspector-field__label">
+            <span>各应用最近自动同步</span>
+            <a-tag :bordered="false" color="default" style="margin-right: 0">
+              {{ selectedEdgeAppAutoSyncRuns.length }} 个
+            </a-tag>
+          </span>
+          <div class="inspector-auto-sync-list">
+            <a-tooltip
+              v-for="item in selectedEdgeAppAutoSyncRuns"
+              :key="item.key"
+              placement="left"
+            >
+              <template #title>
+                <div class="c4d-edge-auto-tip">
+                  <div class="c4d-edge-auto-tip__title">
+                    {{ item.projectName }} · {{ item.display.label }}
+                    <span v-if="item.display.attempts > 1">（第 {{ item.display.attempts }} 次）</span>
+                  </div>
+                  <div v-if="item.display.sourceNote" class="c4d-edge-auto-tip__meta">
+                    来源：{{ item.display.sourceNote }}
+                  </div>
+                  <div v-if="item.display.timeText" class="c4d-edge-auto-tip__meta">
+                    时间：{{ item.display.timeText }}
+                  </div>
+                  <div v-if="item.display.errorSummary" class="c4d-edge-auto-tip__err">
+                    说明：{{ item.display.errorSummary }}
+                  </div>
+                </div>
+              </template>
+              <div class="inspector-auto-sync-item">
+                <div class="inspector-auto-sync-item__top">
+                  <strong class="inspector-auto-sync-item__name" :title="item.projectName">
+                    {{ item.projectName }}
+                  </strong>
+                  <a-tag
+                    :bordered="false"
+                    :color="item.display.tone"
+                    class="inspector-auto-sync-tag"
+                  >
+                    <span class="c4d-edge-chip__label">{{ item.display.label }}</span>
+                  </a-tag>
+                </div>
+                <div v-if="item.display.timeText" class="inspector-auto-sync-item__time">
+                  {{ item.display.timeText }}
+                </div>
+              </div>
+            </a-tooltip>
           </div>
         </div>
 

@@ -4,6 +4,7 @@ import {
   AUTO_SYNC_OVERRIDE_OPTIONS,
   AUTO_SYNC_REBUILD_DISABLED_TIP,
   areSelectedKeysEqual,
+  buildAppAutoSyncRunItems,
   canEnableEdgeAutoSync,
   canToggleEdgeAutoSync,
   describeRowAutoSync,
@@ -122,6 +123,144 @@ test('formatAutoSyncLastRunMeta 映射全部状态并拼装 tooltip', () => {
       assert.match(view.tooltip, /SSH 连接超时 请检查网络/);
     }
   }
+});
+
+test('formatAutoSyncLastRunMeta 正确识别重启补同步成功/进行中/终态与中断状态', () => {
+  const reconcileSuccess = formatAutoSyncLastRunMeta({
+    status: 'success',
+    triggerKind: 'reconcile',
+    sourceRecordId: 21,
+    batchId: 'batch-r1',
+    errorCode: '',
+    lastError: '',
+    attempts: 1,
+    updatedAt: '2026-12-15T08:30:00.000Z',
+  });
+  assert.ok(reconcileSuccess);
+  assert.equal(reconcileSuccess.label, '重启后已补同步');
+  assert.equal(reconcileSuccess.tone, 'success');
+  assert.equal(reconcileSuccess.isReconcile, true);
+  assert.match(reconcileSuccess.sourceNote, /重启后自动对账补同步/);
+  assert.match(reconcileSuccess.tooltip, /重启后已补同步/);
+  assert.match(reconcileSuccess.tooltip, /时间：/);
+
+  for (const inProgressStatus of ['pending', 'running', 'retry_wait']) {
+    const view = formatAutoSyncLastRunMeta({
+      status: inProgressStatus,
+      triggerKind: 'reconcile',
+      sourceRecordId: 22,
+      batchId: '',
+      errorCode: '',
+      lastError: '',
+      attempts: inProgressStatus === 'retry_wait' ? 2 : 1,
+      updatedAt: '2026-12-15T08:31:00.000Z',
+    });
+    assert.ok(view, `reconcile status=${inProgressStatus}`);
+    assert.equal(view.label, '重启补同步中');
+    assert.equal(view.tone, 'processing');
+    assert.equal(view.isReconcile, true);
+    assert.match(view.sourceNote, /重启后自动对账补同步/);
+    assert.match(view.tooltip, /重启补同步中/);
+  }
+
+  const reconcileFailed = formatAutoSyncLastRunMeta({
+    status: 'failed',
+    triggerKind: 'reconcile',
+    sourceRecordId: 23,
+    batchId: 'batch-r3',
+    errorCode: 'ssh_error',
+    lastError: 'SSH 连接失败',
+    attempts: 4,
+    updatedAt: '2026-12-15T08:32:00.000Z',
+  });
+  assert.ok(reconcileFailed);
+  assert.equal(reconcileFailed.label, '失败');
+  assert.equal(reconcileFailed.tone, 'error');
+  assert.equal(reconcileFailed.isReconcile, true);
+  assert.match(reconcileFailed.tooltip, /来源：.*重启后自动对账补同步/);
+  assert.match(reconcileFailed.tooltip, /说明：SSH 连接失败/);
+
+  const interrupted = formatAutoSyncLastRunMeta({
+    status: 'interrupted',
+    triggerKind: '',
+    sourceRecordId: 24,
+    batchId: '',
+    errorCode: 'service_restarted',
+    lastError: '雨燕服务重启，自动同步任务已中断',
+    attempts: 1,
+    updatedAt: '2026-12-15T08:33:00.000Z',
+  });
+  assert.ok(interrupted);
+  assert.equal(interrupted.label, '已中断');
+  assert.equal(interrupted.tone, 'warning');
+  assert.equal(interrupted.isReconcile, false);
+  assert.equal(interrupted.sourceNote, '');
+  assert.match(interrupted.tooltip, /雨燕服务重启，自动同步任务已中断/);
+});
+
+test('buildAppAutoSyncRunItems 过滤无记录应用、按更新时间倒序并格式化标签', () => {
+  assert.deepEqual(buildAppAutoSyncRunItems(null), []);
+  assert.deepEqual(buildAppAutoSyncRunItems([]), []);
+
+  const items = buildAppAutoSyncRunItems([
+    {
+      key: '1:10',
+      sourceTarget: { id: 1, projectName: 'portal', remark: '主门户' } as never,
+      autoSyncLastRun: null,
+    },
+    {
+      key: '2:10',
+      sourceTarget: { id: 2, projectName: 'micro-a', remark: '' } as never,
+      autoSyncLastRun: {
+        status: 'interrupted',
+        triggerKind: '',
+        sourceRecordId: 101,
+        batchId: '',
+        errorCode: 'service_restarted',
+        lastError: '服务重启中断',
+        attempts: 1,
+        updatedAt: '2026-12-15T08:00:00.000Z',
+      },
+    },
+    {
+      key: '3:10',
+      sourceTarget: { id: 3, projectName: 'micro-b', remark: '订单' } as never,
+      autoSyncLastRun: {
+        status: 'success',
+        triggerKind: 'reconcile',
+        sourceRecordId: 102,
+        batchId: 'batch-2',
+        errorCode: '',
+        lastError: '',
+        attempts: 1,
+        updatedAt: '2026-12-15T09:00:00.000Z',
+      },
+    },
+    {
+      key: '4:10',
+      sourceTarget: { id: 4, projectName: '', remark: '' } as never,
+      autoSyncLastRun: {
+        status: 'running',
+        triggerKind: 'reconcile',
+        sourceRecordId: 103,
+        batchId: 'batch-3',
+        errorCode: '',
+        lastError: '',
+        attempts: 1,
+        updatedAt: '2026-12-15T08:30:00.000Z',
+      },
+    },
+  ]);
+
+  assert.equal(items.length, 3);
+  assert.deepEqual(
+    items.map((i) => ({ name: i.projectName, label: i.display.label, tone: i.display.tone })),
+    [
+      { name: 'micro-b', label: '重启后已补同步', tone: 'success' },
+      { name: '目标 #4', label: '重启补同步中', tone: 'processing' },
+      { name: 'micro-a', label: '已中断', tone: 'warning' },
+    ]
+  );
 });
 
 test('describeRowAutoSync 准确区分跟随/覆盖开启、关闭与重建模式受阻', () => {

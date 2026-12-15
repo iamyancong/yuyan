@@ -10,6 +10,7 @@
 import type {
   AutoSyncOverrideValue,
   BatchAutoSyncOverrideResult,
+  PipelineMatrixRow,
   PromotionSyncMode,
   StageAutoSyncLastRun,
 } from '@/api/deployPipeline';
@@ -25,12 +26,25 @@ export type AutoSyncLastRunTone = 'success' | 'error' | 'warning' | 'processing'
 /** 自动同步最近一次执行结果展示模型 */
 export interface AutoSyncLastRunDisplay {
   status: string;
+  triggerKind: string;
+  isReconcile: boolean;
   label: string;
   tone: AutoSyncLastRunTone;
   attempts: number;
   timeText: string;
+  sourceNote: string;
   errorSummary: string;
   tooltip: string;
+}
+
+/** 检查器「各应用最近自动同步」列表展示项 */
+export interface AppAutoSyncRunListItem {
+  key: string;
+  sourceTargetId: number;
+  projectName: string;
+  remark: string;
+  display: AutoSyncLastRunDisplay;
+  updatedAt: string;
 }
 
 /** 矩阵行自动同步展示模型 */
@@ -194,8 +208,11 @@ export function summarizeAutoSyncError(rawError?: string | null, maxLength = 120
   return `${compact.slice(0, Math.max(1, maxLength - 1))}…`;
 }
 
+/** 进行中的自动同步状态集合（重启补同步进行中时用于识别展示文案） */
+const IN_PROGRESS_AUTO_SYNC_STATUSES = new Set(['pending', 'running', 'retry_wait']);
+
 /**
- * 将后端返回的 `stage.autoSyncLastRun` 映射为前端画布/检查器展示结构。
+ * 将后端返回的 `stage.autoSyncLastRun` 或矩阵行 `row.autoSyncLastRun` 映射为前端画布/检查器/矩阵展示结构。
  * @param lastRun 最近一次自动同步执行记录
  * @returns 展示元信息，无记录时返回 null
  */
@@ -204,28 +221,81 @@ export function formatAutoSyncLastRunMeta(
 ): AutoSyncLastRunDisplay | null {
   if (!lastRun || !String(lastRun.status || '').trim()) return null;
   const status = String(lastRun.status).trim();
-  const mapped = AUTO_SYNC_RUN_STATUS_META[status] || { label: status, tone: 'default' as const };
+  const triggerKind = String(lastRun.triggerKind || '').trim();
+  const isReconcile = triggerKind === 'reconcile';
+  const baseMapped = AUTO_SYNC_RUN_STATUS_META[status] || { label: status, tone: 'default' as const };
+
+  let label = baseMapped.label;
+  let tone: AutoSyncLastRunTone = baseMapped.tone;
+  if (isReconcile && status === 'success') {
+    label = '重启后已补同步';
+    tone = 'success';
+  } else if (isReconcile && IN_PROGRESS_AUTO_SYNC_STATUSES.has(status)) {
+    label = '重启补同步中';
+    tone = 'processing';
+  }
+
   const attempts = Number.isFinite(Number(lastRun.attempts)) && Number(lastRun.attempts) > 0
     ? Math.trunc(Number(lastRun.attempts))
     : 0;
   const timeText = formatAutoSyncDateTime(lastRun.updatedAt);
   const errorSummary = summarizeAutoSyncError(lastRun.lastError);
+  const sourceNote = isReconcile
+    ? status === 'success'
+      ? '服务重启后自动对账补同步'
+      : `服务重启后自动对账补同步（当前状态：${baseMapped.label}）`
+    : '';
 
   const lines: string[] = [
-    `最近自动同步：${mapped.label}${attempts > 1 ? `（第 ${attempts} 次）` : ''}`,
+    `最近自动同步：${label}${attempts > 1 ? `（第 ${attempts} 次）` : ''}`,
   ];
+  if (sourceNote) lines.push(`来源：${sourceNote}`);
   if (timeText) lines.push(`时间：${timeText}`);
   if (errorSummary) lines.push(`说明：${errorSummary}`);
 
   return {
     status,
-    label: mapped.label,
-    tone: mapped.tone,
+    triggerKind,
+    isReconcile,
+    label,
+    tone,
     attempts,
     timeText,
+    sourceNote,
     errorSummary,
     tooltip: lines.join('\n'),
   };
+}
+
+/**
+ * 从当前流转边的矩阵行中提取「各应用最近自动同步」列表（仅保留存在自动同步记录的应用，按最近更新时间倒序）。
+ * @param rows 当前流转边矩阵行列表
+ * @returns 检查器展示列表
+ */
+export function buildAppAutoSyncRunItems(
+  rows?: readonly Pick<PipelineMatrixRow, 'key' | 'sourceTarget' | 'autoSyncLastRun'>[] | null
+): AppAutoSyncRunListItem[] {
+  if (!Array.isArray(rows) || !rows.length) return [];
+  const items: AppAutoSyncRunListItem[] = [];
+  for (const row of rows) {
+    const display = formatAutoSyncLastRunMeta(row?.autoSyncLastRun);
+    if (!display) continue;
+    const sourceTargetId = Number(row?.sourceTarget?.id || 0);
+    const projectName = String(row?.sourceTarget?.projectName || '').trim() || `目标 #${sourceTargetId}`;
+    items.push({
+      key: String(row?.key || sourceTargetId || projectName),
+      sourceTargetId,
+      projectName,
+      remark: String(row?.sourceTarget?.remark || '').trim(),
+      display,
+      updatedAt: String(row?.autoSyncLastRun?.updatedAt || ''),
+    });
+  }
+  return items.sort((a, b) => {
+    const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
+    if (timeDiff !== 0) return timeDiff;
+    return a.projectName.localeCompare(b.projectName);
+  });
 }
 
 /**

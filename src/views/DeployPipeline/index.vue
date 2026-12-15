@@ -90,6 +90,7 @@ const orderedStageLabels = computed(() =>
           :is-empty-workspace="ws.isEmptyWorkspace.value"
           :selection="ws.selection.value"
           :meta="ws.meta"
+          :matrix="ws.matrix.value"
           :servers="ws.servers.value"
           :all-targets="ws.allTargets.value"
           :portal-assets="ws.portalAssets.value"

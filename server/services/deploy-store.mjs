@@ -1824,6 +1824,8 @@ function applyPromotionPipelineSchemaMigration(db) {
       source_record_id INTEGER NOT NULL,
       downstream_target_id INTEGER,
       status TEXT NOT NULL DEFAULT 'pending',
+      trigger_kind TEXT NOT NULL DEFAULT '',
+      prior_status TEXT NOT NULL DEFAULT '',
       attempts INTEGER NOT NULL DEFAULT 0,
       batch_id TEXT NOT NULL DEFAULT '',
       error_code TEXT NOT NULL DEFAULT '',
@@ -1835,7 +1837,23 @@ function applyPromotionPipelineSchemaMigration(db) {
       UNIQUE(pipeline_id, to_stage_id, source_target_id, source_record_id)
     );
     CREATE INDEX IF NOT EXISTS idx_deploy_auto_sync_runs_team_stage ON deploy_auto_sync_runs(team_id, pipeline_id, to_stage_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_deploy_auto_sync_runs_team_target ON deploy_auto_sync_runs(team_id, pipeline_id, to_stage_id, source_target_id, created_at DESC, id DESC);
+
+    CREATE TABLE IF NOT EXISTS deploy_auto_sync_reconcile_leases (
+      lock_key TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
+
+  const autoSyncRunColumns = getTableColumns(db, 'deploy_auto_sync_runs');
+  if (!autoSyncRunColumns.includes('trigger_kind')) {
+    db.exec("ALTER TABLE deploy_auto_sync_runs ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT ''");
+  }
+  if (!autoSyncRunColumns.includes('prior_status')) {
+    db.exec("ALTER TABLE deploy_auto_sync_runs ADD COLUMN prior_status TEXT NOT NULL DEFAULT ''");
+  }
 
   const stageColumns = getTableColumns(db, 'deploy_pipeline_stages');
   if (!stageColumns.includes('pos_x')) {
@@ -2118,17 +2136,23 @@ async function reconcileInterruptedDeployExecutions(db) {
     ).run();
   }
 
-  // 服务重启时将未到达终态的自动同步记录收口为 interrupted，不自动恢复
+  // 服务重启时将未到达终态的自动同步记录收口为 interrupted，并保留中断前状态（prior_status）供启动对账区分恢复策略
   if (hasTable(db, 'deploy_auto_sync_runs')) {
+    const hasPriorStatus = getTableColumns(db, 'deploy_auto_sync_runs').includes('prior_status');
     db.prepare(
       `UPDATE deploy_auto_sync_runs
-       SET status = 'interrupted',
+       SET ${hasPriorStatus ? 'prior_status = status,' : ''}
+           status = 'interrupted',
            error_code = 'service_restarted',
            last_error = CASE WHEN last_error <> '' THEN last_error ELSE '雨燕服务重启，自动同步任务已中断' END,
            updated_at = ?,
            finished_at = ?
        WHERE status IN ('pending', 'running', 'retry_wait')`
     ).run(interruptedAt, interruptedAt);
+  }
+
+  if (hasTable(db, 'deploy_auto_sync_reconcile_leases')) {
+    db.prepare('DELETE FROM deploy_auto_sync_reconcile_leases WHERE expires_at <= ?').run(interruptedAt);
   }
 }
 
