@@ -6,9 +6,11 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
-  buildCreateArtifactArchiveFromListCommand,
+  buildCreateArtifactArchiveFromStagingCommand,
   cleanupExpiredRemoteDeployTempFiles,
   extractRemoteArchive,
+  scanUploadableArtifact,
+  stageArtifactForArchive,
   uploadDirectoryAsArchive,
   uploadFrontendArtifact,
 } from '../deploy-service.mjs';
@@ -209,13 +211,18 @@ test('非 sudo 打包清单与真实 tar/sh 解压：排除软链与受保护目
   assert.ok(result.totalBytes > 0);
   assert.ok(result.archiveBytes > 0);
 
-  // 2. tar -tzf 包内容校验
-  assert.deepEqual(
-    [...inspectedArchiveEntries].sort(),
-    Object.keys(regularFiles).sort(),
-    '压缩包条目必须与常规普通文件集合严格一致（不含 index.html、软链、受保护项）'
+  // 2. tar -tzf 包内容校验（暂存目录按顶层条目打包，归档内含子目录条目但不含根 ./ 条目）
+  const inspectedFileEntries = inspectedArchiveEntries.filter((entry) => !entry.endsWith('/'));
+  assert.ok(
+    !inspectedArchiveEntries.some((entry) => entry === '' || entry === '.'),
+    `压缩包绝不能包含根 ./ 目录条目：${inspectedArchiveEntries.join(', ')}`
   );
-  assert.ok(!inspectedArchiveEntries.includes('index.html'), 'index.html 不应进入压缩包');
+  assert.deepEqual(
+    [...inspectedFileEntries].sort(),
+    Object.keys(regularFiles).sort(),
+    '压缩包文件条目必须与常规普通文件集合严格一致（不含 index.html、软链、受保护项）'
+  );
+  assert.ok(!inspectedFileEntries.includes('index.html'), 'index.html 不应进入压缩包');
   assert.ok(!inspectedArchiveEntries.some((e) => e.includes('symlink')), '符号链接必须排除');
   assert.ok(!inspectedArchiveEntries.some((e) => e.includes('protected')), '受保护顶层项必须排除');
 
@@ -255,7 +262,7 @@ test('非 sudo 打包清单与真实 tar/sh 解压：排除软链与受保护目
 
   // 6. 本地与远端临时文件全部清理
   assert.equal(await fs.stat(localArchivePath).catch(() => null), null, '本地临时包必须删除');
-  assert.equal(await fs.stat(`${localArchivePath}.files.lst`).catch(() => null), null, '本地 tar 换行文件清单必须删除');
+  assert.equal(await fs.stat(`${localArchivePath}.stage`).catch(() => null), null, '本地暂存目录必须删除');
   assert.equal(await fs.stat(`${localArchivePath}.files.nul`).catch(() => null), null, '本地文件清单必须删除');
   assert.equal(await fs.stat(`${localArchivePath}.dirs.nul`).catch(() => null), null, '本地目录清单必须删除');
   for (const call of mock.fastPutCalls) {
@@ -421,9 +428,9 @@ test('失败清理：远端解压失败时抛错，且远端 rm tmp 与本地临
     /解压发布产物执行失败.*No space left on device/s
   );
 
-  // 本地临时文件必须清理
+  // 本地临时文件与暂存目录必须清理
   assert.equal(await fs.stat(localArchivePath).catch(() => null), null);
-  assert.equal(await fs.stat(`${localArchivePath}.files.lst`).catch(() => null), null);
+  assert.equal(await fs.stat(`${localArchivePath}.stage`).catch(() => null), null);
   assert.equal(await fs.stat(`${localArchivePath}.files.nul`).catch(() => null), null);
   assert.equal(await fs.stat(`${localArchivePath}.dirs.nul`).catch(() => null), null);
 
@@ -525,6 +532,7 @@ test('取消与租约：uploadFile 在 fastPut 过程中 abort / 租约失效时
   assert.ok(dirMock.sftpEndCount >= 1, '取消上传必须中止 fastPut');
   assert.equal(dirAbortTracker.activeListeners, 0, '取消后不得泄漏监听器');
   assert.equal(await fs.stat(localArchivePath).catch(() => null), null, 'finally 必须删除本地临时包');
+  assert.equal(await fs.stat(`${localArchivePath}.stage`).catch(() => null), null, 'finally 必须删除本地暂存目录');
   assert.equal(await fs.stat(`${localArchivePath}.files.nul`).catch(() => null), null, 'finally 必须删除本地清单');
   assert.ok(dirMock.execCommands.some((cmd) => cmd.startsWith('rm -f -- ')), 'finally 必须清理远端临时文件');
 
@@ -922,22 +930,65 @@ test('端到端埋点与取消恢复：extractor → executePreparedPromotion �
   assert.equal(out.hadRestoreAfterCancel, true, '上传中取消必须继续走现有暂存区还原逻辑');
 });
 
-test('打包命令参数兼容性：createArtifactArchiveFromList 命令不含 --null 或任何 GNU 专有长选项（仅允许 -czf -C -T）', () => {
-  const cmd = buildCreateArtifactArchiveFromListCommand(
-    "/tmp/dist 'v2' dir",
+test('打包命令参数兼容性：buildCreateArtifactArchiveFromStagingCommand 仅使用 -czf 与 -C，不含任何 tar 可选参数或根条目', () => {
+  const topLevelNames = [
+    'assets',
+    '-leading-dash.txt',
+    '--double-dash.txt',
+    "quote\"and'single.txt",
+    'back\\slash.txt',
+    ' leading-and-trailing ',
+    '中文目录',
+  ];
+  const cmd = buildCreateArtifactArchiveFromStagingCommand(
+    "/tmp/stage 'v2' dir",
     "/tmp/out archive '1'.tar.gz",
-    "/tmp/list 'files'.lst"
+    topLevelNames
   );
-  assert.ok(!cmd.includes('--null'), `打包命令绝不能包含 --null：${cmd}`);
+
   assert.ok(cmd.includes(' -czf '), `打包命令应包含 -czf：${cmd}`);
   assert.ok(cmd.includes(' -C '), `打包命令应包含 -C：${cmd}`);
-  assert.ok(cmd.includes(' -T '), `打包命令应包含 -T：${cmd}`);
 
-  // 去掉 shellQuote 生成的单引号路径参数后，仅允许 tar 与 -czf / -C / -T 三个跨实现短选项
-  const stripped = cmd.replace(/'(?:[^'\\]|'\\''|\\')*'/g, 'ARG').trim();
+  // 去掉 shellQuote 生成的单引号参数后，仅允许 tar、-czf、-C，绝不出现 -T/-X/--null/--exclude/--no-recursion/--files-from 等可选参数
+  // POSIX 单引号内部反斜杠是普通字面字符，仅通过 '\'' 表示单引号
+  const stripped = cmd.replace(/'(?:[^']|'\\'')*'/g, 'ARG').trim();
   const tokens = stripped.split(/\s+/).filter((token) => token !== 'ARG');
-  assert.deepEqual(tokens, ['tar', '-czf', '-C', '-T'], `只允许跨平台选项 -czf/-C/-T，实际：${tokens.join(' ')}`);
+  assert.deepEqual(tokens, ['tar', '-czf', '-C'], `只允许跨平台选项 -czf/-C，实际：${tokens.join(' ')}`);
+  for (const forbidden of ['-T', '-X', '--null', '--exclude', '--no-recursion', '--files-from']) {
+    assert.ok(!tokens.includes(forbidden), `不得包含可选 tar 参数 ${forbidden}：${cmd}`);
+  }
   assert.ok(!tokens.some((token) => token.startsWith('--')), `不得包含任何 GNU 长选项：${tokens.join(' ')}`);
+
+  // 用真实 sh 解析该命令的 argv，确认所有特殊字符条目（含反斜杠、单双引号、首尾空白、- 开头、中文）均无损传递
+  const argvProbe = cmd.replace(/^tar\b/, `node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' --`);
+  const parsedArgv = JSON.parse(execFileSync('sh', ['-c', argvProbe], { encoding: 'utf8' }));
+  assert.deepEqual(parsedArgv, [
+    '-czf',
+    "/tmp/out archive '1'.tar.gz",
+    '-C',
+    "/tmp/stage 'v2' dir",
+    ...topLevelNames.map((name) => `./${name}`),
+  ]);
+
+  // 每个顶层条目均应带 ./ 前缀并经过 shellQuote 转义，避免 - 开头被误解析为选项
+  for (const name of topLevelNames) {
+    assert.ok(cmd.includes(shellQuote(`./${name}`)), `应包含转义后的顶层条目 ./${name}：${cmd}`);
+  }
+  assert.ok(!cmd.includes(shellQuote('.')), '绝不能打包 . 根目录');
+  assert.ok(!cmd.includes(shellQuote('./')), '绝不能打包 ./ 根目录');
+
+  // 边界校验：空列表或非法条目名必须抛错
+  assert.throws(() => buildCreateArtifactArchiveFromStagingCommand('/tmp/s', '/tmp/a.tar.gz', []), /顶层条目为空/);
+  assert.throws(() => buildCreateArtifactArchiveFromStagingCommand('/tmp/s', '/tmp/a.tar.gz', ['.']), /顶层条目名非法/);
+  assert.throws(() => buildCreateArtifactArchiveFromStagingCommand('/tmp/s', '/tmp/a.tar.gz', ['..']), /顶层条目名非法/);
+  assert.throws(() => buildCreateArtifactArchiveFromStagingCommand('/tmp/s', '/tmp/a.tar.gz', ['a/b']), /顶层条目名非法/);
+
+  // 超过 200000 字符上限时抛出 ARCHIVE_ARGS_TOO_LARGE
+  const hugeNames = Array.from({ length: 2500 }, (_, i) => `top-entry-${String(i).padStart(4, '0')}-${'x'.repeat(80)}.js`);
+  assert.throws(
+    () => buildCreateArtifactArchiveFromStagingCommand('/tmp/stage', '/tmp/out.tar.gz', hugeNames),
+    (err) => err?.code === 'ARCHIVE_ARGS_TOO_LARGE'
+  );
 });
 
 test('sftp 模式打包上传失败通用回退：本地 tar 报错与远端解压失败均回退逐文件上传，清理临时文件，回退失败不吞错，sudoTar 清晰标明失败阶段', async (t) => {
@@ -1003,11 +1054,11 @@ exit 1
   );
   for (const tmpFile of [
     localArchivePath1,
-    `${localArchivePath1}.files.lst`,
+    `${localArchivePath1}.stage`,
     `${localArchivePath1}.files.nul`,
     `${localArchivePath1}.dirs.nul`,
   ]) {
-    assert.equal(await fs.stat(tmpFile).catch(() => null), null, `本地临时文件必须已清理：${tmpFile}`);
+    assert.equal(await fs.stat(tmpFile).catch(() => null), null, `本地临时文件或暂存目录必须已清理：${tmpFile}`);
   }
 
   // 场景 2：本地打包正常、压缩包与清单已上传至远端 /tmp 后，远端解压失败 -> 清理远端临时文件后再回退逐文件上传
@@ -1067,11 +1118,11 @@ exit 1
   );
   for (const tmpFile of [
     localArchivePath2,
-    `${localArchivePath2}.files.lst`,
+    `${localArchivePath2}.stage`,
     `${localArchivePath2}.files.nul`,
     `${localArchivePath2}.dirs.nul`,
   ]) {
-    assert.equal(await fs.stat(tmpFile).catch(() => null), null, `本地临时文件必须已清理：${tmpFile}`);
+    assert.equal(await fs.stat(tmpFile).catch(() => null), null, `本地临时文件或暂存目录必须已清理：${tmpFile}`);
   }
 
   // 场景 3：回退逐文件上传自身失败时，必须原样抛出回退错误（不得吞掉）
@@ -1230,85 +1281,11 @@ test('停止/取消/租约丢失错误不触发逐文件回退，必须原样抛
   }
 });
 
-test('含反斜杠、引号或首尾空白等不安全文件名时抛出 ARCHIVE_UNSUPPORTED_FILENAME 并走逐文件回退，且不调用 tar', async (t) => {
-  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-unsafe-names-'));
-  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
-
-  // 探针 tar：一旦被调用立即落盘 marker 并以 99 退出，确保打包分支完全没调用本地 tar
-  const probeBin = path.join(tmpRoot, 'probe-tar-bin');
-  const tarMarker = path.join(tmpRoot, 'tar-was-called.flag');
-  await fs.mkdir(probeBin, { recursive: true });
-  await fs.writeFile(
-    path.join(probeBin, 'tar'),
-    `#!/bin/sh
-echo "called" > ${shellQuote(tarMarker)}
-exit 99
-`,
-    { mode: 0o755 }
-  );
-
-  const cases = [
-    { label: '反斜杠文件名', relPath: 'assets/back\\slash.txt', content: 'backslash-ok' },
-    { label: '双引号与单引号文件名', relPath: 'quote"and\'single.txt', content: 'quotes-ok' },
-    { label: '行尾空白文件名', relPath: 'trailing-space.txt ', content: 'trail-ok' },
-    { label: '父目录含引号', relPath: 'dir"unsafe/sub.js', content: 'dir-quote-ok' },
-  ];
-
-  const origPath = process.env.PATH;
-  try {
-    process.env.PATH = `${probeBin}:${origPath}`;
-    for (const [idx, item] of cases.entries()) {
-      const artifactDir = path.join(tmpRoot, `dist-${idx}`);
-      const remoteDir = path.join(tmpRoot, `remote-${idx}`);
-      await fs.mkdir(path.dirname(path.join(artifactDir, item.relPath)), { recursive: true });
-      await fs.mkdir(path.join(artifactDir, 'protected-sub'), { recursive: true });
-      await fs.writeFile(path.join(artifactDir, item.relPath), item.content, 'utf8');
-      await fs.writeFile(path.join(artifactDir, 'index.html'), `<html>entry-${idx}</html>`, 'utf8');
-      await fs.writeFile(path.join(artifactDir, 'protected-sub', 'skip.js'), 'skip', 'utf8');
-
-      // 直接调 uploadDirectoryAsArchive 必须抛 ARCHIVE_UNSUPPORTED_FILENAME
-      const directMock = createMockConn();
-      await assert.rejects(
-        () => uploadDirectoryAsArchive(directMock.conn, artifactDir, remoteDir, {
-          useSudo: false,
-          protectedSubDirs: ['protected-sub'],
-          deferRootFileNames: ['index.html'],
-        }),
-        (err) => err?.code === 'ARCHIVE_UNSUPPORTED_FILENAME'
-      );
-
-      // 上层 uploadFrontendArtifact 自动回退逐文件上传，不调用本地 tar
-      const logs = [];
-      const fallbackMock = createMockConn({ copyOnFastPut: true });
-      const res = await uploadFrontendArtifact(fallbackMock.conn, artifactDir, remoteDir, {
-        uploadMode: 'sftp',
-        protectedSubDirs: ['protected-sub'],
-        deferRootFileNames: ['index.html'],
-        log: (level, message, stage) => logs.push({ level, message, stage }),
-      });
-
-      assert.equal(res.mode, 'sftpFallback', `${item.label} 应走逐文件回退`);
-      assert.equal(res.archiveBytes, 0);
-      assert.equal(res.fileCount, 2);
-      assert.equal(await fs.stat(tarMarker).catch(() => null), null, `${item.label} 回退场景不得调用本地 tar`);
-      const warn = logs.find((l) => l.level === 'warn' && l.stage === 'upload');
-      assert.ok(
-        warn && warn.message.includes('打包上传失败，已回退逐文件上传') && warn.message.includes('不支持的特殊字符'),
-        `${item.label} 应记录说明不安全文件名原因的 warn 日志`
-      );
-      const uploadedTargets = fallbackMock.fastPutCalls.map((c) => c.remotePath);
-      assert.equal(uploadedTargets.at(-1), path.posix.join(remoteDir, 'index.html'), 'index.html 必须最后上传');
-      assert.ok(!uploadedTargets.some((p) => p.includes('protected-sub')), '受保护目录必须被排除');
-      assert.equal(await fs.readFile(path.join(remoteDir, item.relPath), 'utf8'), item.content);
-      assert.equal(await fs.readFile(path.join(remoteDir, 'index.html'), 'utf8'), `<html>entry-${idx}</html>`);
-    }
-  } finally {
-    process.env.PATH = origPath;
-  }
-});
-
-test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实 sh/BusyBox tar 解压全链路成功', async (t) => {
-  // 优先读取 YUYAN_TEST_BUSYBOX，否则在 PATH 中查找 busybox；均不存在时跳过
+/**
+ * 解析当前测试环境可用的 BusyBox 可执行文件路径（优先 YUYAN_TEST_BUSYBOX，其次 PATH）。
+ * @returns {Promise<string>} BusyBox 绝对路径，未找到返回空字符串
+ */
+async function resolveTestBusyboxBin() {
   let busyboxBin = String(process.env.YUYAN_TEST_BUSYBOX || '').trim();
   if (busyboxBin) {
     const stat = await fs.stat(busyboxBin).catch(() => null);
@@ -1320,16 +1297,533 @@ test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实
       busyboxBin = found.stdout.trim();
     }
   }
-  if (!busyboxBin) {
-    t.skip('未找到 busybox 可执行文件（可设置 YUYAN_TEST_BUSYBOX 指定路径）');
-    return;
+  return busyboxBin;
+}
+
+/**
+ * 在临时目录中构建仅包含 BusyBox applet 软链的 bin 目录，便于前置到 PATH。
+ * @param {string} rootDir - 临时根目录
+ * @param {string} busyboxBin - BusyBox 可执行文件路径
+ * @returns {Promise<string>} 临时 bin 目录路径
+ */
+async function createBusyboxBinDir(rootDir, busyboxBin) {
+  const bbBinDir = path.join(rootDir, 'bb-bin');
+  await fs.mkdir(bbBinDir, { recursive: true });
+  for (const applet of ['tar', 'xargs', 'chmod', 'tr', 'mkdir', 'rm', 'gzip', 'gunzip']) {
+    await fs.symlink(busyboxBin, path.join(bbBinDir, applet));
+  }
+  return bbBinDir;
+}
+
+test('含反斜杠、引号或首尾空白等特殊文件名可正常走暂存目录打包上传，换行/回车文件名仍报错中止', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-special-names-archive-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  const specialFiles = {
+    'assets/back\\slash.txt': 'backslash-ok',
+    'quote"and\'single.txt': 'quotes-ok',
+    ' leading-space.txt': 'lead-ok',
+    'trailing-space.txt ': 'trail-ok',
+    'dir"unsafe/sub.js': 'dir-quote-ok',
+    'dir with space /nested\\item.js': 'dir-space-backslash-ok',
+  };
+
+  const runSpecialArchiveRound = async (label, binPrefix = '') => {
+    const roundRoot = path.join(tmpRoot, label);
+    const artifactDir = path.join(roundRoot, 'dist');
+    const remoteDir = path.join(roundRoot, 'remote');
+    const localArchivePath = path.join(roundRoot, 'special.tar.gz');
+
+    await fs.mkdir(path.join(artifactDir, 'protected-sub'), { recursive: true });
+    await fs.mkdir(remoteDir, { recursive: true });
+    for (const [rel, content] of Object.entries(specialFiles)) {
+      const abs = path.join(artifactDir, rel);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, content, 'utf8');
+      await fs.chmod(abs, 0o755);
+    }
+    await fs.writeFile(path.join(artifactDir, 'index.html'), `<html>${label}</html>`, 'utf8');
+    await fs.writeFile(path.join(artifactDir, 'protected-sub', 'skip.js'), 'skip', 'utf8');
+
+    const origPath = process.env.PATH || '';
+    const runPath = binPrefix ? `${binPrefix}:${origPath}` : origPath;
+    const runEnv = { ...process.env, PATH: runPath };
+    const logs = [];
+    const mock = createMockConn({
+      executeRealSh: true,
+      copyOnFastPut: true,
+      shEnv: runEnv,
+    });
+
+    let res;
+    try {
+      process.env.PATH = runPath;
+      res = await uploadFrontendArtifact(mock.conn, artifactDir, remoteDir, {
+        uploadMode: 'sftp',
+        archivePath: localArchivePath,
+        releaseName: `202612101100${label.length}`,
+        protectedSubDirs: ['protected-sub'],
+        deferRootFileNames: ['index.html'],
+        log: (level, message, stage) => logs.push({ level, message, stage }),
+      });
+    } finally {
+      process.env.PATH = origPath;
+    }
+
+    assert.equal(res.mode, 'archive', `${label} 特殊文件名必须正常走打包上传而非回退，日志：${JSON.stringify(logs)}`);
+    assert.equal(res.fileCount, Object.keys(specialFiles).length + 1);
+    assert.ok(res.archiveBytes > 0);
+    for (const [rel, expected] of Object.entries(specialFiles)) {
+      const target = path.join(remoteDir, rel);
+      assert.equal(await fs.readFile(target, 'utf8'), expected, `${label} 远端文件内容不匹配：${rel}`);
+      assert.equal((await fs.lstat(target)).mode & 0o111, 0, `${label} 文件不应保留可执行位：${rel}`);
+    }
+    assert.equal(await fs.readFile(path.join(remoteDir, 'index.html'), 'utf8'), `<html>${label}</html>`);
+    assert.equal(await fs.lstat(path.join(remoteDir, 'protected-sub')).catch(() => null), null);
+    assert.equal(await fs.stat(`${localArchivePath}.stage`).catch(() => null), null, `${label} 暂存目录必须清理`);
+    assert.equal(await fs.stat(localArchivePath).catch(() => null), null, `${label} 压缩包必须清理`);
+  };
+
+  // 1. 默认系统 tar 正常打包解压全部特殊文件名
+  await runSpecialArchiveRound('system-tar');
+
+  // 2. 若当前环境可用 BusyBox，同时验证真实 BusyBox 下特殊文件名全链路 mode === 'archive'
+  const busyboxBin = await resolveTestBusyboxBin();
+  if (busyboxBin) {
+    const bbBinDir = await createBusyboxBinDir(path.join(tmpRoot, 'bb-special'), busyboxBin);
+    await runSpecialArchiveRound('real-busybox', bbBinDir);
   }
 
-  // Ubuntu 等发行版自带的 BusyBox 可能未启用 FEATURE_TAR_FROM（不支持 -T 清单参数），提前探测避免误报
-  const tarHelp = spawnSync(busyboxBin, ['tar', '--help'], { encoding: 'utf8' });
-  const tarHelpText = `${tarHelp.stdout || ''}\n${tarHelp.stderr || ''}`;
-  if (!/(?:^|\s)-T(?:\s|,|$)/m.test(tarHelpText)) {
-    t.skip('当前宿主机的 BusyBox tar 未启用 -T 参数（FEATURE_TAR_FROM），跳过真实 BusyBox -T 打包集成测试');
+  // 3. 换行/回车文件名仍保持原有 rejectNewlineNames 报错中止
+  const newlineDir = path.join(tmpRoot, 'newline-dist');
+  await fs.mkdir(newlineDir, { recursive: true });
+  await fs.writeFile(path.join(newlineDir, 'bad\nfile.txt'), 'lf', 'utf8');
+  await assert.rejects(
+    () => uploadDirectoryAsArchive(createMockConn().conn, newlineDir, '/www/app', { useSudo: false }),
+    /换行符或回车符/
+  );
+  const crDir = path.join(tmpRoot, 'cr-dist');
+  await fs.mkdir(crDir, { recursive: true });
+  await fs.writeFile(path.join(crDir, 'bad\rfile.txt'), 'cr', 'utf8');
+  await assert.rejects(
+    () => uploadDirectoryAsArchive(createMockConn().conn, crDir, '/www/app', { useSudo: false }),
+    /换行符或回车符/
+  );
+});
+
+test('stageArtifactForArchive 单测：硬链接成功、EXDEV 复制降级、0755 目录权限（含 umask 077）、深层目录、特殊文件名、排除软链/受保护目录/index.html 与旧暂存清理', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-stage-unit-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  // 1. 硬链接成功 + 排除软链、受保护目录与 index.html + 重复调用先清理旧 stagingDir
+  const artifactDir = path.join(tmpRoot, 'dist');
+  const stagingDir = path.join(tmpRoot, 'dist.stage');
+  await fs.mkdir(path.join(artifactDir, 'assets'), { recursive: true });
+  await fs.mkdir(path.join(artifactDir, 'protected-sub'), { recursive: true });
+  await fs.mkdir(path.join(artifactDir, '-dash-dir'), { recursive: true });
+  await fs.mkdir(path.join(artifactDir, 'dir"quote'), { recursive: true });
+
+  const expectedFiles = {
+    'assets/app.js': 'console.log("link");',
+    'assets/back\\slash.txt': 'bs-content',
+    'quote"and\'single.txt': 'quote-content',
+    '-leading-dash.txt': 'dash-content',
+    '中文文件.txt': '中文内容',
+    '-dash-dir/-sub.js': 'sub-dash',
+    'dir"quote/nested space.css': 'body {}',
+  };
+  for (const [rel, content] of Object.entries(expectedFiles)) {
+    const abs = path.join(artifactDir, rel);
+    await fs.writeFile(abs, content, 'utf8');
+    await fs.chmod(abs, 0o640);
+    await fs.utimes(abs, new Date('2023-05-06T07:08:09Z'), new Date('2023-05-06T07:08:09Z'));
+  }
+  await fs.writeFile(path.join(artifactDir, 'index.html'), '<html>entry</html>', 'utf8');
+  await fs.writeFile(path.join(artifactDir, 'protected-sub', 'secret.js'), 'protected', 'utf8');
+  await fs.symlink(path.join(artifactDir, 'assets', 'app.js'), path.join(artifactDir, 'symlink-file.js'));
+  await fs.symlink(path.join(artifactDir, 'assets'), path.join(artifactDir, 'symlink-dir'));
+
+  // 预先在 stagingDir 放入脏残留（普通文件、子目录、旧软链），验证调用前先清空
+  await fs.mkdir(path.join(stagingDir, 'stale-dir'), { recursive: true });
+  await fs.writeFile(path.join(stagingDir, 'stale-dir', 'old.txt'), 'old', 'utf8');
+  await fs.symlink(path.join(artifactDir, 'index.html'), path.join(stagingDir, 'stale-link'));
+
+  const scan = await scanUploadableArtifact(artifactDir, {
+    excludeTopLevelNames: ['protected-sub'],
+    deferRootFileNames: ['index.html'],
+  });
+  const linkLogs = [];
+  const linkedRes = await stageArtifactForArchive(artifactDir, stagingDir, scan.archiveFiles, {
+    log: (level, message, stage) => linkLogs.push({ level, message, stage }),
+  });
+
+  assert.equal(linkedRes.linked, Object.keys(expectedFiles).length);
+  assert.equal(linkedRes.copied, 0);
+  assert.equal(linkLogs.length, 0, '全部硬链接成功时不应输出复制降级日志');
+  assert.deepEqual(
+    linkedRes.topLevelNames,
+    ['-dash-dir', '-leading-dash.txt', 'assets', 'dir"quote', 'quote"and\'single.txt', '中文文件.txt'].sort((a, b) => a.localeCompare(b))
+  );
+  assert.ok(!linkedRes.topLevelNames.includes('.'), 'topLevelNames 不得包含 .');
+  assert.ok(!linkedRes.topLevelNames.includes('index.html'), 'index.html 不得进入暂存');
+  assert.ok(!linkedRes.topLevelNames.includes('protected-sub'), '受保护顶层目录不得进入暂存');
+  assert.ok(!linkedRes.topLevelNames.includes('symlink-file.js'), '文件软链不得进入暂存');
+  assert.ok(!linkedRes.topLevelNames.includes('symlink-dir'), '目录软链不得进入暂存');
+  assert.equal(await fs.lstat(path.join(stagingDir, 'stale-dir')).catch(() => null), null, '旧暂存子目录必须先清理');
+  assert.equal(await fs.lstat(path.join(stagingDir, 'stale-link')).catch(() => null), null, '旧暂存软链必须先清理');
+  assert.equal(await fs.lstat(path.join(stagingDir, 'index.html')).catch(() => null), null);
+  assert.equal(await fs.lstat(path.join(stagingDir, 'protected-sub')).catch(() => null), null);
+  assert.equal(await fs.lstat(path.join(stagingDir, 'symlink-file.js')).catch(() => null), null);
+  assert.equal(await fs.lstat(path.join(stagingDir, 'symlink-dir')).catch(() => null), null);
+
+  for (const rel of Object.keys(expectedFiles)) {
+    const srcStat = await fs.lstat(path.join(artifactDir, rel));
+    const destStat = await fs.lstat(path.join(stagingDir, rel));
+    assert.equal(destStat.isSymbolicLink(), false, `暂存条目绝不能是软链：${rel}`);
+    assert.equal(destStat.ino, srcStat.ino, `硬链接后 dest 与 src 必须共享 inode：${rel}`);
+    assert.ok(destStat.nlink >= 2, `硬链接后 nlink 必须 >= 2：${rel}`);
+  }
+
+  // 即便直接向 stageArtifactForArchive 传入软链路径，也绝不在暂存区创建软链或跟随软链复制
+  const directSymlinkStaging = path.join(tmpRoot, 'direct-symlink.stage');
+  const directRes = await stageArtifactForArchive(artifactDir, directSymlinkStaging, [
+    'assets/app.js',
+    'symlink-file.js',
+    'symlink-dir/app.js',
+  ]);
+  assert.equal(directRes.linked, 1);
+  assert.deepEqual(directRes.topLevelNames, ['assets']);
+  assert.equal(await fs.lstat(path.join(directSymlinkStaging, 'symlink-file.js')).catch(() => null), null);
+  assert.equal(await fs.lstat(path.join(directSymlinkStaging, 'symlink-dir')).catch(() => null), null);
+
+  // 2. 注入 linkFile 抛 EXDEV -> 降级 copyFile（内容、mode、mtime 一致，copied 计数与日志正确）
+  const copyStagingDir = path.join(tmpRoot, 'copy.stage');
+  const copyLogs = [];
+  const copyRes = await stageArtifactForArchive(artifactDir, copyStagingDir, scan.archiveFiles, {
+    linkFile: async () => {
+      const err = new Error('cross-device link not permitted');
+      err.code = 'EXDEV';
+      throw err;
+    },
+    log: (level, message, stage) => copyLogs.push({ level, message, stage }),
+  });
+
+  assert.equal(copyRes.linked, 0);
+  assert.equal(copyRes.copied, Object.keys(expectedFiles).length);
+  assert.ok(
+    copyLogs.some((item) => item.level === 'info' && item.message.includes(`暂存区无法硬链接（跨文件系统等），${copyRes.copied} 个文件已复制`)),
+    `copied > 0 时应记录复制日志，实际：${JSON.stringify(copyLogs)}`
+  );
+  for (const [rel, expected] of Object.entries(expectedFiles)) {
+    const srcStat = await fs.lstat(path.join(artifactDir, rel));
+    const destPath = path.join(copyStagingDir, rel);
+    const destStat = await fs.lstat(destPath);
+    assert.equal(await fs.readFile(destPath, 'utf8'), expected);
+    assert.notEqual(destStat.ino, srcStat.ino, `复制降级后应为独立 inode：${rel}`);
+    assert.equal(destStat.mode & 0o777, srcStat.mode & 0o777, `复制降级应保留文件权限 mode：${rel}`);
+    assert.ok(Math.abs(destStat.mtimeMs - srcStat.mtimeMs) < 1000, `复制降级应还原 mtime：${rel}`);
+  }
+
+  // 3. 临时将 process.umask 设为 0o077 + ≥20 层深层目录与长路径 -> 所有暂存目录权限均必须为 0o755
+  const deepArtifactDir = path.join(tmpRoot, 'deep-dist');
+  const deepStagingDir = path.join(tmpRoot, 'deep.stage');
+  const deepSegments = Array.from({ length: 22 }, (_, i) => `level-${String(i + 1).padStart(2, '0')}-segment`);
+  const deepRelPath = `${deepSegments.join('/')}/very-long-artifact-asset-name-for-depth-verification.js`;
+  await fs.mkdir(path.dirname(path.join(deepArtifactDir, deepRelPath)), { recursive: true });
+  await fs.writeFile(path.join(deepArtifactDir, deepRelPath), 'export const deep = true;', 'utf8');
+
+  const prevUmask = process.umask(0o077);
+  try {
+    const deepRes = await stageArtifactForArchive(deepArtifactDir, deepStagingDir, [deepRelPath]);
+    assert.equal(deepRes.linked, 1);
+    assert.deepEqual(deepRes.topLevelNames, [deepSegments[0]]);
+
+    assert.equal((await fs.stat(deepStagingDir)).mode & 0o777, 0o755, '暂存根目录在 umask 077 下仍必须为 0755');
+    let cur = deepStagingDir;
+    for (const seg of deepSegments) {
+      cur = path.join(cur, seg);
+      assert.equal((await fs.stat(cur)).mode & 0o777, 0o755, `深层目录 ${seg} 在 umask 077 下必须为 0755`);
+    }
+    assert.equal(await fs.readFile(path.join(deepStagingDir, deepRelPath), 'utf8'), 'export const deep = true;');
+  } finally {
+    process.umask(prevUmask);
+  }
+});
+
+test('stageArtifactForArchive 异常边界：abort 信号抛停止错误、源文件 ENOENT 直接抛中文错误', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-stage-errors-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  const artifactDir = path.join(tmpRoot, 'dist');
+  await fs.mkdir(path.join(artifactDir, 'assets'), { recursive: true });
+  await fs.writeFile(path.join(artifactDir, 'assets', 'a.js'), 'a', 'utf8');
+  await fs.writeFile(path.join(artifactDir, 'assets', 'b.js'), 'b', 'utf8');
+
+  // 1. 已中止的 signal 立即抛 DeployStoppedError
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () => stageArtifactForArchive(artifactDir, path.join(tmpRoot, 's1'), ['assets/a.js'], { signal: preAborted.signal }),
+    (err) => err?.name === 'DeployStoppedError' && err?.code === 'DEPLOY_STOPPED'
+  );
+
+  // 2. 暂存循环过程中触发 abort 抛 DeployStoppedError
+  const midAbort = new AbortController();
+  let calls = 0;
+  await assert.rejects(
+    () => stageArtifactForArchive(artifactDir, path.join(tmpRoot, 's2'), ['assets/a.js', 'assets/b.js'], {
+      signal: midAbort.signal,
+      linkFile: async (src, dest) => {
+        calls += 1;
+        await fs.link(src, dest);
+        midAbort.abort();
+      },
+    }),
+    (err) => err?.name === 'DeployStoppedError' && err?.code === 'DEPLOY_STOPPED'
+  );
+  assert.equal(calls, 1, 'abort 后应立即中断后续文件暂存');
+
+  // 3. 源文件不存在（lstat ENOENT）直接抛带中文说明的错误
+  await assert.rejects(
+    () => stageArtifactForArchive(artifactDir, path.join(tmpRoot, 's3'), ['assets/missing.js']),
+    (err) => err?.code === 'ENOENT' && /源文件不存在或已被删除/.test(err.message)
+  );
+
+  // 4. linkFile 竞态抛 ENOENT 时不得降级 copyFile，直接抛中文错误
+  await assert.rejects(
+    () => stageArtifactForArchive(artifactDir, path.join(tmpRoot, 's4'), ['assets/a.js'], {
+      linkFile: async () => {
+        const err = new Error('vanished');
+        err.code = 'ENOENT';
+        throw err;
+      },
+    }),
+    (err) => err?.code === 'ENOENT' && /源文件不存在或已被删除/.test(err.message)
+  );
+});
+
+test('暂存目录失败清理：tar 失败、abort 取消、上传失败三种场景均由 uploadDirectoryAsArchive 的 finally 删除 .stage', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-stage-finally-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  const artifactDir = path.join(tmpRoot, 'dist');
+  await fs.mkdir(path.join(artifactDir, 'assets'), { recursive: true });
+  await fs.writeFile(path.join(artifactDir, 'assets', 'app.js'), 'console.log("cleanup");', 'utf8');
+  await fs.writeFile(path.join(artifactDir, 'index.html'), '<html>cleanup</html>', 'utf8');
+
+  // 场景 A：本地 tar 失败（PATH 前置失败 tar）
+  const failTarBin = path.join(tmpRoot, 'fail-tar-bin');
+  await fs.mkdir(failTarBin, { recursive: true });
+  await fs.writeFile(
+    path.join(failTarBin, 'tar'),
+    '#!/bin/sh\necho "tar: simulated pack failure" >&2\nexit 2\n',
+    { mode: 0o755 }
+  );
+  const archiveA = path.join(tmpRoot, 'fail-tar.tar.gz');
+  const origPath = process.env.PATH || '';
+  try {
+    process.env.PATH = `${failTarBin}:${origPath}`;
+    await assert.rejects(
+      () => uploadDirectoryAsArchive(createMockConn().conn, artifactDir, '/www/app', {
+        useSudo: false,
+        archivePath: archiveA,
+        releaseName: '20261210120001',
+      }),
+      /本地打包发布产物.*simulated pack failure/s
+    );
+  } finally {
+    process.env.PATH = origPath;
+  }
+  assert.equal(await fs.stat(`${archiveA}.stage`).catch(() => null), null, 'tar 失败时 finally 必须删除 .stage');
+  assert.equal(await fs.stat(archiveA).catch(() => null), null);
+
+  // 场景 B：本地 tar 执行期间 abort 取消
+  const slowTarBin = path.join(tmpRoot, 'slow-tar-bin');
+  await fs.mkdir(slowTarBin, { recursive: true });
+  await fs.writeFile(
+    path.join(slowTarBin, 'tar'),
+    '#!/bin/sh\nsleep 5\nexit 0\n',
+    { mode: 0o755 }
+  );
+  const archiveB = path.join(tmpRoot, 'abort-tar.tar.gz');
+  const abortController = new AbortController();
+  const abortTimer = setTimeout(() => abortController.abort(), 80);
+  try {
+    process.env.PATH = `${slowTarBin}:${origPath}`;
+    await assert.rejects(
+      () => uploadDirectoryAsArchive(createMockConn().conn, artifactDir, '/www/app', {
+        useSudo: false,
+        archivePath: archiveB,
+        releaseName: '20261210120002',
+        signal: abortController.signal,
+      }),
+      (err) => err?.name === 'DeployStoppedError' && err?.code === 'DEPLOY_STOPPED'
+    );
+  } finally {
+    clearTimeout(abortTimer);
+    process.env.PATH = origPath;
+  }
+  assert.equal(await fs.stat(`${archiveB}.stage`).catch(() => null), null, 'abort 取消时 finally 必须删除 .stage');
+
+  // 场景 C：压缩包上传（fastPut）失败
+  const archiveC = path.join(tmpRoot, 'upload-fail.tar.gz');
+  const uploadFailMock = createMockConn({
+    onFastPut(_local, _remote, done) {
+      done(new Error('SFTP_UPLOAD_BROKEN_PIPE'));
+    },
+  });
+  await assert.rejects(
+    () => uploadDirectoryAsArchive(uploadFailMock.conn, artifactDir, '/www/app', {
+      useSudo: false,
+      archivePath: archiveC,
+      releaseName: '20261210120003',
+    }),
+    /SFTP_UPLOAD_BROKEN_PIPE/
+  );
+  assert.equal(await fs.stat(`${archiveC}.stage`).catch(() => null), null, '上传失败时 finally 必须删除 .stage');
+  assert.equal(await fs.stat(archiveC).catch(() => null), null);
+});
+
+test('ARCHIVE_ARGS_TOO_LARGE 触发通用逐文件回退，且 3000 个嵌套文件暂存与打包命令长度在预算内', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-stage-scale-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  // 1. 3000 个嵌套文件（位于少量顶层目录下）：暂存全量硬链接成功，打包命令长度远低于 200000 预算
+  const largeDir = path.join(tmpRoot, 'large-dist');
+  const largeStagingDir = path.join(tmpRoot, 'large.stage');
+  const subDirs = ['assets/js', 'assets/css', 'static/img'];
+  for (const dir of subDirs) {
+    await fs.mkdir(path.join(largeDir, dir), { recursive: true });
+  }
+  const totalFiles = 3000;
+  await Promise.all(
+    Array.from({ length: totalFiles }, (_, i) => {
+      const dir = subDirs[i % subDirs.length];
+      return fs.writeFile(path.join(largeDir, dir, `chunk-${String(i).padStart(4, '0')}.js`), `/*${i}*/`, 'utf8');
+    })
+  );
+
+  const largeScan = await scanUploadableArtifact(largeDir);
+  assert.equal(largeScan.archiveFiles.length, totalFiles);
+  const largeStaged = await stageArtifactForArchive(largeDir, largeStagingDir, largeScan.archiveFiles);
+  assert.equal(largeStaged.linked, totalFiles);
+  assert.equal(largeStaged.copied, 0);
+  assert.deepEqual(largeStaged.topLevelNames, ['assets', 'static']);
+  const largeCmd = buildCreateArtifactArchiveFromStagingCommand(
+    largeStagingDir,
+    path.join(tmpRoot, 'large.tar.gz'),
+    largeStaged.topLevelNames
+  );
+  assert.ok(largeCmd.length < 1000, `3000 个嵌套文件的顶层命令长度应远小于预算，实际：${largeCmd.length}`);
+
+  // 2. 顶层条目过多导致命令超过 200000 字符 -> 抛 ARCHIVE_ARGS_TOO_LARGE，并由 uploadFrontendArtifact 回退逐文件上传
+  const manyTopDir = path.join(tmpRoot, 'many-top-dist');
+  await fs.mkdir(manyTopDir, { recursive: true });
+  const topCount = 2200;
+  const suffix = 'a'.repeat(80);
+  await Promise.all(
+    Array.from({ length: topCount }, (_, i) =>
+      fs.writeFile(path.join(manyTopDir, `top-${String(i).padStart(4, '0')}-${suffix}.txt`), 'x', 'utf8')
+    )
+  );
+  await fs.writeFile(path.join(manyTopDir, 'index.html'), '<html>many-top</html>', 'utf8');
+
+  const manyTopArchive = path.join(tmpRoot, 'many-top.tar.gz');
+  const directMock = createMockConn();
+  await assert.rejects(
+    () => uploadDirectoryAsArchive(directMock.conn, manyTopDir, '/www/many-top', {
+      useSudo: false,
+      archivePath: manyTopArchive,
+      deferRootFileNames: ['index.html'],
+    }),
+    (err) => err?.code === 'ARCHIVE_ARGS_TOO_LARGE'
+  );
+  assert.equal(await fs.stat(`${manyTopArchive}.stage`).catch(() => null), null, 'ARGS_TOO_LARGE 抛错后 finally 必须清理 .stage');
+
+  const fallbackLogs = [];
+  const fallbackMock = createMockConn();
+  const fallbackRes = await uploadFrontendArtifact(fallbackMock.conn, manyTopDir, '/www/many-top', {
+    uploadMode: 'sftp',
+    archivePath: manyTopArchive,
+    deferRootFileNames: ['index.html'],
+    log: (level, message, stage) => fallbackLogs.push({ level, message, stage }),
+  });
+  assert.equal(fallbackRes.mode, 'sftpFallback');
+  assert.equal(fallbackRes.fileCount, topCount + 1);
+  assert.equal(fallbackMock.fastPutCalls.at(-1)?.remotePath, '/www/many-top/index.html', '回退上传时 index.html 必须排在最后');
+  assert.ok(
+    fallbackLogs.some((item) => item.level === 'warn' && item.message.includes('打包上传失败，已回退逐文件上传') && item.message.includes('超过上限 200000')),
+    `应记录 ARGS_TOO_LARGE 回退日志，实际：${JSON.stringify(fallbackLogs)}`
+  );
+  assert.equal(await fs.stat(`${manyTopArchive}.stage`).catch(() => null), null, '回退完成后暂存目录必须已清理');
+});
+
+test('PATH 前置假 tar 输出 BusyBox usage 并 exit 1 时回退 sftpFallback、WARN 含 stderr 且暂存目录已清理', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-fake-busybox-tar-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  const artifactDir = path.join(tmpRoot, 'dist');
+  await fs.mkdir(path.join(artifactDir, 'assets'), { recursive: true });
+  await fs.writeFile(path.join(artifactDir, 'assets', 'main.js'), 'console.log("fake-bb");', 'utf8');
+  await fs.writeFile(path.join(artifactDir, 'index.html'), '<html>fake-bb</html>', 'utf8');
+
+  const fakeBin = path.join(tmpRoot, 'fake-bb-bin');
+  await fs.mkdir(fakeBin, { recursive: true });
+  await fs.writeFile(
+    path.join(fakeBin, 'tar'),
+    `#!/bin/sh
+echo "BusyBox v1.37.0 (Ubuntu 1:1.37.0-7ubuntu1) multi-call binary." >&2
+echo "Usage: tar c|x|t [-ZzJjahmvokO] [-f TARFILE] [-C DIR] [FILE]..." >&2
+exit 1
+`,
+    { mode: 0o755 }
+  );
+
+  const localArchivePath = path.join(tmpRoot, 'fake-bb.tar.gz');
+  const logs = [];
+  const mock = createMockConn();
+  const origPath = process.env.PATH || '';
+  let res;
+  try {
+    process.env.PATH = `${fakeBin}:${origPath}`;
+    res = await uploadFrontendArtifact(mock.conn, artifactDir, '/www/fake-bb', {
+      uploadMode: 'sftp',
+      archivePath: localArchivePath,
+      releaseName: '20261210123000',
+      deferRootFileNames: ['index.html'],
+      log: (level, message, stage) => logs.push({ level, message, stage }),
+    });
+  } finally {
+    process.env.PATH = origPath;
+  }
+
+  assert.equal(res.mode, 'sftpFallback');
+  assert.equal(res.fileCount, 2);
+  assert.equal(res.archiveBytes, 0);
+  const warn = logs.find((item) => item.level === 'warn' && item.stage === 'upload');
+  assert.ok(warn, '必须记录 stage=upload 的 warn 日志');
+  assert.match(warn.message, /打包上传失败，已回退逐文件上传/);
+  assert.match(warn.message, /BusyBox v1\.37\.0/);
+  assert.match(warn.message, /Usage: tar c\|x\|t/);
+  assert.deepEqual(
+    mock.fastPutCalls.map((c) => c.remotePath),
+    ['/www/fake-bb/assets/main.js', '/www/fake-bb/index.html']
+  );
+  for (const tmpPath of [
+    localArchivePath,
+    `${localArchivePath}.stage`,
+    `${localArchivePath}.files.nul`,
+    `${localArchivePath}.dirs.nul`,
+  ]) {
+    assert.equal(await fs.stat(tmpPath).catch(() => null), null, `本地临时文件或暂存目录必须已清理：${tmpPath}`);
+  }
+});
+
+test('真实 BusyBox 集成：暂存目录顶层条目打包（不依赖 -T）+ tar -tzf + 远端真实 sh/BusyBox tar 解压全链路成功', async (t) => {
+  // 优先读取 YUYAN_TEST_BUSYBOX，否则在 PATH 中查找 busybox；均不存在时跳过
+  const busyboxBin = await resolveTestBusyboxBin();
+  if (!busyboxBin) {
+    t.skip('未找到 busybox 可执行文件（可设置 YUYAN_TEST_BUSYBOX 指定路径）');
     return;
   }
 
@@ -1337,11 +1831,7 @@ test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实
   t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
 
   // 构建仅指向 BusyBox 的临时 bin 目录并置于 PATH 最前面
-  const bbBinDir = path.join(tmpRoot, 'bb-bin');
-  await fs.mkdir(bbBinDir, { recursive: true });
-  for (const applet of ['tar', 'xargs', 'chmod', 'tr', 'mkdir', 'rm', 'gzip', 'gunzip']) {
-    await fs.symlink(busyboxBin, path.join(bbBinDir, applet));
-  }
+  const bbBinDir = await createBusyboxBinDir(tmpRoot, busyboxBin);
 
   const origPath = process.env.PATH || '';
   const bbPath = `${bbBinDir}:${origPath}`;
@@ -1353,13 +1843,21 @@ test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实
 
   await fs.mkdir(path.join(artifactDir, 'assets'), { recursive: true });
   await fs.mkdir(path.join(artifactDir, 'empty-dir'), { recursive: true });
+  await fs.mkdir(path.join(artifactDir, 'nested', 'empty-sub'), { recursive: true });
   await fs.mkdir(path.join(artifactDir, '-dash-dir'), { recursive: true });
+  await fs.mkdir(path.join(artifactDir, 'dir"quote'), { recursive: true });
   await fs.mkdir(path.join(artifactDir, 'protected-app'), { recursive: true });
   await fs.mkdir(remoteDir, { recursive: true });
+  await fs.chmod(remoteDir, 0o750);
 
   const regularFiles = {
     'assets/app.js': 'console.log("busybox-ok");',
     'assets/space name.css': 'body { color: green; }',
+    'assets/back\\slash.txt': 'busybox-backslash',
+    'quote"and\'single.txt': 'busybox-quotes',
+    ' leading-space.txt': 'busybox-leading-space',
+    'trailing-space.txt ': 'busybox-trailing-space',
+    'dir"quote/sub.js': 'busybox-dir-quote',
     '中文资源.txt': '雨燕 BusyBox 兼容',
     '-leading-dash.txt': 'dash-1',
     '--double-dash.txt': 'dash-2',
@@ -1429,12 +1927,17 @@ test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实
   assert.equal(res.mode, 'archive', `真实 BusyBox 下必须直接打包成功而非回退，实际日志：${JSON.stringify(logs)}`);
   assert.equal(res.fileCount, Object.keys(regularFiles).length + 1);
   assert.ok(res.archiveBytes > 0);
-  assert.deepEqual(
-    [...archiveEntries].sort(),
-    Object.keys(regularFiles).sort(),
-    'BusyBox tar -tzf 条目必须与常规文件严格一致'
+  const archiveFileEntries = archiveEntries.filter((entry) => !entry.endsWith('/'));
+  assert.ok(
+    !archiveEntries.some((entry) => entry === '' || entry === '.'),
+    `BusyBox 压缩包绝不能包含根 ./ 目录条目：${archiveEntries.join(', ')}`
   );
-  assert.ok(!archiveEntries.includes('index.html'), 'index.html 不应进入压缩包');
+  assert.deepEqual(
+    [...archiveFileEntries].sort(),
+    Object.keys(regularFiles).sort(),
+    'BusyBox tar -tzf 文件条目必须与常规文件严格一致'
+  );
+  assert.ok(!archiveFileEntries.includes('index.html'), 'index.html 不应进入压缩包');
   assert.ok(
     eventOrder.indexOf(`fastPut:${path.posix.join(remoteDir, 'index.html')}`) > eventOrder.indexOf('extract'),
     `index.html 必须在远端解压完成后最后上传，实际顺序：${eventOrder.join(' -> ')}`
@@ -1453,16 +1956,18 @@ test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实
   }
   assert.equal(await fs.readFile(path.join(remoteDir, 'index.html'), 'utf8'), '<html>busybox-entry</html>');
   assert.equal((await fs.stat(path.join(remoteDir, 'empty-dir'))).isDirectory(), true);
+  assert.equal((await fs.stat(path.join(remoteDir, 'nested', 'empty-sub'))).isDirectory(), true);
+  assert.equal((await fs.stat(remoteDir)).mode & 0o777, 0o750, '压缩包不含根 ./ 条目，BusyBox 降级解压不得修改部署根目录权限');
   assert.equal(await fs.lstat(path.join(remoteDir, 'protected-app')).catch(() => null), null);
   assert.equal(await fs.lstat(path.join(remoteDir, 'link.js')).catch(() => null), null);
 
   for (const tmpFile of [
     localArchivePath,
-    `${localArchivePath}.files.lst`,
+    `${localArchivePath}.stage`,
     `${localArchivePath}.files.nul`,
     `${localArchivePath}.dirs.nul`,
   ]) {
-    assert.equal(await fs.stat(tmpFile).catch(() => null), null, `本地临时文件必须清理：${tmpFile}`);
+    assert.equal(await fs.stat(tmpFile).catch(() => null), null, `本地临时文件或暂存目录必须清理：${tmpFile}`);
   }
   for (const call of mock.fastPutCalls) {
     if (call.remotePath.startsWith('/tmp/yuyan-deploy-')) {
@@ -1470,14 +1975,12 @@ test('真实 BusyBox 集成：本地换行清单打包 + tar -tzf + 远端真实
     }
   }
 
-  // 额外直接验证 extractRemoteArchive 在真实 BusyBox 下独立工作
+  // 额外直接验证 extractRemoteArchive 在真实 BusyBox 下独立工作（不使用 -T 构造测试包）
   const standaloneArchive = path.join(tmpRoot, 'standalone.tar.gz');
-  const standaloneList = path.join(tmpRoot, 'standalone.lst');
   const standaloneNul = path.join(tmpRoot, 'standalone-files.nul');
   const standaloneDst = path.join(tmpRoot, 'standalone-dst');
-  await fs.writeFile(standaloneList, './assets/app.js\n', 'utf8');
   await fs.writeFile(standaloneNul, './assets/app.js\0', 'utf8');
-  execFileSync(path.join(bbBinDir, 'tar'), ['-czf', standaloneArchive, '-C', artifactDir, '-T', standaloneList], {
+  execFileSync(path.join(bbBinDir, 'tar'), ['-czf', standaloneArchive, '-C', artifactDir, './assets/app.js'], {
     env: bbEnv,
   });
 

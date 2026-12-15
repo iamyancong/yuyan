@@ -726,12 +726,6 @@ async function collectUploadableArtifactFiles(localDir, protectedSubDirs = []) {
 const UNSUPPORTED_TAR_OPTION_RE = /no-same-owner|no-overwrite-dir|unrecognized option|unknown option|illegal option|invalid option/i;
 
 /**
- * 换行分隔 tar 清单不安全的路径段字符（反斜杠、双引号、单引号、换行/回车、段首尾空白）。
- * GNU tar 非 verbatim 模式会对反斜杠/引号进行转义或引号解析，部分实现会裁剪行首尾空白。
- */
-const UNSAFE_TAR_LIST_NAME_RE = /[\\"'\r\n]|^\s|\s$/;
-
-/**
  * 扫描本地产物目录，收集与 uploadDirectory 完全一致的目录、归档文件与延后发布根文件集合。
  * 仅包含普通目录与普通文件（不含符号链接、socket 等），跳过顶层受保护目录。
  * @param {string} localDir - 本地产物目录
@@ -739,7 +733,6 @@ const UNSAFE_TAR_LIST_NAME_RE = /[\\"'\r\n]|^\s|\s$/;
  * @param {string[]} [options.excludeTopLevelNames=[]] - 跳过上传的顶层目录或文件名
  * @param {string[]} [options.deferRootFileNames=[]] - 延后发布的根目录文件名
  * @param {boolean} [options.rejectNewlineNames=true] - 是否在发现含换行/回车字符的路径时直接报错中止
- * @param {boolean} [options.rejectUnsafeTarListNames=false] - 是否在发现不适合换行分隔 tar 清单的归档路径时抛出 ARCHIVE_UNSUPPORTED_FILENAME
  * @returns {Promise<{
  *   directories: string[],
  *   archiveFiles: string[],
@@ -757,11 +750,9 @@ export async function scanUploadableArtifact(localDir, options = {}) {
   )];
   const deferRootSet = new Set(deferRootList);
   const rejectNewlineNames = options.rejectNewlineNames !== false;
-  const rejectUnsafeTarListNames = Boolean(options.rejectUnsafeTarListNames);
 
   const directories = [];
   const archiveFiles = [];
-  const unsafeTarListPaths = [];
   const deferredFound = new Set();
   let totalBytes = 0;
 
@@ -781,20 +772,18 @@ export async function scanUploadableArtifact(localDir, options = {}) {
    * @param {string} currentDir - 当前目录
    * @param {boolean} rootLevel - 是否产物根目录
    * @param {string[]} [parentParts=[]] - 原始父级路径段（保留真实文件名中的反斜杠等字符）
-   * @param {boolean} [hasUnsafeParent=false] - 父目录名是否含换行清单不安全字符
    */
-  const walk = async (currentDir, rootLevel, parentParts = [], hasUnsafeParent = false) => {
+  const walk = async (currentDir, rootLevel, parentParts = []) => {
     const entries = await fs.readdir(currentDir, { withFileTypes: true });
     for (const entry of entries) {
       if (rootLevel && excludeTopLevelNames.has(entry.name)) continue;
       const entryPath = path.join(currentDir, entry.name);
-      const relPath = path.relative(localDir, entryPath).replace(/\\/g, '/');
       const entryParts = [...parentParts, entry.name];
-      const entryUnsafe = hasUnsafeParent || UNSAFE_TAR_LIST_NAME_RE.test(entry.name);
+      const relPath = entryParts.join('/');
       if (entry.isDirectory()) {
         assertSafeEntryName(entry.name, relPath);
         directories.push(relPath);
-        await walk(entryPath, false, entryParts, entryUnsafe);
+        await walk(entryPath, false, entryParts);
         continue;
       }
       if (!entry.isFile()) continue;
@@ -805,23 +794,12 @@ export async function scanUploadableArtifact(localDir, options = {}) {
       if (rootLevel && deferRootSet.has(entry.name)) {
         deferredFound.add(entry.name);
       } else {
-        if (entryUnsafe) {
-          unsafeTarListPaths.push(entryParts.join('/'));
-        }
         archiveFiles.push(relPath);
       }
     }
   };
 
   await walk(localDir, true);
-  if (rejectUnsafeTarListNames && unsafeTarListPaths.length > 0) {
-    unsafeTarListPaths.sort((a, b) => a.localeCompare(b));
-    const error = new Error(
-      `产物文件名包含换行 tar 清单不支持的特殊字符（反斜杠、引号、换行/回车或首尾空白）：${JSON.stringify(unsafeTarListPaths[0])}`
-    );
-    error.code = 'ARCHIVE_UNSUPPORTED_FILENAME';
-    throw error;
-  }
 
   directories.sort((a, b) => a.localeCompare(b));
   archiveFiles.sort((a, b) => a.localeCompare(b));
@@ -855,35 +833,205 @@ async function createArtifactArchive(artifactPath, archivePath, protectedSubDirs
   });
 }
 
+/** 本地暂存打包命令行最大允许字符长度（超过则抛 ARCHIVE_ARGS_TOO_LARGE 触发逐文件回退） */
+const ARCHIVE_COMMAND_MAX_LENGTH = 200000;
+
 /**
- * 生成按换行分隔文件清单打包的本地 tar 命令（仅使用 GNU tar、BusyBox tar、bsdtar 共同支持的参数）。
- * @param {string} artifactPath - 本地产物目录
- * @param {string} archivePath - 压缩包输出路径
- * @param {string} fileListPath - 换行分隔文件清单路径（每行 `./相对路径`）
- * @returns {string} tar 打包命令
+ * 将待归档产物文件硬链接（跨文件系统或不支持硬链接时降级复制）至干净的本地暂存目录，
+ * 避免依赖 tar 的 -T / --exclude / --null 等可选特性。
+ * @param {string} artifactPath - 本地产物源目录
+ * @param {string} stagingDir - 本地暂存目录（调用前会先清理再重建）
+ * @param {string[]} archiveFiles - 待打包的相对文件路径列表（来自 scanUploadableArtifact）
+ * @param {Object} [options={}] - 选项
+ * @param {AbortSignal} [options.signal] - 停止信号
+ * @param {(src: string, dest: string) => Promise<void>} [options.linkFile] - 硬链接实现（可注入用于测试，默认 fs.link）
+ * @param {(level: string, message: string, stage?: string) => void} [options.log] - 日志函数
+ * @returns {Promise<{ linked: number, copied: number, topLevelNames: string[] }>} 暂存统计与顶层条目名
  */
-export function buildCreateArtifactArchiveFromListCommand(artifactPath, archivePath, fileListPath) {
-  return `tar -czf ${shellQuote(archivePath)} -C ${shellQuote(artifactPath)} -T ${shellQuote(fileListPath)}`;
+export async function stageArtifactForArchive(artifactPath, stagingDir, archiveFiles, options = {}) {
+  const signal = options.signal;
+  const linkFile = typeof options.linkFile === 'function' ? options.linkFile : fs.link;
+  const log = options.log;
+
+  throwIfDeployStopped(signal);
+
+  const resolvedArtifactPath = path.resolve(artifactPath);
+  const resolvedStagingDir = path.resolve(stagingDir);
+  const artifactPrefix = resolvedArtifactPath.endsWith(path.sep)
+    ? resolvedArtifactPath
+    : `${resolvedArtifactPath}${path.sep}`;
+  const stagingPrefix = resolvedStagingDir.endsWith(path.sep)
+    ? resolvedStagingDir
+    : `${resolvedStagingDir}${path.sep}`;
+
+  if (resolvedArtifactPath === resolvedStagingDir || resolvedArtifactPath.startsWith(stagingPrefix)) {
+    throw new Error(`暂存目录不能与产物目录重合或包含产物目录：${stagingDir}`);
+  }
+
+  await fs.rm(resolvedStagingDir, { recursive: true, force: true });
+  await fs.mkdir(resolvedStagingDir, { recursive: true, mode: 0o755 });
+
+  const verifiedSrcDirs = new Set();
+  const createdDirKeys = new Set();
+  const dirsToChmod = [];
+  const topLevelSet = new Set();
+  let linked = 0;
+  let copied = 0;
+
+  /**
+   * 构造源文件缺失错误（ENOENT）。
+   * @param {string} relPath - 相对文件路径
+   * @param {unknown} cause - 原始错误
+   * @returns {Error} 带中文说明与 ENOENT 错误码的错误对象
+   */
+  const createMissingSourceError = (relPath, cause) => {
+    const err = new Error(`打包暂存失败，源文件不存在或已被删除：${relPath}`, { cause });
+    err.code = 'ENOENT';
+    return err;
+  };
+
+  for (const relPath of archiveFiles || []) {
+    throwIfDeployStopped(signal);
+
+    const normalizedRel = String(relPath ?? '').replace(/^\.\//, '');
+    const segments = normalizedRel.split('/');
+    if (!normalizedRel || segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.includes('\0'))) {
+      throw new Error(`打包暂存失败，包含非法相对路径：${JSON.stringify(relPath)}`);
+    }
+
+    const srcPath = path.resolve(resolvedArtifactPath, ...segments);
+    const destPath = path.resolve(resolvedStagingDir, ...segments);
+    if (!srcPath.startsWith(artifactPrefix) || !destPath.startsWith(stagingPrefix)) {
+      throw new Error(`打包暂存失败，路径超出目录范围：${JSON.stringify(relPath)}`);
+    }
+
+    // 校验源路径各级父目录均为真实目录（防止目录软链绕过进入暂存区）
+    if (segments.length > 1) {
+      const parentSegments = segments.slice(0, -1);
+      let curSrc = resolvedArtifactPath;
+      let curKey = '';
+      let parentValid = true;
+      for (const seg of parentSegments) {
+        curSrc = path.join(curSrc, seg);
+        curKey = curKey ? `${curKey}/${seg}` : seg;
+        if (verifiedSrcDirs.has(curKey)) continue;
+        let dirStat;
+        try {
+          dirStat = await fs.lstat(curSrc);
+        } catch (error) {
+          if (error?.code === 'ENOENT') {
+            throw createMissingSourceError(normalizedRel, error);
+          }
+          throw error;
+        }
+        if (!dirStat.isDirectory()) {
+          parentValid = false;
+          break;
+        }
+        verifiedSrcDirs.add(curKey);
+      }
+      if (!parentValid) continue;
+    }
+
+    let srcStat;
+    try {
+      srcStat = await fs.lstat(srcPath);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        throw createMissingSourceError(normalizedRel, error);
+      }
+      throw error;
+    }
+    if (!srcStat.isFile()) {
+      // 防御性排除符号链接、目录、设备节点等非普通文件，保证暂存区绝不出现符号链接
+      continue;
+    }
+
+    if (segments.length > 1) {
+      const parentSegments = segments.slice(0, -1);
+      const parentKey = parentSegments.join('/');
+      if (!createdDirKeys.has(parentKey)) {
+        await fs.mkdir(path.join(resolvedStagingDir, ...parentSegments), { recursive: true, mode: 0o755 });
+        let curDest = resolvedStagingDir;
+        let curKey = '';
+        for (const seg of parentSegments) {
+          curDest = path.join(curDest, seg);
+          curKey = curKey ? `${curKey}/${seg}` : seg;
+          if (!createdDirKeys.has(curKey)) {
+            createdDirKeys.add(curKey);
+            dirsToChmod.push(curDest);
+          }
+        }
+      }
+    }
+
+    try {
+      await linkFile(srcPath, destPath);
+      linked += 1;
+    } catch (linkError) {
+      if (linkError?.code === 'ENOENT') {
+        throw createMissingSourceError(normalizedRel, linkError);
+      }
+      try {
+        await fs.copyFile(srcPath, destPath, fs.constants.COPYFILE_EXCL);
+      } catch (copyError) {
+        if (copyError?.code === 'ENOENT') {
+          throw createMissingSourceError(normalizedRel, copyError);
+        }
+        throw copyError;
+      }
+      await fs.utimes(destPath, srcStat.atime, srcStat.mtime).catch(() => {});
+      copied += 1;
+    }
+
+    topLevelSet.add(segments[0]);
+  }
+
+  // 显式将暂存根目录及全部子目录权限设为 0755，避免受进程 umask 影响导致归档目录带 0700 等受限权限
+  await fs.chmod(resolvedStagingDir, 0o755);
+  for (const dirPath of dirsToChmod) {
+    throwIfDeployStopped(signal);
+    await fs.chmod(dirPath, 0o755);
+  }
+
+  const topLevelNames = [...topLevelSet].sort((a, b) => a.localeCompare(b));
+  if (copied > 0) {
+    log?.('info', `暂存区无法硬链接（跨文件系统等），${copied} 个文件已复制`, 'upload');
+  }
+
+  return { linked, copied, topLevelNames };
 }
 
 /**
- * 按显式换行分隔文件清单创建本地产物压缩包（同时兼容 GNU tar、BusyBox tar 与 macOS bsdtar）。
- * @param {string} artifactPath - 本地产物目录
+ * 生成基于暂存目录与顶层条目名的本地 tar 打包命令（仅使用全平台通用短选项 -czf 与 -C）。
+ * 严禁打包 `.`（会包含根 `./` 目录条目，远端解压时可能篡改部署根目录权限）。
+ * @param {string} stagingDir - 暂存目录路径
  * @param {string} archivePath - 压缩包输出路径
- * @param {string} fileListPath - 换行分隔文件清单路径
- * @param {AbortSignal} [signal] - 停止信号
- * @returns {Promise<void>}
+ * @param {string[]} topLevelNames - 暂存根下的顶层条目名列表
+ * @returns {string} tar 打包命令
  */
-async function createArtifactArchiveFromList(artifactPath, archivePath, fileListPath, signal) {
-  await fs.rm(archivePath, { force: true }).catch(() => {});
-  await runLocalCommand(
-    buildCreateArtifactArchiveFromListCommand(artifactPath, archivePath, fileListPath),
-    {
-      label: '打包发布产物',
-      signal,
-      env: { COPYFILE_DISABLE: '1' },
+export function buildCreateArtifactArchiveFromStagingCommand(stagingDir, archivePath, topLevelNames) {
+  if (!Array.isArray(topLevelNames) || topLevelNames.length === 0) {
+    throw new Error('暂存目录顶层条目为空，无法生成本地打包命令');
+  }
+
+  const entryArgs = topLevelNames.map((rawName) => {
+    const name = String(rawName ?? '');
+    if (!name || name === '.' || name === '..' || name.includes('/') || /[\0\r\n]/.test(name)) {
+      throw new Error(`打包顶层条目名非法：${JSON.stringify(rawName)}`);
     }
-  );
+    return shellQuote(`./${name}`);
+  });
+
+  const command = `tar -czf ${shellQuote(archivePath)} -C ${shellQuote(stagingDir)} ${entryArgs.join(' ')}`;
+  if (command.length > ARCHIVE_COMMAND_MAX_LENGTH) {
+    const error = new Error(
+      `本地打包命令长度（${command.length} 字符）超过上限 ${ARCHIVE_COMMAND_MAX_LENGTH}，将回退逐文件上传`
+    );
+    error.code = 'ARCHIVE_ARGS_TOO_LARGE';
+    throw error;
+  }
+  return command;
 }
 
 /**
@@ -1068,13 +1216,14 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
   const archivePath = options.archivePath || path.join(os.tmpdir(), `yuyan-deploy-${releaseName}-${token}.tar.gz`);
   const localDirListPath = `${archivePath}.dirs.nul`;
   const localFileListPath = `${archivePath}.files.nul`;
-  const localTarListPath = `${archivePath}.files.lst`;
+  const localStagingDir = `${archivePath}.stage`;
   const remoteTmpPrefix = `/tmp/yuyan-deploy-${releaseName}-${token}`;
   const remoteArchivePath = `${remoteTmpPrefix}.tar.gz`;
   const remoteDirListPath = `${remoteTmpPrefix}-dirs.nul`;
   const remoteFileListPath = `${remoteTmpPrefix}-files.nul`;
   const remoteTmpPaths = [];
-  const localTmpPaths = [archivePath, localDirListPath, localFileListPath, localTarListPath];
+  const localTmpPaths = [archivePath, localDirListPath, localFileListPath];
+  const localTmpDirs = [localStagingDir];
 
   if (options.signal?.aborted) {
     throw createDeployStoppedError(options.signal);
@@ -1084,7 +1233,6 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
     excludeTopLevelNames: protectedSubDirs,
     deferRootFileNames,
     rejectNewlineNames: !useSudo,
-    rejectUnsafeTarListNames: !useSudo,
   });
 
   if (options.signal?.aborted) {
@@ -1194,10 +1342,6 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
       const fileListPayload = `${scan.archiveFiles.map((file) => `./${file}`).join('\0')}\0`;
       await fs.writeFile(localFileListPath, fileListPayload);
 
-      // 本地 tar -T 使用的换行分隔文件清单（兼容 GNU tar / BusyBox tar / bsdtar）
-      const tarListPayload = `${scan.archiveFiles.map((file) => `./${file}`).join('\n')}\n`;
-      await fs.writeFile(localTarListPath, tarListPayload);
-
       let activeRemoteDirListPath = '';
       if (scan.directories.length > 0) {
         const dirListPayload = `${scan.directories.map((dir) => `./${dir}`).join('\0')}\0`;
@@ -1205,7 +1349,21 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
         activeRemoteDirListPath = remoteDirListPath;
       }
 
-      await createArtifactArchiveFromList(artifactPath, archivePath, localTarListPath, options.signal);
+      const staged = await stageArtifactForArchive(artifactPath, localStagingDir, scan.archiveFiles, {
+        signal: options.signal,
+        log: options.log,
+      });
+      await fs.rm(archivePath, { force: true }).catch(() => {});
+      const tarCommand = buildCreateArtifactArchiveFromStagingCommand(
+        localStagingDir,
+        archivePath,
+        staged.topLevelNames
+      );
+      await runLocalCommand(tarCommand, {
+        label: '本地打包发布产物',
+        signal: options.signal,
+        env: { COPYFILE_DISABLE: '1' },
+      });
       archiveBytes = (await fs.stat(archivePath).catch(() => null))?.size || 0;
       options.log?.('info', `已打包发布产物：${scan.fileCount} 个文件`, 'upload');
 
@@ -1258,7 +1416,10 @@ export async function uploadDirectoryAsArchive(conn, artifactPath, remoteDir, op
       archiveBytes,
     };
   } finally {
-    await Promise.all(localTmpPaths.map((filePath) => fs.rm(filePath, { force: true }).catch(() => {})));
+    await Promise.all([
+      ...localTmpPaths.map((filePath) => fs.rm(filePath, { force: true }).catch(() => {})),
+      ...localTmpDirs.map((dirPath) => fs.rm(dirPath, { recursive: true, force: true }).catch(() => {})),
+    ]);
     if (remoteTmpPaths.length) {
       await execSsh(conn, `rm -f -- ${remoteTmpPaths.map((filePath) => shellQuote(filePath)).join(' ')}`, {
         allowFailure: true,
@@ -6167,10 +6328,7 @@ async function deployTargetInLease(targetId, payload, emit) {
       return stoppedRecord;
     }
 
-    const failureLogStage = currentStage === 'upload' || currentStage === 'nginx' || currentStage === 'reload'
-      ? currentStage
-      : 'error';
-    logOperationFailure(log, error, failureLogStage);
+    logOperationFailure(log, error, 'error');
     if (backupPath) {
       if (!backupCreated || deployRootRestored) {
         await effectiveWithSsh(server, async (conn) => {
