@@ -516,7 +516,7 @@ jobs:
       # 先创建 Draft 并上传全量 10 个资产，核验远端资产数齐全后再原子转正，杜绝半成品对外可见
       - name: Create Draft GitHub Release & Upload Assets
         id: draft_release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
