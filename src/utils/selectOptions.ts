@@ -183,12 +183,18 @@ export function hydrateSchemaSelectOptions<TSchema extends Record<string, any>>(
           const title = String(item.title || item.label).trim();
           const description = String(item.description || '').trim();
           const badge = String(item.badge || '').trim();
+          const label = renderTwoLineSelectOption({ title, description, badge });
+          // Formily 会把普通对象做成 observable。Vue VNode 被代理后，渲染过程改写节点字段会把页面卡死。
+          // Formily 遇到带 toJSON 的对象会跳过代理，双行选项本身仍按 VNode 渲染。
+          if (label && typeof label === 'object') {
+            (label as { toJSON?: () => unknown }).toJSON = () => title;
+          }
           return {
             ...item,
             title,
             description: description || undefined,
             searchKey: item.searchKey || [title, description, badge].filter(Boolean).join(' '),
-            label: renderTwoLineSelectOption({ title, description, badge }),
+            label,
           };
         });
       }
