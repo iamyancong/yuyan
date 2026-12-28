@@ -38,7 +38,7 @@ watch(
 );
 
 /** 当前提示是否属于警告状态。 */
-const warning = computed(() => /失败|未能|未生成|未识别|已被|已由|冲突/.test(hint.value));
+const warning = computed(() => /失败|未能|未生成|未识别|已被|已由|冲突|拒绝|不可/.test(hint.value));
 
 /** 转发 AutoComplete 选择事件。 */
 const onSelect = (value: string, option: DeployRootSelectOption) => handleSelect(value, option);

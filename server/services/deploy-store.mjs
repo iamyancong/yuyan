@@ -16,7 +16,14 @@ import { getRequestContext, getRequestTeamId, SHARED_DEPLOY_WORKSPACE_ID } from 
 import { isSshConnectionError, normalizeHostKeyFingerprint, SSH_CONNECTION_STATUS_CODES } from './ssh-errors.mjs';
 import { setSshConnectionHooks } from './ssh-service.mjs';
 import { getDeployLeaseSignal } from './deploy-lease-heartbeat.mjs';
-import { normalizeDeployRootPath } from './deploy-cleanup-policy.mjs';
+import {
+  classifyDeployRootPathRelation,
+  evaluateDeployRootOverlap,
+  getDeployRootConflictPriority,
+  normalizeApplicationKind,
+  normalizeDeployRootPath,
+  resolveEffectiveTargetIdentity,
+} from './deploy-cleanup-policy.mjs';
 import { backupPathBelongsToDeployRoot, normalizeHashedAssetDirsInput } from './deploy-state-layout.mjs';
 import { parseErrorSummary, serializeErrorSummary, summarizeFailedRecordLogs } from './deploy-error-summary.mjs';
 
@@ -2745,33 +2752,48 @@ function getDuplicateTarget(db, payload, excludeId = 0) {
 }
 
 /**
- * 校验前端部署目标的部署根目录是否已被同服务器下的其他前端目标占用。
- * 同一路径一律拒绝，配置保存也会拒绝新增父子目录关系。
+ * 规范化用于路径包含关系比较的部署根目录。
+ * @param {string} raw - 原始路径
+ * @returns {string} 规范化路径
+ */
+function normalizeComparableRootPath(raw) {
+  try {
+    return normalizeDeployRootPath(raw);
+  } catch {
+    const trimmed = String(raw || '').trim().replace(/\\/g, '/');
+    if (!trimmed) return '';
+    const normalized = path.posix.normalize(trimmed);
+    return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+  }
+}
+
+/**
+ * 校验前端部署目标的部署根目录是否与同物理服务器下的其他目标存在非法重叠。
+ * 规则：
+ * - 同路径一律拒绝；
+ * - 与后端目标任何重叠（同路径或嵌套）一律拒绝；
+ * - 两个前端目标嵌套且 requireIndependentRoot 为 true 时，仅祖先一方为主应用时允许，否则拒绝；
+ * - requireIndependentRoot 为 false（流水线托管创建）时，仅拒绝同路径及与后端重叠。
  * @param {DatabaseSync} db - 数据库实例
- * @param {Object} payload - 部署目标参数
+ * @param {Object} payload - 部署目标参数（需已写入本次生效的 applicationKind/projectName/projectDescription）
  * @param {number} [excludeId=0] - 排除的目标 ID
+ * @param {boolean} [requireIndependentRoot=false] - 是否校验前端嵌套规则
  * @returns {void}
- * @throws {Error} 若已被占用抛出 409 冲突错误
+ * @throws {Error} 若存在冲突抛出 409 业务错误
  */
 function assertFrontendDeployRootAvailable(db, payload, excludeId = 0, requireIndependentRoot = false) {
   if (payload.projectType === 'backend') return;
   const teamId = getRequestTeamId();
   const serverId = Number(payload.serverId);
-  let targetNormalized = '';
-  try {
-    targetNormalized = normalizeDeployRootPath(payload.deployRoot);
-  } catch {
-    targetNormalized = String(payload.deployRoot || '').trim();
-  }
+  const targetNormalized = normalizeComparableRootPath(payload.deployRoot);
   if (!targetNormalized) return;
 
   const sql = `
-    SELECT t.id, t.team_id, t.project_name, t.deploy_root
+    SELECT t.id, t.team_id, t.project_name, t.project_description, t.project_type, t.application_kind, t.deploy_root
     FROM deploy_targets t
     JOIN deploy_servers candidate ON candidate.id = t.server_id
     JOIN deploy_servers selected ON selected.id = ?
     WHERE t.team_id = candidate.team_id
-      AND (t.project_type != 'backend' OR t.project_type IS NULL)
       AND LOWER(candidate.host) = LOWER(selected.host)
       AND candidate.port = selected.port
       ${excludeId ? 'AND t.id != ?' : ''}
@@ -2780,54 +2802,54 @@ function assertFrontendDeployRootAvailable(db, payload, excludeId = 0, requireIn
   if (excludeId) queryParams.push(Number(excludeId));
 
   const rows = db.prepare(sql).all(...queryParams);
-  for (const row of rows) {
-    let rowNormalized = '';
-    try {
-      rowNormalized = normalizeDeployRootPath(row.deploy_root);
-    } catch {
-      rowNormalized = String(row.deploy_root || '').trim();
-    }
-    const nested = requireIndependentRoot && rowNormalized &&
-      (targetNormalized === '/' || rowNormalized === '/' ||
-        rowNormalized.startsWith(`${targetNormalized}/`) || targetNormalized.startsWith(`${rowNormalized}/`));
-    if (rowNormalized === targetNormalized || nested) {
-      const sameWorkspace = row.team_id === teamId;
-      const error = new Error(
-        sameWorkspace
-          ? `当前服务器的部署根目录 ${targetNormalized} 已被项目「${row.project_name}」占用，请更换独立的部署根目录`
-          : `当前服务器的部署根目录 ${targetNormalized} 已被同服务器其他工作区的部署目标占用，请更换独立的部署根目录`
-      );
-      error.code = 'deploy_root_occupied';
-      error.status = 409;
-      error.details = sameWorkspace
-        ? {
-            occupiedTargetId: Number(row.id),
-            occupiedProjectName: row.project_name,
-          }
-        : { crossWorkspace: true };
-      throw error;
+  const conflicts = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    const rowNormalized = normalizeComparableRootPath(row.deploy_root);
+    const relation = classifyDeployRootPathRelation(targetNormalized, rowNormalized);
+    const verdict = evaluateDeployRootOverlap({
+      target: payload,
+      other: {
+        projectType: row.project_type || 'frontend',
+        applicationKind: row.application_kind || '',
+        projectName: row.project_name || '',
+        projectDescription: row.project_description || '',
+      },
+      relation,
+      requireIndependentRoot,
+    });
+    if (verdict.conflict) {
+      conflicts.push({ index, row, verdict });
     }
   }
-  const backendRoots = db.prepare(`SELECT t.team_id, t.project_name, t.deploy_root
-    FROM deploy_targets t
-    JOIN deploy_servers candidate ON candidate.id = t.server_id
-    JOIN deploy_servers selected ON selected.id = ?
-    WHERE t.team_id = candidate.team_id AND t.project_type = 'backend' AND t.id != ?
-      AND LOWER(candidate.host) = LOWER(selected.host) AND candidate.port = selected.port`)
-    .all(serverId, Number(excludeId));
-  const backendConflict = backendRoots.find((row) => {
-    const root = path.posix.normalize(row.deploy_root || '').replace(/\/+$/, '');
-    return root === targetNormalized || root.startsWith(`${targetNormalized}/`) || targetNormalized.startsWith(`${root}/`);
-  });
-  if (backendConflict) {
-    const message = backendConflict.team_id === teamId
-      ? `部署目录与后端目标「${backendConflict.project_name}」冲突，请使用独立目录`
+
+  if (!conflicts.length) return;
+  conflicts.sort((a, b) => getDeployRootConflictPriority(a.verdict) - getDeployRootConflictPriority(b.verdict) || a.index - b.index);
+  const { row, verdict } = conflicts[0];
+  const sameWorkspace = row.team_id === teamId;
+  if (verdict.backendConflict) {
+    const message = sameWorkspace
+      ? `部署目录与后端目标「${row.project_name}」冲突，请使用独立目录`
       : '部署目录与同服务器其他工作区的后端目标冲突，请使用独立目录';
     throw Object.assign(new Error(message), {
       status: 409,
       code: 'backend_deploy_root_conflict',
     });
   }
+  const error = new Error(
+    sameWorkspace
+      ? `当前服务器的部署根目录 ${targetNormalized} 已被项目「${row.project_name}」占用，请更换独立的部署根目录`
+      : `当前服务器的部署根目录 ${targetNormalized} 已被同服务器其他工作区的部署目标占用，请更换独立的部署根目录`
+  );
+  error.code = 'deploy_root_occupied';
+  error.status = 409;
+  error.details = sameWorkspace
+    ? {
+        occupiedTargetId: Number(row.id),
+        occupiedProjectName: row.project_name,
+      }
+    : { crossWorkspace: true };
+  throw error;
 }
 
 /**
@@ -3839,12 +3861,12 @@ export async function listTargets(query = {}) {
 
 /**
  * 查询指定物理主机（或指定 serverId 对应物理主机）上的所有部署目标（用于安全嵌套/冲突分析，跨多记录与跨团队）。
- * 仅暴露安全保护所需的最小字段：id, serverId, teamId, deployRoot, projectName。
+ * 仅暴露安全保护与目录冲突判定所需的最小字段。
  * @param {Object} params - 查询参数
  * @param {number} [params.serverId] - 服务器 ID
  * @param {string} [params.host] - 主机地址
  * @param {number} [params.port=22] - 端口
- * @returns {Promise<Array<{id: number, serverId: number, teamId: string, deployRoot: string, projectName: string}>>}
+ * @returns {Promise<Array<{id: number, serverId: number, teamId: string, deployRoot: string, projectName: string, projectDescription: string, projectType: string, applicationKind: string, defaultBranch: string, envName: string}>>}
  */
 export async function listPhysicalServerTargets(params = {}) {
   const db = await getDeployDb();
@@ -3859,41 +3881,42 @@ export async function listPhysicalServerTargets(params = {}) {
     }
   }
 
-  if (!host) {
-    if (params.serverId) {
-      const rows = db.prepare(
-        `SELECT t.id, t.server_id, t.team_id, t.deploy_root, t.project_name, t.project_type
-         FROM deploy_targets t
-         INNER JOIN deploy_servers s ON s.id = t.server_id
-         WHERE t.server_id = ? AND t.team_id = s.team_id`
-      ).all(Number(params.serverId));
-      return rows.map((r) => ({
-        id: Number(r.id),
-        serverId: Number(r.server_id),
-        teamId: r.team_id,
-        deployRoot: r.deploy_root,
-        projectName: r.project_name,
-        projectType: r.project_type || 'frontend',
-      }));
-    }
-    return [];
-  }
-
-  const targetRows = db.prepare(
-    `SELECT t.id, t.server_id, t.team_id, t.deploy_root, t.project_name, t.project_type
-     FROM deploy_targets t
-     INNER JOIN deploy_servers s ON s.id = t.server_id
-     WHERE LOWER(s.host) = LOWER(?) AND s.port = ? AND t.team_id = s.team_id`
-  ).all(host, port);
-
-  return targetRows.map((r) => ({
+  const mapPhysicalRow = (r) => ({
     id: Number(r.id),
     serverId: Number(r.server_id),
     teamId: r.team_id,
     deployRoot: r.deploy_root,
     projectName: r.project_name,
+    projectDescription: r.project_description || '',
     projectType: r.project_type || 'frontend',
-  }));
+    applicationKind: normalizeApplicationKind(r.application_kind),
+    defaultBranch: r.default_branch || '',
+    envName: r.env_name || '',
+  });
+
+  if (!host) {
+    if (params.serverId) {
+      const rows = db.prepare(
+        `SELECT t.id, t.server_id, t.team_id, t.deploy_root, t.project_name, t.project_description,
+                t.project_type, t.application_kind, t.default_branch, t.env_name
+         FROM deploy_targets t
+         INNER JOIN deploy_servers s ON s.id = t.server_id
+         WHERE t.server_id = ? AND t.team_id = s.team_id`
+      ).all(Number(params.serverId));
+      return rows.map(mapPhysicalRow);
+    }
+    return [];
+  }
+
+  const targetRows = db.prepare(
+    `SELECT t.id, t.server_id, t.team_id, t.deploy_root, t.project_name, t.project_description,
+            t.project_type, t.application_kind, t.default_branch, t.env_name
+     FROM deploy_targets t
+     INNER JOIN deploy_servers s ON s.id = t.server_id
+     WHERE LOWER(s.host) = LOWER(?) AND s.port = ? AND t.team_id = s.team_id`
+  ).all(host, port);
+
+  return targetRows.map(mapPhysicalRow);
 }
 
 /**
@@ -4249,6 +4272,10 @@ function insertTarget(db, payload, requireIndependentRoot) {
     throw error;
   }
 
+  const nextIdentity = resolveEffectiveTargetIdentity(safePayload, null);
+  const nextApplicationKind = nextIdentity.applicationKind;
+  safePayload.applicationKind = nextApplicationKind;
+
   if (!isBackend) {
     try {
       safePayload.deployRoot = normalizeDeployRootPath(safePayload.deployRoot);
@@ -4266,9 +4293,6 @@ function insertTarget(db, payload, requireIndependentRoot) {
   const duplicateBackendPort = getDuplicateBackendPort(db, safePayload);
   if (duplicateBackendPort) throw new Error(`端口 ${safePayload.serverPort} 已被后端项目 ${duplicateBackendPort.project_name} 占用`);
   const ts = now();
-  const nextApplicationKind = !isBackend && (payload.applicationKind === 'main' || payload.applicationKind === 'micro')
-    ? payload.applicationKind
-    : '';
   const nextBackupKeepCount = normalizeOptionalRetentionInt(payload.backupKeepCount, { min: 1, max: 50, fallback: null });
   const nextBackupMaxSizeMb = normalizeOptionalRetentionInt(payload.backupMaxSizeMb, { min: 0, max: 102400, fallback: null });
   const nextBackupTtlDays = normalizeOptionalRetentionInt(payload.backupTtlDays, { min: 0, max: 3650, fallback: null });
@@ -4345,7 +4369,7 @@ export async function updateTarget(id, payload, { requireIndependentRoot = false
 
 function writeTargetConfig(db, id, payload, requireIndependentRoot) {
   const teamId = getRequestTeamId();
-  const currentTargetRow = db.prepare('SELECT id, updated_at, server_id, project_type, build_memory_mb, deploy_root, upload_strategy, backup_keep_count, backup_max_size_mb, backup_ttl_days, hashed_asset_dirs, cleanup_confirmed_fingerprint, cleanup_confirmed_at, cleanup_confirmed_by, cleanup_confirmed_scope, application_kind FROM deploy_targets WHERE id = ? AND team_id = ?').get(Number(id), teamId);
+  const currentTargetRow = db.prepare('SELECT id, updated_at, server_id, project_type, project_name, project_description, build_memory_mb, deploy_root, upload_strategy, backup_keep_count, backup_max_size_mb, backup_ttl_days, hashed_asset_dirs, cleanup_confirmed_fingerprint, cleanup_confirmed_at, cleanup_confirmed_by, cleanup_confirmed_scope, application_kind FROM deploy_targets WHERE id = ? AND team_id = ?').get(Number(id), teamId);
   if (!currentTargetRow) return null;
   assertTargetHasNoRunningTasks(db, Number(id));
   if (typeof payload.expectedUpdatedAt !== 'string' || !payload.expectedUpdatedAt.trim()) {
@@ -4367,7 +4391,16 @@ function writeTargetConfig(db, id, payload, requireIndependentRoot) {
     : null;
   const isManagedInstance = instanceRow?.instance_type === 'managed';
   const effectiveNginxSiteManaged = (!isBackend && isManagedInstance) ? Boolean(payload.nginxSiteManaged) : false;
-  const safePayload = { ...payload, nginxSiteManaged: effectiveNginxSiteManaged };
+  const previousIdentity = resolveEffectiveTargetIdentity({}, currentTargetRow);
+  const nextIdentity = resolveEffectiveTargetIdentity(payload, currentTargetRow);
+  const nextApplicationKind = nextIdentity.applicationKind;
+  const safePayload = {
+    ...payload,
+    nginxSiteManaged: effectiveNginxSiteManaged,
+    applicationKind: nextApplicationKind,
+    projectName: nextIdentity.projectName,
+    projectDescription: nextIdentity.projectDescription,
+  };
 
   if (getDuplicateTarget(db, safePayload, Number(id))) {
     throw new Error('该项目在当前服务器和部署根目录下已存在部署目标，请编辑已有目标或更换部署根目录');
@@ -4377,8 +4410,14 @@ function writeTargetConfig(db, id, payload, requireIndependentRoot) {
     try {
       safePayload.deployRoot = normalizeDeployRootPath(safePayload.deployRoot);
     } catch {}
-    if (currentTargetRow.project_type === 'backend' || safePayload.deployRoot !== currentTargetRow.deploy_root ||
-      Number(safePayload.serverId) !== currentTargetRow.server_id) {
+    const previousRoot = normalizeComparableRootPath(currentTargetRow.deploy_root);
+    const mainStateChanged = previousIdentity.isMain !== nextIdentity.isMain;
+    if (
+      currentTargetRow.project_type === 'backend'
+      || safePayload.deployRoot !== previousRoot
+      || Number(safePayload.serverId) !== currentTargetRow.server_id
+      || mainStateChanged
+    ) {
       assertFrontendDeployRootAvailable(db, safePayload, Number(id), requireIndependentRoot);
     }
   } else {
@@ -4398,13 +4437,6 @@ function writeTargetConfig(db, id, payload, requireIndependentRoot) {
   const nextBuildMemoryMb = payload.buildMemoryMb !== undefined
     ? Math.min(Math.max(0, Math.floor(Number(payload.buildMemoryMb || 0) || 0)), 65536)
     : Math.min(Math.max(0, Math.floor(Number(currentTargetRow.build_memory_mb || 0) || 0)), 65536);
-
-  const normalizeKind = (k) => (k === 'main' || k === 'micro' ? k : '');
-  const nextApplicationKind = isBackend
-    ? ''
-    : (payload.applicationKind !== undefined
-      ? normalizeKind(payload.applicationKind)
-      : normalizeKind(currentTargetRow.application_kind));
 
   // 部署根目录或上传策略被修改时清空已确认的清理指纹与历史名单
   const isRootChanged = currentTargetRow.deploy_root !== safePayload.deployRoot;

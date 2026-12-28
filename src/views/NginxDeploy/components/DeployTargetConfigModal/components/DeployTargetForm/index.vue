@@ -133,6 +133,7 @@ const {
             :project-id="formModel.projectId"
             :project-name="formModel.projectName"
             :project-description="formModel.projectDescription"
+            :application-kind="formModel.applicationKind"
             :default-branch="formModel.defaultBranch"
             :server-id="formModel.serverId"
             :nginx-instance-id="formModel.nginxInstanceId"

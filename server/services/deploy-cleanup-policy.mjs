@@ -38,13 +38,198 @@ function pathPosixJoin(a, b) {
 }
 
 /**
- * 判断部署目标或项目是否为主应用。
+ * 规范化前端应用类型。
+ * @param {unknown} value - 原始应用类型
+ * @returns {'main'|'micro'|''} 规范化后的应用类型
+ */
+export function normalizeApplicationKind(value) {
+  if (value === 'main') return 'main';
+  if (value === 'micro') return 'micro';
+  return '';
+}
+
+/**
+ * 判断部署目标或项目是否为主应用（仅基于名称/描述关键词）。
  * @param {Object} target - 部署目标或候选项目
  * @returns {boolean} 是否为主应用
  */
 export function isMainDeployProject(target) {
   const text = `${target?.projectName || ''} ${target?.projectDescription || ''}`.toLowerCase();
   return text.includes('主应用');
+}
+
+/**
+ * 判断部署目标是否为主应用（综合 projectType、applicationKind 与名称/描述兜底）。
+ * 规则：
+ * - 后端目标一律不视为主应用；
+ * - applicationKind === 'main' 视为主应用；
+ * - applicationKind === 'micro' 视为不是主应用；
+ * - applicationKind 为空（历史数据）时，回落到 isMainDeployProject（名称或描述包含「主应用」，不区分大小写）。
+ *
+ * @param {Object|null|undefined} target - 部署目标对象（兼容 camelCase 与 snake_case 字段）
+ * @returns {boolean} 是否为主应用
+ */
+export function isMainDeployTarget(target) {
+  if (!target || (target.projectType || target.project_type) === 'backend') return false;
+  const kind = normalizeApplicationKind(target.applicationKind ?? target.application_kind);
+  if (kind === 'main') return true;
+  if (kind === 'micro') return false;
+  return isMainDeployProject({
+    projectName: target.projectName ?? target.project_name ?? '',
+    projectDescription: target.projectDescription ?? target.project_description ?? '',
+  });
+}
+
+/**
+ * 解析本次保存（创建或编辑）后将生效的目标身份与主应用状态。
+ * 编辑时 payload 中未传入（undefined）的 applicationKind / projectName / projectDescription 回落到库里现有值。
+ *
+ * @param {Object} [payload={}] - 本次提交的目标参数
+ * @param {Object|null} [current=null] - 编辑时数据库中的现有目标（兼容 camelCase 与 snake_case 字段）
+ * @returns {{
+ *   projectType: 'frontend'|'backend',
+ *   applicationKind: 'main'|'micro'|'',
+ *   projectName: string,
+ *   projectDescription: string,
+ *   isMain: boolean
+ * }} 保存后生效的目标身份
+ */
+export function resolveEffectiveTargetIdentity(payload = {}, current = null) {
+  const rawType = payload.projectType !== undefined
+    ? payload.projectType
+    : (current?.projectType ?? current?.project_type);
+  const projectType = rawType === 'backend' ? 'backend' : 'frontend';
+  const currentKind = normalizeApplicationKind(current?.applicationKind ?? current?.application_kind);
+  const applicationKind = projectType === 'backend'
+    ? ''
+    : (payload.applicationKind !== undefined
+      ? normalizeApplicationKind(payload.applicationKind)
+      : currentKind);
+  const projectName = payload.projectName !== undefined
+    ? String(payload.projectName ?? '')
+    : String(current?.projectName ?? current?.project_name ?? '');
+  const projectDescription = payload.projectDescription !== undefined
+    ? String(payload.projectDescription ?? '')
+    : String(current?.projectDescription ?? current?.project_description ?? '');
+  return {
+    projectType,
+    applicationKind,
+    projectName,
+    projectDescription,
+    isMain: isMainDeployTarget({ projectType, applicationKind, projectName, projectDescription }),
+  };
+}
+
+/**
+ * 比较两个已规范化 POSIX 绝对路径之间的词法包含关系。
+ * @param {string} targetPath - 目标 S 的路径
+ * @param {string} otherPath - 另一目标 O 的路径
+ * @returns {'disjoint'|'same'|'target_ancestor'|'other_ancestor'} 路径关系
+ */
+export function classifyDeployRootPathRelation(targetPath, otherPath) {
+  if (!targetPath || !otherPath) return 'disjoint';
+  if (targetPath === otherPath) return 'same';
+  if (targetPath === '/' || otherPath.startsWith(`${targetPath}/`)) return 'target_ancestor';
+  if (otherPath === '/' || targetPath.startsWith(`${otherPath}/`)) return 'other_ancestor';
+  return 'disjoint';
+}
+
+/**
+ * 判断正在保存的目标 S 与同物理服务器上的另一目标 O 的目录重叠是否允许。
+ * 规则：
+ * 1. 无重叠（disjoint）：允许；
+ * 2. 任一方是后端目标：任何重叠（同路径或嵌套）一律拒绝（backend_deploy_root_conflict）；
+ * 3. 两个前端且为同一实际目录（same）：一律拒绝（deploy_root_occupied）；
+ * 4. 两个前端嵌套且 requireIndependentRoot === false（流水线托管创建）：允许；
+ * 5. 两个前端嵌套且 requireIndependentRoot === true：当且仅当「祖先那一方」是主应用时允许，否则拒绝（deploy_root_occupied）。
+ *
+ * @param {Object} params - 判定参数
+ * @param {Object} params.target - 正在保存的目标 S
+ * @param {Object} params.other - 同物理服务器上的另一目标 O
+ * @param {'disjoint'|'same'|'target_ancestor'|'other_ancestor'} params.relation - S 与 O 的目录关系
+ * @param {boolean} [params.requireIndependentRoot=true] - 是否要求独立目录（UI 保存为 true，流水线为 false）
+ * @returns {{
+ *   allowed: boolean,
+ *   conflict: boolean,
+ *   backendConflict: boolean,
+ *   code: ''|'deploy_root_occupied'|'backend_deploy_root_conflict',
+ *   relation: 'disjoint'|'same'|'target_ancestor'|'other_ancestor',
+ *   ancestorRole: ''|'target'|'other',
+ *   ancestorIsMain: boolean
+ * }} 判定结果
+ */
+export function evaluateDeployRootOverlap({ target, other, relation, requireIndependentRoot = true }) {
+  if (!relation || relation === 'disjoint') {
+    return {
+      allowed: true,
+      conflict: false,
+      backendConflict: false,
+      code: '',
+      relation: 'disjoint',
+      ancestorRole: '',
+      ancestorIsMain: false,
+    };
+  }
+  const isTargetBackend = (target?.projectType || target?.project_type) === 'backend';
+  const isOtherBackend = (other?.projectType || other?.project_type) === 'backend';
+  if (isTargetBackend || isOtherBackend) {
+    return {
+      allowed: false,
+      conflict: true,
+      backendConflict: true,
+      code: 'backend_deploy_root_conflict',
+      relation,
+      ancestorRole: relation === 'target_ancestor' ? 'target' : relation === 'other_ancestor' ? 'other' : '',
+      ancestorIsMain: false,
+    };
+  }
+  if (relation === 'same') {
+    return {
+      allowed: false,
+      conflict: true,
+      backendConflict: false,
+      code: 'deploy_root_occupied',
+      relation: 'same',
+      ancestorRole: '',
+      ancestorIsMain: false,
+    };
+  }
+  const ancestorRole = relation === 'target_ancestor' ? 'target' : 'other';
+  const ancestorTarget = ancestorRole === 'target' ? target : other;
+  const ancestorIsMain = isMainDeployTarget(ancestorTarget);
+  if (!requireIndependentRoot || ancestorIsMain) {
+    return {
+      allowed: true,
+      conflict: false,
+      backendConflict: false,
+      code: '',
+      relation,
+      ancestorRole,
+      ancestorIsMain,
+    };
+  }
+  return {
+    allowed: false,
+    conflict: true,
+    backendConflict: false,
+    code: 'deploy_root_occupied',
+    relation,
+    ancestorRole,
+    ancestorIsMain: false,
+  };
+}
+
+/**
+ * 计算目录重叠冲突的报错优先级（数值越小越优先上报：优先同一目录或后端冲突）。
+ * @param {{backendConflict?: boolean, relation?: string}} verdict - 冲突判定结果
+ * @returns {number} 优先级数值
+ */
+export function getDeployRootConflictPriority(verdict) {
+  // 与旧实现一致：先前端目标冲突（同路径优先），再后端目标冲突，避免改变既有错误码
+  if (!verdict?.backendConflict && verdict?.relation === 'same') return 0;
+  if (!verdict?.backendConflict) return 1;
+  if (verdict?.relation === 'same') return 2;
+  return 3;
 }
 
 /**

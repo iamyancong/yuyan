@@ -101,6 +101,7 @@ import {
   isSharedDeployRoot,
   computeCleanupScopeFingerprint,
   diffCleanupScope,
+  resolveEffectiveTargetIdentity,
   RESERVED_DEPLOY_ENTRIES,
 } from '../services/deploy-cleanup-policy.mjs';
 import { normalizeHashedAssetDirsInput, normalizePosixAbsPath } from '../services/deploy-state-layout.mjs';
@@ -1656,19 +1657,37 @@ export async function handleDeployEvents(req, res) {
 }
 
 /**
- * 创建部署目标
+ * 在物理目录校验保护下创建或更新部署目标。
  */
 async function saveWithVerifiedTargetRoot(payload, current, save) {
   const previousRoot = normalizePosixAbsPath(current?.deployRoot || '');
   const nextRoot = normalizePosixAbsPath(payload.deployRoot);
-  if (current && previousRoot === nextRoot &&
-    Number(current.serverId) === Number(payload.serverId) && current.projectType === (payload.projectType || 'frontend')) return save();
+  const previousIdentity = current ? resolveEffectiveTargetIdentity({}, current) : null;
+  const nextIdentity = resolveEffectiveTargetIdentity(payload, current);
+  const mainStateChanged = Boolean(previousIdentity && previousIdentity.isMain !== nextIdentity.isMain);
+  if (
+    current
+    && previousRoot === nextRoot
+    && Number(current.serverId) === Number(payload.serverId)
+    && (current.projectType || 'frontend') === nextIdentity.projectType
+    && !mainStateChanged
+  ) {
+    return save();
+  }
   const server = await getServerWithCredential(Number(payload.serverId));
   if (!server) throw new Error('部署服务器不存在，请先新增独立服务器');
-  const backend = payload.projectType === 'backend';
+  const backend = nextIdentity.projectType === 'backend';
   const instance = backend ? null : await getNginxInstance(Number(payload.nginxInstanceId));
   const useSudo = Boolean(instance?.useSudo ?? server.useSudo);
-  const target = { id: current?.id, projectType: backend ? 'backend' : 'frontend', serverId: server.id, deployRoot: nextRoot };
+  const target = {
+    id: current?.id,
+    projectType: nextIdentity.projectType,
+    serverId: server.id,
+    deployRoot: nextRoot,
+    applicationKind: nextIdentity.applicationKind,
+    projectName: nextIdentity.projectName,
+    projectDescription: nextIdentity.projectDescription,
+  };
   return withVerifiedDeployRoot(server, target, getRequestTeamId(), useSudo, save, getTestHooks()?.withSsh);
 }
 

@@ -1,7 +1,8 @@
 /** 部署根目录候选服务。 */
 
 import path from 'node:path';
-import { getServerWithCredential, listTargets } from './deploy-store.mjs';
+import { isMainDeployTarget } from './deploy-cleanup-policy.mjs';
+import { getServerWithCredential, listPhysicalServerTargets, listTargets } from './deploy-store.mjs';
 import { getRequestTeamId } from './request-context.mjs';
 import { listRemoteApplicationDirectories, withSsh } from './ssh-service.mjs';
 
@@ -168,31 +169,96 @@ export function resolveServerDeployRoot(server, nginxInstanceId = 0) {
 }
 
 /**
- * 将服务器应用目录与部署目标占用信息合并。
+ * 将服务器应用目录与部署目标占用及同物理机布局信息合并。
  * @param {string} configuredRoot - 服务器应用根目录
  * @param {{rootExists?: boolean, rootHasIndex: boolean, directories: Array<{name: string, path: string}>, truncated: boolean}} scanResult - SFTP 扫描结果
- * @param {Object[]} targets - 当前服务器已有部署目标
+ * @param {Object[]} targets - 当前工作区当前服务器已有前端部署目标
  * @param {number} excludeTargetId - 编辑时排除的目标 ID
- * @returns {{configuredRoot: string, truncated: boolean, items: Object[]}} 下拉候选
+ * @param {{currentTeamId?: string, physicalTargets?: Object[]|null}} [options] - 附加布局选项（含跨工作区与后端目标）
+ * @returns {{configuredRoot: string, truncated: boolean, items: Object[], existingTargets: Object[]}} 下拉候选与同物理机目标布局
  */
-export function decorateDeployRootOptions(configuredRoot, scanResult, targets = [], excludeTargetId = 0) {
+export function decorateDeployRootOptions(configuredRoot, scanResult, targets = [], excludeTargetId = 0, options = {}) {
   const occupancy = new Map();
   const configuredTargetPaths = new Set();
+  const currentTeamId = String(options.currentTeamId || '');
+  const excludedId = Number(excludeTargetId || 0);
+
   targets.forEach((target) => {
     const deployRoot = normalizeAbsolutePath(target.deployRoot);
     if (!deployRoot) return;
     if (deployRoot === configuredRoot || path.posix.dirname(deployRoot) === configuredRoot) {
       configuredTargetPaths.add(deployRoot);
     }
-    if (Number(target.id) === Number(excludeTargetId || 0)) return;
-    const entries = occupancy.get(deployRoot) || [];
-    entries.push({
-      targetId: Number(target.id),
-      projectName: String(target.projectName || target.projectPath || `项目 ${target.projectId}`),
-      branch: String(target.defaultBranch || ''),
-      envName: String(target.envName || ''),
-    });
-    occupancy.set(deployRoot, entries);
+  });
+
+  // 合并同物理服务器目标（按 target.id 去重），用于计算占用与嵌套布局
+  const layoutTargets = [];
+  const seenIds = new Set();
+  const pushTarget = (target) => {
+    if (!target) return;
+    const id = Number(target.id || 0);
+    if (id && seenIds.has(id)) return;
+    if (id) seenIds.add(id);
+    layoutTargets.push(target);
+  };
+  if (Array.isArray(options.physicalTargets)) {
+    options.physicalTargets.forEach(pushTarget);
+  }
+  targets.forEach(pushTarget);
+
+  const existingTargets = [];
+  layoutTargets.forEach((target) => {
+    const deployRoot = normalizeAbsolutePath(target.deployRoot);
+    if (!deployRoot) return;
+    if (excludedId && Number(target.id) === excludedId) return;
+
+    const sameWorkspace = !currentTeamId || !target.teamId || target.teamId === currentTeamId;
+    const projectType = target.projectType === 'backend' ? 'backend' : 'frontend';
+    const isMain = isMainDeployTarget(target);
+
+    if (sameWorkspace) {
+      const projectName = String(target.projectName || target.projectPath || `项目 ${target.projectId}`);
+      const branch = String(target.defaultBranch || '');
+      const envName = String(target.envName || '');
+      existingTargets.push({
+        targetId: Number(target.id),
+        path: deployRoot,
+        projectType,
+        isMain,
+        sameWorkspace: true,
+        projectName,
+        branch,
+        envName,
+      });
+      if (projectType !== 'backend') {
+        const entries = occupancy.get(deployRoot) || [];
+        entries.push({
+          targetId: Number(target.id),
+          projectName,
+          branch,
+          envName,
+        });
+        occupancy.set(deployRoot, entries);
+      }
+    } else {
+      existingTargets.push({
+        path: deployRoot,
+        projectType,
+        isMain,
+        sameWorkspace: false,
+      });
+      if (projectType !== 'backend') {
+        const entries = occupancy.get(deployRoot) || [];
+        entries.push({
+          targetId: 0,
+          projectName: '',
+          branch: '',
+          envName: '',
+          crossWorkspace: true,
+        });
+        occupancy.set(deployRoot, entries);
+      }
+    }
   });
 
   const rawItems = [
@@ -236,6 +302,7 @@ export function decorateDeployRootOptions(configuredRoot, scanResult, targets = 
     configuredRoot,
     truncated,
     items: items.slice(0, MAX_DEPLOY_ROOT_OPTIONS).map(({ index: _index, ...item }) => item),
+    existingTargets,
   };
 }
 
@@ -243,15 +310,17 @@ export function decorateDeployRootOptions(configuredRoot, scanResult, targets = 
  * 查询服务器前端部署根目录候选。
  * @param {number} serverId - 服务器 ID
  * @param {{nginxInstanceId?: number, excludeTargetId?: number, refresh?: boolean}} options - 查询参数
- * @param {{getServer?: Function, getTargets?: Function, withConnection?: Function, scanDirectories?: Function, scanCache?: Object, teamId?: string}} dependencies - 可替换测试依赖
- * @returns {Promise<{configuredRoot: string, nginxInstanceId: number, truncated: boolean, scanWarning: string, items: Object[]}>} 候选结果
+ * @param {{getServer?: Function, getTargets?: Function, getPhysicalTargets?: Function, withConnection?: Function, scanDirectories?: Function, scanCache?: Object, teamId?: string}} dependencies - 可替换测试依赖
+ * @returns {Promise<{configuredRoot: string, nginxInstanceId: number, truncated: boolean, scanWarning: string, items: Object[], existingTargets: Object[]}>} 候选结果
  */
 export async function listDeployRootOptions(serverId, options = {}, dependencies = {}) {
   const hasCustomMocks = Boolean(
-    dependencies.getServer || dependencies.getTargets || dependencies.withConnection || dependencies.scanDirectories
+    dependencies.getServer || dependencies.getTargets || dependencies.getPhysicalTargets || dependencies.withConnection || dependencies.scanDirectories
   );
   const getServer = dependencies.getServer || getServerWithCredential;
   const getTargets = dependencies.getTargets || listTargets;
+  const getPhysicalTargets = dependencies.getPhysicalTargets
+    || (dependencies.getTargets ? null : listPhysicalServerTargets);
   const withConnection = dependencies.withConnection || withSsh;
   const scanDirectories = dependencies.scanDirectories || listRemoteApplicationDirectories;
   const scanCache = dependencies.scanCache !== undefined
@@ -272,17 +341,25 @@ export async function listDeployRootOptions(serverId, options = {}, dependencies
         scanWarning: error instanceof Error && error.message ? error.message : '服务器目录暂时无法读取',
       }));
 
-  const cacheKey = `${dependencies.teamId || getRequestTeamId()}:${Number(serverId)}:${context.configuredRoot}`;
+  const currentTeamId = dependencies.teamId || getRequestTeamId();
+  const cacheKey = `${currentTeamId}:${Number(serverId)}:${context.configuredRoot}`;
   const scanPromise = scanCache
     ? scanCache.getOrLoad(cacheKey, runScan, { forceRefresh: Boolean(options.refresh) })
     : runScan();
 
-  const [scanOutcome, targets] = await Promise.all([
+  const [scanOutcome, targets, physicalTargets] = await Promise.all([
     scanPromise,
     getTargets({ serverId, projectType: 'frontend' }),
+    getPhysicalTargets ? getPhysicalTargets({ serverId }) : Promise.resolve(null),
   ]);
   return {
-    ...decorateDeployRootOptions(context.configuredRoot, scanOutcome.scanResult, targets, options.excludeTargetId),
+    ...decorateDeployRootOptions(
+      context.configuredRoot,
+      scanOutcome.scanResult,
+      targets,
+      options.excludeTargetId,
+      { currentTeamId, physicalTargets }
+    ),
     nginxInstanceId: context.nginxInstanceId,
     scanWarning: scanOutcome.scanWarning,
   };

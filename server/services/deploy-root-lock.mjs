@@ -7,6 +7,7 @@
 
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { evaluateDeployRootOverlap, getDeployRootConflictPriority } from './deploy-cleanup-policy.mjs';
 import { DEPLOY_LEASE_TTL_MS, getDeployLeaseSignal, keepDeployLeaseAlive } from './deploy-lease-heartbeat.mjs';
 import { execSsh, shellQuote, withSsh } from './ssh-service.mjs';
 
@@ -19,7 +20,7 @@ export async function assertPhysicalBackendRootIsolation(conn, target, useSudo, 
 async function listRootCandidates(target, { includeAllFrontend = false } = {}) {
   const { listPhysicalServerTargets } = await import('./deploy-store.mjs');
   return (await listPhysicalServerTargets({ serverId: target.serverId })).filter((other) =>
-    other.id !== Number(target.id) && String(other.deployRoot || '').startsWith('/') &&
+    Number(other.id) !== Number(target.id) && String(other.deployRoot || '').startsWith('/') &&
     (includeAllFrontend || target.projectType === 'backend' || other.projectType === 'backend'));
 }
 
@@ -38,26 +39,43 @@ export async function withVerifiedDeployRoot(server, target, teamId, useSudo, sa
 async function assertPhysicalDeployRootIsolation(conn, target, candidates, useSudo, signal, requestTeamId = '') {
   if (!candidates.length) return;
   const script = [
-    'physical() { p="$1"; suffix=; while [ ! -d "$p" ] && [ "$p" != / ]; do',
-    '  [ ! -e "$p" ] && [ ! -L "$p" ] || return 1; suffix="/${p##*/}$suffix"; p="${p%/*}"; [ -n "$p" ] || p=/;',
-    'done; real=$(cd -P -- "$p" 2>/dev/null && pwd -P) || return 1; printf "%s%s" "${real%/}" "$suffix"; }',
+    'physical() { pp="$1"; psuf=; while [ ! -d "$pp" ] && [ "$pp" != / ]; do',
+    '  [ ! -e "$pp" ] && [ ! -L "$pp" ] || return 1; psuf="/${pp##*/}$psuf"; pp="${pp%/*}"; [ -n "$pp" ] || pp=/;',
+    'done; preal=$(cd -P -- "$pp" 2>/dev/null && pwd -P) || return 1; printf "%s%s" "${preal%/}" "$psuf"; }',
     'fold() { printf "%s" "$1" | LC_ALL=C tr "[:upper:]" "[:lower:]"; }',
     'ignores_case() { p="$1"; while [ ! -d "$p" ] && [ "$p" != / ]; do p="${p%/*}"; [ -n "$p" ] || p=/; done;',
     '  [ "$p" != / ] || return 1; name=${p##*/}; alt=$(fold "$name");',
     '  [ "$alt" != "$name" ] || alt=$(printf "%s" "$name" | LC_ALL=C tr "[:lower:]" "[:upper:]");',
     '  [ "$alt" != "$name" ] && [ "$p" -ef "${p%/*}/$alt" ]; }',
-    'contains() { base="$1"; item="$2"; while :; do',
-    '  if [ "$base" = "$item" ] || { [ -d "$base" ] && [ -d "$item" ] && [ "$base" -ef "$item" ]; }; then return 0; fi;',
-    '  if [ "$(fold "$base")" = "$(fold "$item")" ] && ignores_case "$item"; then return 0; fi;',
-    '  [ "$item" != / ] || return 1; item="${item%/*}"; [ -n "$item" ] || item=/;',
+    'same_dir() { sa="$1"; sb="$2";',
+    '  if [ "$sa" = "$sb" ] || { [ -d "$sa" ] && [ -d "$sb" ] && [ "$sa" -ef "$sb" ]; }; then return 0; fi;',
+    '  if [ "$(fold "$sa")" = "$(fold "$sb")" ] && { ignores_case "$sa" || ignores_case "$sb"; }; then return 0; fi;',
+    '  return 1; }',
+    'contains() { cb="$1"; ci="$2"; while :; do',
+    '  if [ "$cb" = "$ci" ] || { [ -d "$cb" ] && [ -d "$ci" ] && [ "$cb" -ef "$ci" ]; }; then return 0; fi;',
+    '  if [ "$(fold "$cb")" = "$(fold "$ci")" ] && ignores_case "$ci"; then return 0; fi;',
+    '  [ "$ci" != / ] || return 1; ci="${ci%/*}"; [ -n "$ci" ] || ci=/;',
     'done; }',
-    'current=$(physical "$1") || exit 2; current=${current:-/}; shift; i=0;',
-    'for item do',
-    '  if other=$(physical "$item"); then',
-    '    other=${other:-/};',
-    '    if contains "$current" "$other" || contains "$other" "$current"; then printf "%s\\n" "$i"; exit 0; fi;',
+    'cur=$(physical "$1") || exit 2; cur=${cur:-/}; shift; idx=0;',
+    'for cand do',
+    '  if oth=$(physical "$cand"); then',
+    '    oth=${oth:-/};',
+    '    if same_dir "$cur" "$oth"; then',
+    '      printf "%s same\\n" "$idx";',
+    '    else',
+    '      c_anc=0; o_anc=0;',
+    '      if contains "$cur" "$oth"; then c_anc=1; fi;',
+    '      if contains "$oth" "$cur"; then o_anc=1; fi;',
+    '      if [ "$c_anc" -eq 1 ] && [ "$o_anc" -eq 1 ]; then',
+    '        printf "%s same\\n" "$idx";',
+    '      elif [ "$c_anc" -eq 1 ]; then',
+    '        printf "%s target_ancestor\\n" "$idx";',
+    '      elif [ "$o_anc" -eq 1 ]; then',
+    '        printf "%s other_ancestor\\n" "$idx";',
+    '      fi;',
+    '    fi;',
     '  fi;',
-    '  i=$((i + 1));',
+    '  idx=$((idx + 1));',
     'done; exit 0',
   ].join('\n');
   const args = [target.deployRoot, ...candidates.map((other) => other.deployRoot)]
@@ -86,17 +104,34 @@ async function assertPhysicalDeployRootIsolation(conn, target, candidates, useSu
       status: 400, code: 'deploy_root_check_failed',
     });
   }
-  const output = result.stdout.trim();
-  if (!/^\d+$/.test(output)) return;
-  const other = candidates[Number(output)];
-  if (other) {
-    const backendConflict = target.projectType === 'backend' || other.projectType === 'backend';
-    const sameWorkspace = !requestTeamId || other.teamId === requestTeamId;
-    throw Object.assign(new Error('实际部署目录与同服务器的其他目标重叠，请选择独立目录'), {
-      status: 409, code: backendConflict ? 'backend_deploy_root_conflict' : 'deploy_root_occupied',
-      details: sameWorkspace ? { occupiedTargetId: other.id } : { crossWorkspace: true },
+  const lines = String(result.stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const conflicts = [];
+  for (const line of lines) {
+    const matched = line.match(/^(\d+)\s+(same|target_ancestor|other_ancestor)$/);
+    if (!matched) continue;
+    const index = Number(matched[1]);
+    const relation = matched[2];
+    const other = candidates[index];
+    if (!other) continue;
+    const verdict = evaluateDeployRootOverlap({
+      target,
+      other,
+      relation,
+      requireIndependentRoot: true,
     });
+    if (verdict.conflict) {
+      conflicts.push({ index, other, verdict });
+    }
   }
+  if (!conflicts.length) return;
+  conflicts.sort((a, b) => getDeployRootConflictPriority(a.verdict) - getDeployRootConflictPriority(b.verdict) || a.index - b.index);
+  const { other, verdict } = conflicts[0];
+  const sameWorkspace = !requestTeamId || other.teamId === requestTeamId;
+  throw Object.assign(new Error('实际部署目录与同服务器的其他目标重叠，请选择独立目录'), {
+    status: 409,
+    code: verdict.backendConflict ? 'backend_deploy_root_conflict' : 'deploy_root_occupied',
+    details: sameWorkspace ? { occupiedTargetId: other.id } : { crossWorkspace: true },
+  });
 }
 
 /** @type {Array<{key: string, serverKey: string, root: string, owner: Object, released: boolean}>} */

@@ -93,6 +93,19 @@ export interface DeployRootOccupancy {
   projectName: string;
   branch: string;
   envName: string;
+  crossWorkspace?: boolean;
+}
+
+/** 同物理服务器已有目标的目录布局信息（跨工作区时不含项目名称等隐私字段） */
+export interface DeployRootTargetLayout {
+  targetId?: number;
+  path: string;
+  projectType: 'frontend' | 'backend';
+  isMain: boolean;
+  sameWorkspace: boolean;
+  projectName?: string;
+  branch?: string;
+  envName?: string;
 }
 
 /** 服务器部署根目录候选 */
@@ -114,6 +127,8 @@ export interface DeployRootOptionsResult {
   /** 服务器目录扫描失败时的非阻断提示。 */
   scanWarning?: string;
   items: DeployRootOption[];
+  /** 同物理服务器已有目标布局（已排除当前编辑目标，跨工作区脱敏）。 */
+  existingTargets?: DeployRootTargetLayout[];
 }
 
 /** Nginx 发现到的静态根目录状态。 */

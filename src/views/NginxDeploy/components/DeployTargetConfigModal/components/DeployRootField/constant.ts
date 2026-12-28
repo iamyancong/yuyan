@@ -14,6 +14,7 @@ export interface DeployRootFieldProps {
   projectId?: number;
   projectName?: string;
   projectDescription?: string;
+  applicationKind?: 'main' | 'micro' | '';
   defaultBranch?: string;
   serverId?: number;
   nginxInstanceId?: number;

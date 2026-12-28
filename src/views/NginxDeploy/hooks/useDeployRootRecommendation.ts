@@ -4,9 +4,11 @@ import { getFileContentIfExists, listRepositoryDirectory } from '@/api/gitlab';
 import { createTreeAwareRepositoryReader } from './repositoryTreeReader';
 import { detectDeployApplication, type DeployApplicationDetection } from './deployRootProjectDetector';
 import {
+  assessDeployRootPathLayout,
   createDeployRootSelectOptions,
   createRecommendedDeployRoot,
   isCurrentDeployRootRefresh,
+  isCurrentDeployTargetMain,
   normalizeDeployRoot,
   shouldWriteDeployRootRecommendation,
   type DeployRootSelectOption,
@@ -23,6 +25,7 @@ export interface DeployRootRecommendationProps {
   projectId?: number;
   projectName?: string;
   projectDescription?: string;
+  applicationKind?: 'main' | 'micro' | '';
   defaultBranch?: string;
   serverId?: number;
   nginxInstanceId?: number;
@@ -85,9 +88,22 @@ export function useDeployRootRecommendation(
 ) {
   const loading = ref(false);
   const hint = ref('请选择项目、分支和服务器以智能识别部署目录');
-  const options = ref<DeployRootSelectOption[]>([]);
+  const lastServerResult = ref<DeployRootOptionsResult | null>(null);
+  const lastDetection = ref<DeployApplicationDetection | null>(null);
   const recommendation = ref('');
   const autoManaged = ref(true);
+  const options = computed<DeployRootSelectOption[]>(() =>
+    createDeployRootSelectOptions(
+      lastServerResult.value,
+      recommendation.value,
+      lastDetection.value,
+      {
+        applicationKind: props.applicationKind,
+        projectName: props.projectName,
+        projectDescription: props.projectDescription,
+      }
+    )
+  );
   const canApplyRecommendation = computed(() => {
     const option = options.value.find((item) => item.value === recommendation.value);
     return Boolean(recommendation.value && !option?.disabled);
@@ -95,7 +111,17 @@ export function useDeployRootRecommendation(
   const displayedHint = computed(() => {
     const currentPath = normalizeDeployRoot(props.modelValue);
     const occupiedOption = options.value.find((item) => item.disabled && normalizeDeployRoot(item.value) === currentPath);
-    return occupiedOption ? `${currentPath} ${occupiedOption.description}，请选择其他目录` : hint.value;
+    if (occupiedOption) return `${currentPath} ${occupiedOption.description}，请选择其他目录`;
+    if (currentPath && lastServerResult.value?.existingTargets?.length) {
+      const currentIsMain = isCurrentDeployTargetMain(lastDetection.value, {
+        applicationKind: props.applicationKind,
+        projectName: props.projectName,
+        projectDescription: props.projectDescription,
+      });
+      const assessment = assessDeployRootPathLayout(currentPath, lastServerResult.value.existingTargets, currentIsMain);
+      if (assessment.disabled) return `${currentPath} ${assessment.description}，请选择其他目录`;
+    }
+    return hint.value;
   });
   let refreshSequence = 0;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -209,7 +235,8 @@ export function useDeployRootRecommendation(
     const sequence = ++refreshSequence;
     if (props.projectType !== 'frontend') {
       loading.value = false;
-      options.value = [];
+      lastServerResult.value = null;
+      lastDetection.value = null;
       recommendation.value = '';
       hint.value = '';
       emit('detectedKind', '');
@@ -217,7 +244,8 @@ export function useDeployRootRecommendation(
     }
     if (!props.projectId || !props.defaultBranch || !props.serverId) {
       loading.value = false;
-      options.value = [];
+      lastServerResult.value = null;
+      lastDetection.value = null;
       recommendation.value = '';
       hint.value = '请选择项目、分支和服务器以智能识别部署目录';
       emit('detectedKind', '');
@@ -239,8 +267,9 @@ export function useDeployRootRecommendation(
     }
 
     const nextRecommendation = createRecommendedDeployRoot(server?.configuredRoot || '', detection);
+    lastServerResult.value = server;
+    lastDetection.value = detection;
     recommendation.value = nextRecommendation;
-    options.value = createDeployRootSelectOptions(server, nextRecommendation, detection);
     const recommendedOption = options.value.find((item) => item.value === nextRecommendation);
 
     if (detectionResult.status === 'rejected' && serverResult.status === 'rejected') {
@@ -254,7 +283,7 @@ export function useDeployRootRecommendation(
     } else if (detection?.status === 'unresolved') {
       hint.value = `${detection.reason}，请从服务器应用中选择或直接输入`;
     } else if (recommendedOption?.disabled) {
-      hint.value = `${nextRecommendation} 已被其他部署目标占用，请选择其他目录`;
+      hint.value = `${nextRecommendation} ${recommendedOption.description || '已被其他部署目标占用'}，请选择其他目录`;
     } else if (nextRecommendation) {
       hint.value = `${detection?.reason || '已识别项目目录'}${server?.truncated ? '；服务器目录较多，仅显示前 200 项' : ''}`;
     } else {
@@ -310,14 +339,16 @@ export function useDeployRootRecommendation(
     // 若当前环境非前端项目，或者尚未满足项目、分支、服务器基础条件，不启动网络定时器，立即清空状态
     if (props.projectType !== 'frontend') {
       loading.value = false;
-      options.value = [];
+      lastServerResult.value = null;
+      lastDetection.value = null;
       recommendation.value = '';
       hint.value = '';
       return;
     }
     if (!props.projectId || !props.defaultBranch || !props.serverId) {
       loading.value = false;
-      options.value = [];
+      lastServerResult.value = null;
+      lastDetection.value = null;
       recommendation.value = '';
       hint.value = '请选择项目、分支和服务器以智能识别部署目录';
       return;

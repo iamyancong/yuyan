@@ -217,7 +217,7 @@ test('后端目录隔离、活跃任务保护及迁移后的发布归属', async
   });
 });
 
-test('两个工作区共用同一物理服务器时，前端套前端、前后端嵌套及软链别名均被拦截', async (t) => {
+test('两个工作区共用同一物理服务器时，同路径、非主应用外层嵌套、前后端嵌套及软链别名同路径均被拦截', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yuyan-cross-workspace-conflict-'));
   process.env.DEPLOY_DATA_DIR = root;
   process.env.DEPLOY_DB_PATH = path.join(root, 'deploy.sqlite');
@@ -270,7 +270,10 @@ test('两个工作区共用同一物理服务器时，前端套前端、前后�
   };
 
   await inTeam('workspace-b', async () => {
-    for (const conflictRoot of [physicalRoot, `${physicalRoot}/sub`, root]) {
+    // 主应用根目录下的子目录属于允许的共享布局；同路径与把非主应用放到主应用外层仍拒绝
+    const nestedUnderMain = await store.createTarget({ ...frontendB, projectId: 3005, deployRoot: `${physicalRoot}/sub` }, { requireIndependentRoot: true });
+    assert.equal(nestedUnderMain.deployRoot, `${physicalRoot}/sub`);
+    for (const conflictRoot of [physicalRoot, root]) {
       await assert.rejects(
         () => store.createTarget({ ...frontendB, deployRoot: conflictRoot }, { requireIndependentRoot: true }),
         (error) => {
@@ -311,10 +314,13 @@ test('两个工作区共用同一物理服务器时，前端套前端、前后�
     __setTestHooks({ withSsh: async (_server, run) => run(conn) });
     try {
       const aliasCreate = response();
-      await handleCreateTarget({ body: { ...frontendB, deployRoot: `${aliasRoot}/sub` } }, aliasCreate);
-      assert.equal(aliasCreate.statusCode, 409);
-      assert.equal(aliasCreate.body.code, 'deploy_root_occupied');
-      assert.equal(aliasCreate.body.details?.crossWorkspace, true);
+      await handleCreateTarget({ body: { ...frontendB, projectId: 3006, deployRoot: `${aliasRoot}/nested` } }, aliasCreate);
+      assert.equal(aliasCreate.statusCode, 200, JSON.stringify(aliasCreate.body));
+      const aliasSame = response();
+      await handleCreateTarget({ body: { ...frontendB, projectId: 3007, deployRoot: aliasRoot } }, aliasSame);
+      assert.equal(aliasSame.statusCode, 409);
+      assert.equal(aliasSame.body.code, 'deploy_root_occupied');
+      assert.equal(aliasSame.body.details?.crossWorkspace, true);
 
       const siblingRoot = path.join(root, 'portal-sibling');
       const siblingCreate = response();
