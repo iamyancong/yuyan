@@ -142,6 +142,24 @@ async function fetchBufferWithRetry(url, retries = 3) {
 }
 
 /**
+ * 校验 `file` 命令输出是否严格匹配目标 macOS 架构（禁止误命中通用/跨架构二进制）。
+ * @param {string} fileOutput `file <binary>` 命令输出文本
+ * @param {string} targetArch Node arch（arm64 | x64）或 expectedArch（arm64 | x86_64）
+ * @returns {boolean}
+ */
+export function matchesMacBinaryArch(fileOutput, targetArch) {
+  const output = String(fileOutput || '');
+  const normalized = targetArch === 'x64' ? 'x86_64' : targetArch;
+  if (normalized === 'arm64') {
+    return output.includes('arm64') && !output.includes('x86_64');
+  }
+  if (normalized === 'x86_64') {
+    return output.includes('x86_64') && !output.includes('arm64');
+  }
+  return output.includes(normalized);
+}
+
+/**
  * 在 macOS 上使用 `file` 命令核对二进制架构。
  * @param {string} binaryPath 二进制路径
  * @param {string} targetArch Node arch（arm64 | x64）
@@ -150,10 +168,26 @@ function assertMacBinaryArch(binaryPath, targetArch) {
   if (process.platform !== 'darwin') return;
   const expectedToken = targetArch === 'x64' ? 'x86_64' : targetArch;
   const output = execFileSync('file', [binaryPath], { encoding: 'utf8' }).trim();
-  if (!output.includes(expectedToken)) {
-    throw new Error(`macOS Node 二进制架构不匹配：期望 ${expectedToken}，实际输出为 ${output}`);
+  if (!matchesMacBinaryArch(output, targetArch)) {
+    throw new Error(`macOS Node 二进制架构不匹配：期望纯 ${expectedToken}，实际输出为 ${output}`);
   }
   console.log(`✅ macOS Node 架构核验通过: ${output}`);
+}
+
+/**
+ * 检查目标路径现有二进制是否与期望 macOS 架构一致（单机串行构建双架构时防止复用到旧架构副本）。
+ * @param {string} binaryPath 目标二进制路径
+ * @param {string} targetArch Node arch（arm64 | x64）
+ * @returns {boolean}
+ */
+function isExistingMacBinaryMatching(binaryPath, targetArch) {
+  if (process.platform !== 'darwin') return true;
+  try {
+    const output = execFileSync('file', [binaryPath], { encoding: 'utf8' }).trim();
+    return matchesMacBinaryArch(output, targetArch);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -281,8 +315,12 @@ async function prepareNodeBinary(options) {
   if (fs.existsSync(targetNode)) {
     const sourceStats = fs.statSync(sourceNode);
     const targetStats = fs.statSync(targetNode);
-    if (sourceStats.size === targetStats.size && options.targetArch === process.arch) {
-      console.log(`ℹ️  目标 Node.js 二进制文件已存在且大小一致，跳过拷贝以防止文件锁定。`);
+    if (
+      sourceStats.size === targetStats.size
+      && options.targetArch === process.arch
+      && isExistingMacBinaryMatching(targetNode, options.targetArch)
+    ) {
+      console.log(`ℹ️  目标 Node.js 二进制文件已存在且架构与大小一致，跳过拷贝以防止文件锁定。`);
       needCopy = false;
     }
   }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  matchesMacBinaryArch,
   parseCopyNodeArgs,
   parseSha256FromShasums,
   resolveLockedPackageVersion,
@@ -60,4 +61,18 @@ test('parseSha256FromShasums 解析官方校验和并在缺失时抛错', () => 
     () => parseSha256FromShasums(text, 'node-v22.17.1-linux-x64.tar.gz'),
     /未找到/,
   );
+});
+
+test('matchesMacBinaryArch 严格区分单架构与通用二进制，防止双架构串味', () => {
+  const arm64Output = '/tmp/node: Mach-O 64-bit executable arm64';
+  const x64Output = '/tmp/node: Mach-O 64-bit executable x86_64';
+  const universalOutput = '/tmp/node: Mach-O universal binary with 2 architectures: [x86_64:Mach-O 64-bit executable x86_64] [arm64:Mach-O 64-bit executable arm64]';
+
+  assert.equal(matchesMacBinaryArch(arm64Output, 'arm64'), true);
+  assert.equal(matchesMacBinaryArch(arm64Output, 'x64'), false);
+  assert.equal(matchesMacBinaryArch(x64Output, 'x64'), true);
+  assert.equal(matchesMacBinaryArch(x64Output, 'x86_64'), true);
+  assert.equal(matchesMacBinaryArch(x64Output, 'arm64'), false);
+  assert.equal(matchesMacBinaryArch(universalOutput, 'arm64'), false);
+  assert.equal(matchesMacBinaryArch(universalOutput, 'x64'), false);
 });
