@@ -29,6 +29,7 @@ export interface ProgressState {
 }
 
 export interface ScaffoldFormSnapshot {
+  templateId?: string;
   appName: string;
   appNameZh: string;
   port: number;
@@ -36,6 +37,8 @@ export interface ScaffoldFormSnapshot {
   apiBase: string;
   proxyTarget: string;
   description?: string;
+  openapiUrl?: string;
+  clean?: boolean;
   createRepo?: boolean;
   gitlabHost?: string;
   gitlabToken?: string;
@@ -189,9 +192,14 @@ export const useScaffoldProgressWorkbench = (
     if (props.progress.status === 'error') return '创建失败';
     return props.progress.currentStageTitle;
   });
+  const isKeelV4Result = computed(() => {
+    const result = props.progress.result;
+    return result?.templateId === 'keel-vue3-v4' || props.form.templateId === 'keel-vue3-v4';
+  });
   const heroDescription = computed(() => {
-    if (isDownloadSuccessHero.value) return '项目文件已准备完成，可直接下载并接入主应用配置。';
-    if (isGitlabSuccessHero.value) return '仓库入口已生成，可直接前往部署中心配置环境并发布，或在 GitLab 查看源码与协作。';
+    const nodeTip = isKeelV4Result.value ? '（Keel UI v4 模板内置 .nvmrc，本地开发请使用 Node >=24.15 与 pnpm 12）' : '';
+    if (isDownloadSuccessHero.value) return `项目文件已准备完成，可直接下载并接入主应用配置。${nodeTip}`;
+    if (isGitlabSuccessHero.value) return `仓库入口已生成，可直接前往部署中心配置环境并发布，或在 GitLab 查看源码与协作。${nodeTip}`;
     if (props.progress.status === 'error') {
       return props.progress.createRepo ? '仓库创建或推送失败，请查看下方错误详情。' : '项目创建失败，请查看下方错误详情。';
     }

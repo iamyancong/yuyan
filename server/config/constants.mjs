@@ -43,18 +43,35 @@ export const PORT = process.env.PORT ? Number(process.env.PORT) : 3100;
 /** 独立服务器部署数据目录 */
 export const DEPLOY_DATA_DIR = process.env.DEPLOY_DATA_DIR || path.join(PROJECT_ROOT, '.yuyan-deploy');
 
-/** 模板仓库本地路径 */
+/** 模板仓库本地路径（YSS UI v1 存量默认轨） */
 export const TEMPLATE_REPO_PATH =
   process.env.TEMPLATE_REPO_PATH || path.join(DEPLOY_DATA_DIR, 'template');
 
-/** 模板仓库远程 URL */
+/** 模板仓库远程 URL（YSS UI v1 存量默认轨） */
 export const TEMPLATE_REPO_URL =
   (process.env.TEMPLATE_REPO_URL && process.env.TEMPLATE_REPO_URL.trim()) ||
   'https://github.com/iamyancong/microapp-template-vue3.git';
 
-/** 模板仓库分支名 */
+/** 模板仓库分支名（YSS UI v1 存量默认轨） */
 export const TEMPLATE_BRANCH =
   (process.env.TEMPLATE_BRANCH && process.env.TEMPLATE_BRANCH.trim()) || 'main';
+
+/** Keel UI v4 微应用模板仓库远程 URL */
+export const KEEL_TEMPLATE_REPO_URL =
+  (process.env.KEEL_TEMPLATE_REPO_URL && process.env.KEEL_TEMPLATE_REPO_URL.trim()) ||
+  'https://github.com/keel-ui/vue3-template.git';
+
+/** Keel UI v4 微应用模板分支名 */
+export const KEEL_TEMPLATE_BRANCH =
+  (process.env.KEEL_TEMPLATE_BRANCH && process.env.KEEL_TEMPLATE_BRANCH.trim()) || 'v4';
+
+/** Keel UI v4 离线/直链 Tarball 归档路径（可选，优先用于纯内网断网兜底） */
+export const KEEL_TEMPLATE_TARBALL =
+  (process.env.KEEL_TEMPLATE_TARBALL && process.env.KEEL_TEMPLATE_TARBALL.trim()) || '';
+
+/** Keel UI v4 模板供给通道策略（auto | npm | git） */
+export const KEEL_TEMPLATE_SOURCE =
+  (process.env.KEEL_TEMPLATE_SOURCE && process.env.KEEL_TEMPLATE_SOURCE.trim().toLowerCase()) || 'auto';
 
 /** GitLab 服务地址 */
 export const GITLAB_HOST = process.env.GITLAB_HOST || '';

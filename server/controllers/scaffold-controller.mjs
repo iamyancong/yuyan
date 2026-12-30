@@ -1,23 +1,51 @@
 /**
- * 脚手架创建控制器
- * @description 处理脚手架项目创建的核心业务逻辑
+ * 脚手架创建控制器（V2 双轨架构）
+ * @description
+ * 1. 支持多轨模板注册表（默认 YSS UI v1 存量轨 + 可选 Keel UI v4 新一代轨）；
+ * 2. Keel v4 轨直接复用 `@keel-ui/create` 官方内核（全量去模板化、纯净骨架、依赖/Skills 对齐与零残留自检）；
+ * 3. YSS v1 轨在跨进程模板锁保护下调用受管 `process.execPath` 与 `frontend-toolchain-service`，彻底消灭并发撕裂、GUI PATH 丢失与静默推空仓缺陷；
+ * 4. 全链路绑定 `AbortSignal` 级联取消与纯 Node 跨平台 ZIP 打包（兼容 Windows/macOS/Linux）。
  */
 
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { GITLAB_HOST, GITLAB_TOKEN, PORT } from '../config/constants.mjs';
+import { GITLAB_HOST, GITLAB_TOKEN } from '../config/constants.mjs';
 import { ensureDir, ensureGitignore, cleanup, normalizeBase } from '../utils/file-utils.mjs';
 import { parseGitPushError } from '../utils/error-parser.mjs';
 import { withHiddenWindow } from '../utils/child-process.mjs';
+import { createZipArchiveFromDir } from '../utils/zip-utils.mjs';
 import { createProject, updateProject, deleteProject, checkTokenPermissions } from '../services/gitlab-service.mjs';
 import { initAndPushRepo } from '../services/git-service.mjs';
-import { pullLatestTemplate, getTemplateScriptPath } from '../services/template-service.mjs';
+import {
+  pullLatestTemplateUnlocked,
+  getTemplateScriptPath,
+  withTemplateRepoLock,
+} from '../services/template-service.mjs';
+import {
+  listPublicScaffoldTemplates,
+  resolveScaffoldTemplate,
+} from '../services/scaffold-catalog-service.mjs';
+import { generateKeelMicroApp } from '../services/keel-scaffold-driver.mjs';
+import { resolveFrontendToolchain } from '../services/frontend-toolchain-service.mjs';
 import { redactAgentValue } from '../services/agent-security.mjs';
 import { validateScaffoldGitlabConfig } from '../services/scaffold-validation.mjs';
 import { isGitlabHostAllowed } from '../services/gitlab-host-policy.mjs';
 import { getScaffoldArchivePath, registerScaffoldDownload } from './download-controller.mjs';
+
+/** 默认后端代理目标地址（保持真实本地开发语义，绝不篡改为雨燕平台端口）。 */
+const DEFAULT_PROXY_TARGET = 'http://127.0.0.1:3000';
+
+/**
+ * 规范化后端代理目标地址。
+ * @param {unknown} rawProxyTarget - 请求传入的 proxyTarget
+ * @returns {string} 规范化后的代理目标
+ */
+export function resolveScaffoldProxyTarget(rawProxyTarget) {
+  const trimmed = String(rawProxyTarget || '').trim();
+  return trimmed || DEFAULT_PROXY_TARGET;
+}
 
 function isProgressStreamRequest(req) {
   const streamQuery = String(req.query?.stream || '').toLowerCase();
@@ -83,12 +111,31 @@ function createProgressEmitter(res, streamMode) {
   };
 }
 
-function runCommand(command, args, { cwd, label, onStdout, onStderr } = {}) {
+function runCommand(command, args, { cwd, env, label, signal, shell, onStdout, onStderr } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, withHiddenWindow({
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }));
+    if (signal?.aborted) {
+      reject(new Error(`${label || command} 已取消`));
+      return;
+    }
+
+    const child = spawn(
+      command,
+      args,
+      withHiddenWindow({
+        cwd,
+        env: env || process.env,
+        shell: Boolean(shell),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    );
+
+    const onAbort = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    const detach = () => signal?.removeEventListener?.('abort', onAbort);
 
     let stdout = '';
     let stderr = '';
@@ -105,9 +152,17 @@ function runCommand(command, args, { cwd, label, onStdout, onStderr } = {}) {
       onStderr?.(text);
     });
 
-    child.on('error', reject);
+    child.on('error', (error) => {
+      detach();
+      reject(error);
+    });
 
     child.on('close', (code) => {
+      detach();
+      if (signal?.aborted) {
+        reject(new Error(`${label || command} 已取消`));
+        return;
+      }
       if (code === 0) {
         resolve({ stdout, stderr });
         return;
@@ -147,10 +202,13 @@ function compareStableVersions(a, b) {
   return aPatch - bPatch;
 }
 
-async function fetchLatestPackageVersion(packageName, cwd) {
+async function fetchLatestPackageVersion(packageName, cwd, signal) {
   try {
-    const { stdout } = await runCommand('npm', ['view', packageName, 'versions', '--json'], {
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const { stdout } = await runCommand(npmCmd, ['view', packageName, 'versions', '--json'], {
       cwd,
+      signal,
+      shell: process.platform === 'win32',
       label: `获取 ${packageName} 版本`,
     });
     const rawVersions = JSON.parse(stdout);
@@ -162,12 +220,15 @@ async function fetchLatestPackageVersion(packageName, cwd) {
     }
 
     return versions.sort(compareStableVersions).at(-1);
-  } catch (error) {
+  } catch {
     return null;
   }
 }
 
-async function syncGeneratedProjectDependencyVersions(projectDir, emit) {
+/**
+ * 为 YSS UI v1 存量模板同步组件库最新版本，并通过受管 frontend-toolchain-service 刷新锁文件。
+ */
+async function syncLegacyYssDependencyVersions(projectDir, emit, signal) {
   const packageJsonPath = path.join(projectDir, 'packages', 'package.json');
   if (!(await pathExists(packageJsonPath))) {
     emit?.log('warn', '未找到 packages/package.json，跳过组件库版本校正', 'generate');
@@ -186,17 +247,18 @@ async function syncGeneratedProjectDependencyVersions(projectDir, emit) {
     '@ycwang-dev/utils',
   ];
 
-  emit?.log('info', '开始校正生成项目中的组件库依赖版本', 'generate');
+  emit?.log('info', '开始校正 YSS UI 存量模板中的组件库依赖版本', 'generate');
 
   let changed = false;
   for (const packageName of packagesToSync) {
-    const latestVersion = await fetchLatestPackageVersion(packageName, projectDir);
-    if (!latestVersion) {
-      emit?.log('warn', `${packageName} 最新版本获取失败，保留当前值`, 'generate');
+    if (signal?.aborted) throw new Error('创建已取消');
+    if (!packageJson.dependencies?.[packageName]) {
       continue;
     }
 
-    if (!packageJson.dependencies?.[packageName]) {
+    const latestVersion = await fetchLatestPackageVersion(packageName, projectDir, signal);
+    if (!latestVersion) {
+      emit?.log('warn', `${packageName} 最新版本获取失败，保留当前值`, 'generate');
       continue;
     }
 
@@ -219,10 +281,21 @@ async function syncGeneratedProjectDependencyVersions(projectDir, emit) {
   await writeJson(packageJsonPath, packageJson);
 
   try {
-    emit?.log('info', '正在刷新 packages/pnpm-lock.yaml', 'generate');
-    await runCommand('pnpm', ['install', '--lockfile-only', '--ignore-scripts'], {
-      cwd: packagesDir,
-      label: '刷新 packages 锁文件',
+    const toolchain = await resolveFrontendToolchain({
+      repoDir: projectDir,
+      installCommand: 'pnpm install --lockfile-only --ignore-scripts',
+      signal,
+      log: (level, message) => emit?.log(level, message, 'generate'),
+    });
+    const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+    const lockTargetDir = (await pathExists(path.join(projectDir, 'pnpm-workspace.yaml'))) ? projectDir : packagesDir;
+    emit?.log('info', `正在刷新 ${path.relative(projectDir, lockTargetDir) || '根目录'} pnpm-lock.yaml`, 'generate');
+    await runCommand(pnpmCmd, ['install', '--lockfile-only', '--ignore-scripts'], {
+      cwd: lockTargetDir,
+      env: { ...process.env, ...(toolchain?.env || {}) },
+      shell: process.platform === 'win32',
+      signal,
+      label: '刷新锁文件',
       onStdout: (text) => {
         for (const line of splitLines(text)) {
           emit?.log('info', line, 'generate');
@@ -235,8 +308,24 @@ async function syncGeneratedProjectDependencyVersions(projectDir, emit) {
       },
     });
   } catch (lockError) {
-    emit?.log('warn', `刷新 packages/pnpm-lock.yaml 失败：${lockError instanceof Error ? lockError.message : String(lockError)}`, 'generate');
+    if (signal?.aborted) throw lockError;
+    emit?.log(
+      'warn',
+      `刷新 pnpm-lock.yaml 失败：${lockError instanceof Error ? lockError.message : String(lockError)}`,
+      'generate'
+    );
   }
+}
+
+/**
+ * GET /scaffold-api/templates
+ * 返回当前平台支持的微应用模板列表（YSS UI v1 默认 + Keel UI v4 可选）。
+ */
+export function handleListScaffoldTemplates(_req, res) {
+  res.json({
+    success: true,
+    data: listPublicScaffoldTemplates(),
+  });
 }
 
 /**
@@ -245,19 +334,32 @@ async function syncGeneratedProjectDependencyVersions(projectDir, emit) {
  * @param {Object} res - Express 响应对象
  */
 export async function handleCreateScaffold(req, res) {
+  let workRoot = '';
+  const abortController = new AbortController();
+  const handleDisconnect = () => {
+    if (!res.writableEnded && !abortController.signal.aborted) {
+      abortController.abort(new Error('客户端已取消或断开连接'));
+    }
+  };
+  req.on('aborted', handleDisconnect);
+  res.on('close', handleDisconnect);
+
   try {
     console.log('[scaffold-controller] 收到创建请求:', JSON.stringify(redactAgentValue(req.body || {}), null, 2));
 
-    // 1. 解析请求参数
+    // 1. 解析请求参数与目标模板轨道
     const {
+      templateId = '',
+      framework = '',
       appName,
       appNameZh = '',
       description = '',
       port = 8081,
       activeRule = '',
       apiBase = '/api',
-      proxyTarget = 'http://localhost:3000',
+      proxyTarget = DEFAULT_PROXY_TARGET,
       openapiUrl = '',
+      clean = false,
       createRepo = false,
       gitlabHost = GITLAB_HOST,
       gitlabToken = GITLAB_TOKEN,
@@ -270,17 +372,19 @@ export async function handleCreateScaffold(req, res) {
       return res.status(400).json({ error: 'appName 必填' });
     }
 
+    let template;
+    try {
+      template = resolveScaffoldTemplate({ templateId, framework });
+    } catch (templateErr) {
+      return res.status(400).json({ error: templateErr instanceof Error ? templateErr.message : '无效模板类型' });
+    }
+
     const gitlabConfigError = validateScaffoldGitlabConfig({ createRepo, gitlabHost, gitlabToken, namespaceId });
     if (gitlabConfigError) {
       return res.status(400).json({ error: gitlabConfigError });
     }
 
-    // 3. 处理 proxyTarget（如果是 localhost，使用实际服务器地址）
-    let finalProxyTarget = proxyTarget;
-    if (proxyTarget === 'http://localhost:3000' || proxyTarget.startsWith('http://localhost') || !proxyTarget || proxyTarget.trim() === '') {
-      const host = req.get('host') || `localhost:${PORT}`;
-      finalProxyTarget = `http://${host}`;
-    }
+    const finalProxyTarget = resolveScaffoldProxyTarget(proxyTarget);
 
     const streamMode = isProgressStreamRequest(req);
     if (streamMode) {
@@ -293,73 +397,100 @@ export async function handleCreateScaffold(req, res) {
     }
 
     const emit = createProgressEmitter(res, streamMode);
-    const createRepoStages = createRepo
-      ? [
-          { key: 'validate', title: '参数校验', percent: 5, detail: '检查应用名、路由与 GitLab 配置' },
-          { key: 'pull-template', title: '拉取模板', percent: 18, detail: '同步最新模板仓库' },
-          { key: 'generate', title: '生成项目', percent: 42, detail: '写入项目骨架与配置文件' },
-          { key: 'install-sync-skills', title: 'Node 同步 skills', percent: 72, detail: '直接调用本地 skills-cli 写入 .agent/skills' },
-          { key: 'gitlab-create-push', title: 'GitLab 创建 / 推送', percent: 92, detail: '创建远程仓库并推送代码' },
-          { key: 'finalize', title: '完成收口', percent: 100, detail: '整理结果与下一步操作' },
-        ]
-      : [
-          { key: 'validate', title: '参数校验', percent: 5, detail: '检查应用名、路由与基础配置' },
-          { key: 'pull-template', title: '拉取模板', percent: 18, detail: '同步最新模板仓库' },
-          { key: 'generate', title: '生成项目', percent: 42, detail: '写入项目骨架与配置文件' },
-          { key: 'install-sync-skills', title: 'Node 同步 skills', percent: 72, detail: '直接调用本地 skills-cli 写入 .agent/skills' },
-          { key: 'package-download', title: '下载包准备', percent: 92, detail: '生成压缩包下载入口' },
-          { key: 'finalize', title: '完成收口', percent: 100, detail: '整理结果与下一步操作' },
-        ];
+    emit.stage('validate', 5, '参数校验', `已选定模板：${template.label}`);
+    emit.log('info', `模板轨道：${template.label}（${template.id}）`, 'validate');
 
-    emit.stage(createRepoStages[0].key, createRepoStages[0].percent, createRepoStages[0].title, createRepoStages[0].detail);
-
-    // 4. 拉取最新模板
-    console.log('[scaffold-controller] 开始拉取最新模板...');
-    emit.log('info', '开始拉取最新模板仓库', 'pull-template');
-    emit.stage('pull-template', 18, '拉取模板', '正在同步最新模板仓库');
-    await pullLatestTemplate();
-    emit.log('success', '模板仓库已同步完成', 'pull-template');
-
-    // 5. 创建临时工作目录
-    const workRoot = path.join(os.tmpdir(), `scaffold-${Date.now()}`);
+    // 3. 创建本次任务独立临时工作目录
+    workRoot = path.join(os.tmpdir(), `scaffold-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     await ensureDir(workRoot);
     emit.log('info', `创建临时工作目录：${workRoot}`, 'generate');
 
-    // 6. 执行脚手架生成脚本
-    const scriptPath = getTemplateScriptPath();
-    const projectDir = path.join(workRoot, appName);
+    // 4. 按模板驱动执行骨架实例化（任何生成失败立即中止，严禁推空仓！）
+    let projectDir = path.join(workRoot, appName);
+    let resolvedActiveRule = normalizeBase(activeRule);
+    let provisionSource = 'git';
+    let templateCommit = '';
 
-    try {
-      emit.stage('generate', 42, '生成项目', '正在写入项目骨架与配置文件');
-      emit.stage('install-sync-skills', 72, 'Node 同步 skills', '直接调用本地 skills-cli 写入 .agent/skills');
-      emit.log('info', '正在通过 Node 调用 skills-cli 同步最新 skills', 'install-sync-skills');
-      await executeScaffoldScript({
-        scriptPath,
+    if (template.driver === 'keel-create-core') {
+      const keelResult = await generateKeelMicroApp({
+        template,
         appName,
-        workRoot,
+        appNameZh: appNameZh || appName,
+        description,
         port,
         activeRule,
         apiBase,
         proxyTarget: finalProxyTarget,
         openapiUrl,
+        clean: Boolean(clean),
+        workRoot,
+        signal: abortController.signal,
         emit,
       });
-    } catch (scriptError) {
-      console.error('[scaffold-controller] 脚手架生成失败:', scriptError);
-      emit.log('warn', scriptError instanceof Error ? scriptError.message : String(scriptError), 'generate');
-      // 继续执行，保留临时文件用于调试
+      projectDir = keelResult.projectDir;
+      resolvedActiveRule = normalizeBase(keelResult.fullActiveRule || activeRule);
+      provisionSource = keelResult.provisionSource;
+      templateCommit = keelResult.templateCommit;
+    } else {
+      // YSS UI v1 存量轨：跨进程模板仓互斥锁保护 + 受管 process.execPath 执行 + 严格失败阻断
+      emit.log('info', '开始拉取最新 YSS UI v1 模板仓库', 'pull-template');
+      emit.stage('pull-template', 18, '拉取模板', '正在同步最新模板仓库');
+
+      await withTemplateRepoLock(
+        template.cachePath,
+        async () => {
+          await pullLatestTemplateUnlocked({
+            repoPath: template.cachePath,
+            repoUrl: template.repoUrl,
+            branch: template.branch,
+            signal: abortController.signal,
+            onLog: (level, msg) => emit.log(level, msg, 'pull-template'),
+          });
+
+          const scriptPath = getTemplateScriptPath(template.cachePath);
+          if (!(await pathExists(scriptPath))) {
+            throw new Error(`模板仓库中未找到脚手架脚本：${scriptPath}，请检查网络或模板配置`);
+          }
+          emit.log('success', '模板仓库已同步完成', 'pull-template');
+
+          emit.stage('generate', 42, '生成项目', '正在写入项目骨架与配置文件');
+          emit.stage('install-sync-skills', 72, 'Node 同步 skills', '直接调用本地 skills-cli 写入 .agent/skills');
+          emit.log('info', '正在通过受管 Node 运行脚手架并同步最新 skills', 'install-sync-skills');
+
+          await executeLegacyScaffoldScript({
+            scriptPath,
+            appName,
+            workRoot,
+            port,
+            activeRule,
+            apiBase,
+            proxyTarget: finalProxyTarget,
+            openapiUrl,
+            signal: abortController.signal,
+            emit,
+          });
+        },
+        { signal: abortController.signal }
+      );
+
+      // 强制校验产物非空，杜绝空目录进入 GitLab 推送或 ZIP 打包
+      if (!(await pathExists(path.join(projectDir, 'package.json')))) {
+        throw new Error('脚手架生成后缺少根 package.json，已中止后续流程以防推送残缺项目');
+      }
+
+      await ensureGitignore(projectDir);
+      await syncLegacyYssDependencyVersions(projectDir, emit, abortController.signal);
+      emit.log('success', '项目目录、.gitignore 与依赖版本已准备完成', 'generate');
     }
 
-    // 7. 确保项目目录和 .gitignore 存在
-    await ensureDir(projectDir);
-    await ensureGitignore(projectDir);
-    await syncGeneratedProjectDependencyVersions(projectDir, emit);
-    emit.log('success', '项目目录与 .gitignore 已准备完成', 'generate');
+    if (abortController.signal.aborted) {
+      throw new Error('创建已取消');
+    }
 
     let gitlab = null;
     let downloadPath = null;
 
-    // 8. 根据 createRepo 决定后续流程
+    // 5. 根据 createRepo 决定后续交付方式
     if (createRepo) {
       emit.stage('gitlab-create-push', 92, 'GitLab 创建 / 推送', '正在创建远程仓库并推送代码');
       gitlab = await handleGitlabFlow({
@@ -370,25 +501,27 @@ export async function handleCreateScaffold(req, res) {
         gitlabToken,
         namespaceId,
         visibility,
+        topics: template.gitlabTopics,
         workRoot,
+        signal: abortController.signal,
         emit,
       });
 
-      // GitLab 推送成功，立即清理
       await cleanup(workRoot);
+      workRoot = '';
       emit.log('success', '临时工作目录已清理', 'finalize');
     } else {
-      // 生成下载链接
       const timestamp = Date.now();
-      const archiveDir = path.dirname(getScaffoldArchivePath(appName, timestamp));
       const archivePath = getScaffoldArchivePath(appName, timestamp);
-      await ensureDir(archiveDir);
+      await ensureDir(path.dirname(archivePath));
       emit.stage('package-download', 92, '下载包准备', '正在打包下载归档');
-      emit.log('info', `正在生成压缩包：${path.basename(archivePath)}`, 'package-download');
-      await runCommand('zip', ['-rq', archivePath, appName], {
-        cwd: workRoot,
-        label: '下载包压缩',
+      emit.log('info', `正在通过内置 ZIP 引擎打包：${path.basename(archivePath)}`, 'package-download');
+
+      const zipStats = await createZipArchiveFromDir(projectDir, archivePath, {
+        rootFolderName: appName,
+        signal: abortController.signal,
       });
+
       downloadPath = `/scaffold-api/download/${appName}/${timestamp}?t=${Date.now()}`;
       registerScaffoldDownload({
         appName,
@@ -399,28 +532,38 @@ export async function handleCreateScaffold(req, res) {
         expiresAt: Date.now() + 1000 * 60 * 60,
       });
       await cleanup(workRoot);
-      emit.log('success', '下载压缩包已生成，临时项目目录已清理', 'package-download');
-      console.log('[scaffold-controller] 项目已准备好下载:', downloadPath);
+      workRoot = '';
+      emit.log(
+        'success',
+        `下载压缩包已生成（${zipStats.fileCount} 个文件，${(zipStats.byteSize / 1024).toFixed(1)} KiB），临时目录已清理`,
+        'package-download'
+      );
       emit.stage('package-download', 92, '下载包准备', '已生成项目下载入口');
-      emit.log('success', `下载链接已生成：${downloadPath}`, 'package-download');
     }
 
     emit.stage('finalize', 100, '完成收口', '正在整理最终结果');
 
     const responseData = {
+      templateId: template.id,
+      templateLabel: template.label,
+      uiGeneration: template.uiGeneration,
+      recommendedNode: template.recommendedNode,
+      gitlabTopics: template.gitlabTopics,
+      provisionSource,
+      templateCommit: templateCommit || null,
       appName,
       appNameZh,
       description,
-      activeRule: normalizeBase(activeRule),
+      activeRule: resolvedActiveRule,
       standaloneBase: normalizeBase(`/${appName}`),
       apiBase,
       proxyTarget: finalProxyTarget,
       openapiUrl: openapiUrl || null,
+      clean: Boolean(clean),
       gitlab,
       downloadPath,
     };
 
-    // 9. 返回成功响应
     if (streamMode) {
       emit.result(responseData);
       res.end();
@@ -432,33 +575,53 @@ export async function handleCreateScaffold(req, res) {
       data: responseData,
     });
   } catch (error) {
-    console.error('[scaffold-controller] 未处理的错误:', error);
-    if (isProgressStreamRequest(req) && res.headersSent) {
-      const message = error instanceof Error ? error.message : '创建失败';
-      res.write(`${JSON.stringify({
-        timestamp: new Date().toISOString(),
-        type: 'error',
-        message,
-      })}\n`);
+    if (workRoot) {
+      await cleanup(workRoot);
+    }
+
+    if (abortController.signal.aborted && res.writableEnded) {
+      return;
+    }
+
+    console.error('[scaffold-controller] 创建失败:', error);
+    const message = error instanceof Error ? error.message : '创建失败';
+    if (isProgressStreamRequest(req) && res.headersSent && !res.writableEnded) {
+      res.write(
+        `${JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: 'error',
+          message,
+        })}\n`
+      );
       res.end();
       return;
     }
 
     if (!res.headersSent) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : '创建失败',
-      });
+      res.status(500).json({ error: message });
     }
+  } finally {
+    req.off('aborted', handleDisconnect);
+    res.off('close', handleDisconnect);
   }
 }
 
 /**
- * 执行脚手架生成脚本
- * @param {Object} params - 脚本参数
+ * 执行 YSS v1 存量模板生成脚本（强制使用受管 `process.execPath`，避免桌面端 GUI PATH 丢失）。
  */
-async function executeScaffoldScript({ scriptPath, appName, workRoot, port, activeRule, apiBase, proxyTarget, openapiUrl, emit }) {
-  const args = [
-    'node',
+async function executeLegacyScaffoldScript({
+  scriptPath,
+  appName,
+  workRoot,
+  port,
+  activeRule,
+  apiBase,
+  proxyTarget,
+  openapiUrl,
+  signal,
+  emit,
+}) {
+  const scriptArgs = [
     scriptPath,
     '--name',
     appName,
@@ -475,15 +638,24 @@ async function executeScaffoldScript({ scriptPath, appName, workRoot, port, acti
   ];
 
   if (openapiUrl) {
-    args.push('--openapi-url', openapiUrl);
+    scriptArgs.push('--openapi-url', openapiUrl);
   }
 
-  const cmd = ['node', ...args.slice(1)].join(' ');
-  console.log('[scaffold-controller] 执行脚手架脚本:', cmd);
-  emit?.log('info', `执行脚手架脚本：${cmd}`, 'install-sync-skills');
+  const nodeBinDir = path.dirname(process.execPath);
+  const delimiter = process.platform === 'win32' ? ';' : ':';
+  const currentPath = String(process.env.PATH ?? process.env.Path ?? '').trim();
+  const childEnv = {
+    ...process.env,
+    PATH: currentPath ? `${nodeBinDir}${delimiter}${currentPath}` : nodeBinDir,
+  };
 
-  const { stdout, stderr } = await runCommand('node', args.slice(1), {
-    cwd: process.cwd(),
+  console.log('[scaffold-controller] 执行存量模板脚本:', process.execPath, scriptArgs.join(' '));
+  emit?.log('info', `执行模板脚手架脚本：${path.basename(scriptPath)}`, 'install-sync-skills');
+
+  const { stdout, stderr } = await runCommand(process.execPath, scriptArgs, {
+    cwd: path.dirname(path.dirname(scriptPath)),
+    env: childEnv,
+    signal,
     label: '脚手架生成脚本',
     onStdout: (text) => {
       for (const line of splitLines(text)) {
@@ -502,40 +674,43 @@ async function executeScaffoldScript({ scriptPath, appName, workRoot, port, acti
 }
 
 /**
- * 处理 GitLab 创建和推送流程
- * @param {Object} params - GitLab 参数
- * @returns {Promise<Object>} GitLab 项目信息（包含推送的分支名称）
+ * 处理 GitLab 创建和推送流程（含权限预检、代际打标与失败自动回滚删仓）。
  */
-async function handleGitlabFlow({ appName, description, projectDir, gitlabHost, gitlabToken, namespaceId, visibility, workRoot, emit }) {
+async function handleGitlabFlow({
+  appName,
+  description,
+  projectDir,
+  gitlabHost,
+  gitlabToken,
+  namespaceId,
+  visibility,
+  topics,
+  workRoot,
+  signal,
+  emit,
+}) {
   if (!gitlabHost) throw new Error('gitlabHost 不能为空');
   if (!gitlabToken) throw new Error('gitlabToken 不能为空');
+  if (signal?.aborted) throw new Error('创建已取消');
 
-  // 🔥 新增：创建前先检查 Token 权限和用户角色
   console.log('[scaffold-controller] 检查权限...');
   emit?.log('info', '正在检查 GitLab Token 权限', 'gitlab-create-push');
-  const { canDelete, canCreate, userInfo, tokenScopes, reason } = await checkTokenPermissions({
+  const { canDelete, canCreate, userInfo, reason } = await checkTokenPermissions({
     host: gitlabHost,
     token: gitlabToken,
-    namespaceId, // 传递 namespaceId 以获取用户在该空间下的角色
+    namespaceId,
   });
 
   console.log(`[scaffold-controller] 权限检查结果: ${reason}`);
-  console.log(`[scaffold-controller] - 能否删除项目: ${canDelete ? '✅' : '❌'}`);
-  console.log(`[scaffold-controller] - 能否创建项目: ${canCreate ? '✅' : '❌'}`);
-
-  // 只有两个都满足才能继续
   if (!canDelete || !canCreate) {
     const role = userInfo?.namespaceRole || '未知';
     const username = userInfo?.username || '当前账号';
 
     let errorMessage = `❌ 权限不足\n\n`;
     errorMessage += `账号：${username}（${role}）\n`;
-
-    // 分析缺失的权限
     const issues = [];
     if (!canDelete) issues.push('Token 缺少 api scope，请在 GitLab → 偏好设置 → 访问令牌 中检查');
     if (!canCreate) issues.push('用户角色不足（需要 Maintainer 或 Owner）');
-
     errorMessage += `${issues.join('\n')}\n\n请联系项目组管理员授予所需权限`;
 
     throw new Error(errorMessage);
@@ -544,7 +719,9 @@ async function handleGitlabFlow({ appName, description, projectDir, gitlabHost, 
   let createdProject = null;
 
   try {
-    // 1. 创建 GitLab 项目
+    if (signal?.aborted) throw new Error('创建已取消');
+
+    // 1. 创建 GitLab 项目（附带架构代际 Topics：keel-v4 / yss-v1）
     emit?.log('info', '正在创建 GitLab 项目', 'gitlab-create-push');
     createdProject = await createProject({
       host: gitlabHost,
@@ -553,6 +730,7 @@ async function handleGitlabFlow({ appName, description, projectDir, gitlabHost, 
       namespaceId,
       visibility,
       description,
+      topics,
     });
 
     console.log('[scaffold-controller] GitLab 项目创建成功:', createdProject.name);
@@ -560,18 +738,22 @@ async function handleGitlabFlow({ appName, description, projectDir, gitlabHost, 
 
     // 2. 更新项目信息（强制写入 topics/tags）
     try {
-      emit?.log('info', '正在更新 GitLab 项目信息', 'gitlab-create-push');
+      emit?.log('info', '正在写入 GitLab 项目代际标签', 'gitlab-create-push');
       await updateProject({
         host: gitlabHost,
         token: gitlabToken,
         projectId: createdProject.id,
         description,
+        topics,
       });
-      console.log('[scaffold-controller] GitLab 项目信息已更新');
-      emit?.log('success', 'GitLab 项目信息已更新', 'gitlab-create-push');
+      emit?.log('success', `GitLab 项目标签已写入（${(topics || ['yuyan-ops']).join(', ')}）`, 'gitlab-create-push');
     } catch (updateError) {
       console.warn('[scaffold-controller] 更新项目信息失败（不阻断流程）:', updateError);
       emit?.log('warn', updateError instanceof Error ? updateError.message : String(updateError), 'gitlab-create-push');
+    }
+
+    if (signal?.aborted) {
+      throw new Error('客户端已取消创建，正在回滚已建 GitLab 仓库');
     }
 
     // 3. 初始化本地仓库并推送（智能分支策略：dev → main）
@@ -583,7 +765,6 @@ async function handleGitlabFlow({ appName, description, projectDir, gitlabHost, 
       onLog: (entry) => {
         emit?.log(entry.level || 'info', entry.message, 'gitlab-create-push');
       },
-      // 移除 branch 参数，使用 git-service 的智能分支策略
     });
 
     console.log(`[scaffold-controller] ✅ GitLab 推送成功 → ${branch} 分支`);
@@ -594,15 +775,12 @@ async function handleGitlabFlow({ appName, description, projectDir, gitlabHost, 
       webUrl: createdProject.web_url,
       id: createdProject.id,
       path_with_namespace: createdProject.path_with_namespace,
-      branch, // 🔥 新增：返回实际推送的分支名称
+      branch,
     };
   } catch (error) {
     console.error('[scaffold-controller] GitLab 流程失败:', error);
-
-    // 🔥 核心改进：使用 error-parser 生成用户友好的错误信息
     let userFriendlyError = parseGitPushError(error);
 
-    // 🔥 关键修复：如果已经创建了 GitLab 项目，则回滚删除
     if (createdProject?.id) {
       console.warn(`[scaffold-controller] 检测到 GitLab 项目已创建 (ID: ${createdProject.id})，开始回滚...`);
       try {
@@ -613,44 +791,37 @@ async function handleGitlabFlow({ appName, description, projectDir, gitlabHost, 
         });
         console.log(`[scaffold-controller] ✅ 已成功回滚删除 GitLab 项目: ${createdProject.id}`);
       } catch (rollbackError) {
-        console.error(`[scaffold-controller] ❌ 回滚删除 GitLab 项目失败:`, rollbackError);
-        console.error(`[scaffold-controller] ⚠️ 请手动删除项目: ${createdProject.web_url}`);
-        // 在用户错误提示中追加手动删除提示
+        console.error('[scaffold-controller] ❌ 回滚删除 GitLab 项目失败:', rollbackError);
         userFriendlyError += `\n\n⚠️ 注意：GitLab 上已创建空项目但回滚失败，请手动删除：${createdProject.web_url}`;
       }
     }
 
-    // 清理本地临时文件
-    await cleanup(workRoot);
-    emit?.log('info', '本地临时文件已清理', 'gitlab-create-push');
+    if (workRoot) {
+      await cleanup(workRoot);
+      emit?.log('info', '本地临时文件已清理', 'gitlab-create-push');
+    }
 
-    // 抛出用户友好的错误
     throw new Error(userFriendlyError);
   }
 }
 
 /**
  * 处理批量补标请求（为已有项目添加 yuyan-ops 标签）
- * @param {Object} req - Express 请求对象
- * @param {Object} res - Express 响应对象
  */
 export async function handleBackfillTopics(req, res) {
   try {
     const { ids, gitlabHost = GITLAB_HOST, gitlabToken = GITLAB_TOKEN } = req.body || {};
 
-    // 参数验证
     if (!ids || (Array.isArray(ids) && ids.length === 0)) {
       return res.status(400).json({ error: 'ids 必填，形如 [1354,1327]' });
     }
     if (!gitlabToken) {
       return res.status(400).json({ error: 'gitlabToken 不能为空（可传入或设置环境变量 GITLAB_TOKEN）' });
     }
-    // 服务端会携带 Token 请求该地址，必须在白名单内（#62）
     if (!isGitlabHostAllowed(gitlabHost)) {
       return res.status(403).json({ error: 'gitlabHost 不在服务端允许的 GitLab 地址列表内', code: 'gitlab_host_not_allowed' });
     }
 
-    // 解析 ID 列表
     const list = Array.isArray(ids)
       ? ids
       : String(ids)
@@ -659,7 +830,6 @@ export async function handleBackfillTopics(req, res) {
           .filter(Boolean)
           .map((s) => Number(s));
 
-    // 批量更新
     const results = [];
     for (const pid of list) {
       try {

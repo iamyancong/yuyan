@@ -3,13 +3,10 @@
  * @description 处理项目文件的打包和下载
  */
 
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { withHiddenWindow } from '../utils/child-process.mjs';
-import { buildSafeContentDisposition } from '../utils/http-header-utils.mjs';
+import { createZipArchiveFromDir } from '../utils/zip-utils.mjs';
 
 const downloadRegistry = new Map();
 const SCAFFOLD_DOWNLOAD_ROOT = path.join(os.tmpdir(), 'scaffold-downloads');
@@ -99,36 +96,12 @@ export async function handleDownload(req, res) {
       return res.status(404).json({ error: '项目未找到，可能已过期清理' });
     }
 
-    // 设置响应头为 zip 文件下载
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', buildSafeContentDisposition(zipFileName, 'project.zip'));
-
-    // 使用系统 zip 命令直接输出到响应流
-    const zipProcess = spawn('zip', ['-r', '-', appName], withHiddenWindow({
-      cwd: tempRoot,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }));
-
-    zipProcess.stderr.on('data', (data) => {
-      console.error('[download-controller] zip stderr:', data.toString());
-    });
-
-    zipProcess.on('error', (err) => {
-      console.error('[download-controller] zip process error:', err);
-      if (!res.headersSent) {
-        res.status(500).json({ error: '压缩失败' });
-      }
-    });
-
-    // 管道传输到响应
-    zipProcess.stdout.pipe(res);
-
-    zipProcess.on('close', (code) => {
-      if (code !== 0) {
-        console.error('[download-controller] zip process exited with code:', code);
-        if (!res.headersSent) {
-          res.status(500).json({ error: '压缩失败' });
-        }
+    // 纯 Node 跨平台打包回退（不再依赖外部系统 zip 命令，兼容 Windows / macOS / Alpine）
+    await createZipArchiveFromDir(projectDir, archivePath, { rootFolderName: appName });
+    res.download(archivePath, zipFileName, (err) => {
+      if (err && !res.headersSent) {
+        console.error('[download-controller] 归档文件下载失败:', err);
+        res.status(500).json({ error: '下载失败' });
       }
     });
   } catch (error) {

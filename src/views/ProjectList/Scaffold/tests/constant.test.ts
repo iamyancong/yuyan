@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createCredentialFingerprint, getNamespaceErrorFeedback } from '../constant.ts';
+import {
+  createCredentialFingerprint,
+  DEFAULT_SCAFFOLD_TEMPLATE_ID,
+  DEFAULT_SCAFFOLD_TEMPLATES,
+  deriveActiveRuleFromAppName,
+  getNamespaceErrorFeedback,
+} from '../constant.ts';
 
 test('Namespace 权限类错误会提示重新选择并清空失效值', () => {
   const forbidden = getNamespaceErrorFeedback({ response: { status: 403 } });
@@ -31,4 +37,20 @@ test('Token 缓存指纹稳定且不包含明文', () => {
   assert.equal(fingerprint, createCredentialFingerprint(token));
   assert.notEqual(fingerprint, createCredentialFingerprint(`${token}-changed`));
   assert.equal(fingerprint.includes(token), false);
+});
+
+test('双轨默认模板保持 YSS UI v1，同时内置 Keel UI v4 选项', () => {
+  assert.equal(DEFAULT_SCAFFOLD_TEMPLATE_ID, 'yss-vue3-v1');
+  assert.equal(DEFAULT_SCAFFOLD_TEMPLATES[0].id, 'yss-vue3-v1');
+  assert.equal(DEFAULT_SCAFFOLD_TEMPLATES[0].isDefault, true);
+  assert.equal(DEFAULT_SCAFFOLD_TEMPLATES[1].id, 'keel-vue3-v4');
+  assert.equal(DEFAULT_SCAFFOLD_TEMPLATES[1].supportsCleanStarter, true);
+});
+
+test('deriveActiveRuleFromAppName 根据英文应用名智能推导单段激活路由', () => {
+  assert.equal(deriveActiveRuleFromAppName('order-center'), '/orderCenter');
+  assert.equal(deriveActiveRuleFromAppName('data-source-v3'), '/dataSourceV3');
+  assert.equal(deriveActiveRuleFromAppName('app-1'), '/app-1');
+  assert.equal(deriveActiveRuleFromAppName('crm'), '/crm');
+  assert.equal(deriveActiveRuleFromAppName(''), '');
 });

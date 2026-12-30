@@ -821,7 +821,15 @@ function createExecutionReport(operation, payload, result) {
   const reportMeta = {
     yuyan_authorize_workspace: { summary: `已授权 ${operation.client} 访问项目`, objectType: 'workspace', objectId: operation.workspacePath, changes: ['新增或刷新项目访问授权'] },
     yuyan_apply_project_config: { summary: '已应用项目部署配置', objectType: 'deploy_target', objectId: result?.id || '', changes: ['创建或更新雨燕部署目标配置'] },
-    yuyan_create_microapp: { summary: `已创建微应用 ${payload.appName || ''}`.trim(), objectType: 'microapp', objectId: payload.appName || '', changes: [payload.createRepo ? '生成脚手架并创建 GitLab 仓库' : '生成微应用脚手架'] },
+    yuyan_create_microapp: {
+      summary: `已创建微应用 ${payload.appName || ''}（${result?.templateLabel || payload.templateId || 'yss-vue3-v1'}）`.trim(),
+      objectType: 'microapp',
+      objectId: payload.appName || '',
+      changes: [
+        `模板轨道：${result?.templateId || payload.templateId || 'yss-vue3-v1'}`,
+        payload.createRepo ? '生成脚手架并创建 GitLab 仓库' : '生成微应用脚手架',
+      ],
+    },
     yuyan_deploy_target: {
       summary: `已发布部署目标 ${payload.targetId}`,
       objectType: 'deploy_target',
@@ -1563,7 +1571,15 @@ export async function executeAgentTool(toolName, client, args = {}) {
       return createGrantedOperation({
         toolName, client: normalizedClient, workspacePath: workspace.workspacePath, riskLevel: 'external_effect', executionScope: 'local', idempotencyKey: args.idempotencyKey,
         payload: { ...args, workspacePath: undefined, idempotencyKey: undefined },
-        approvalSummary: { title: '创建微应用', appName: args.appName, createRepo: Boolean(args.createRepo), namespaceId: args.namespaceId || '', visibility: args.visibility || 'private' },
+        approvalSummary: {
+          title: '创建微应用',
+          templateId: args.templateId || 'yss-vue3-v1',
+          appName: args.appName,
+          clean: Boolean(args.clean),
+          createRepo: Boolean(args.createRepo),
+          namespaceId: args.namespaceId || '',
+          visibility: args.visibility || 'private',
+        },
       });
     }
     if (toolName === 'yuyan_preflight_deploy_target') {

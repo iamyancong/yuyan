@@ -1,10 +1,21 @@
 import { reactive, ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue';
 import { message } from 'ant-design-vue';
 import type { FormInstance } from 'ant-design-vue';
-import { createMicroAppWithProgress, type CreateMicroAppPayload, type ScaffoldProgressEvent } from '@/api/scaffold';
+import {
+  createMicroAppWithProgress,
+  fetchScaffoldTemplates,
+  type CreateMicroAppPayload,
+  type ScaffoldProgressEvent,
+  type ScaffoldTemplateOption,
+} from '@/api/scaffold';
 import { setGitLabToken, updateGitLabClient } from '@/api/gitlab';
 import { useAuth } from '@/composables/useAuth';
-import { createCredentialFingerprint } from '../constant';
+import {
+  createCredentialFingerprint,
+  DEFAULT_SCAFFOLD_TEMPLATE_ID,
+  DEFAULT_SCAFFOLD_TEMPLATES,
+  deriveActiveRuleFromAppName,
+} from '../constant';
 
 type ScaffoldStageKey = 'validate' | 'pull-template' | 'generate' | 'install-sync-skills' | 'gitlab-create-push' | 'package-download' | 'finalize';
 type ScaffoldStageStatus = 'wait' | 'process' | 'finish' | 'error';
@@ -35,15 +46,27 @@ const formatDuration = (ms: number) => {
   return `${minutes}:${seconds}`;
 };
 
-const buildProgressStages = (createRepo: boolean): ScaffoldStageItem[] => {
+const buildProgressStages = (createRepo: boolean, isKeelV4 = false): ScaffoldStageItem[] => {
   const stages: ScaffoldStageItem[] = [
-    { key: 'validate', title: '参数校验', description: '检查命名、路由与 GitLab 配置', percent: 5, status: 'wait' },
-    { key: 'pull-template', title: '拉取模板', description: '同步最新模板仓库', percent: 18, status: 'wait' },
-    { key: 'generate', title: '生成项目', description: '写入项目骨架与配置文件', percent: 42, status: 'wait' },
+    { key: 'validate', title: '参数校验', description: '检查命名、路由与模板配置', percent: 5, status: 'wait' },
+    {
+      key: 'pull-template',
+      title: isKeelV4 ? '拉取 Keel v4 模板' : '拉取模板',
+      description: isKeelV4 ? '通过 npm / Git 镜像通道同步最新 v4 骨架' : '同步最新模板仓库',
+      percent: 18,
+      status: 'wait',
+    },
+    {
+      key: 'generate',
+      title: isKeelV4 ? '生成与去模板化' : '生成项目',
+      description: isKeelV4 ? '执行实例化、专属文档与零残留校验' : '写入项目骨架与配置文件',
+      percent: 42,
+      status: 'wait',
+    },
     {
       key: 'install-sync-skills',
-      title: 'Node 同步 skills',
-      description: '直接调用本地 skills-cli 写入 .agent/skills',
+      title: isKeelV4 ? '对齐依赖与 AI Skills' : 'Node 同步 skills',
+      description: isKeelV4 ? '同源对齐 Keel 依赖、pnpm 12 锁与 Skills' : '直接调用本地 skills-cli 写入 .agent/skills',
       percent: 72,
       status: 'wait',
     },
@@ -63,6 +86,8 @@ export function useScaffold() {
   const result = ref<any>(null);
   const formRef = ref<FormInstance>();
   const progressTimer = ref<number | null>(null);
+  const templateOptions = ref<ScaffoldTemplateOption[]>(DEFAULT_SCAFFOLD_TEMPLATES.map((item) => ({ ...item })));
+  const activeRuleManuallyEdited = ref(false);
   let createAbortController: AbortController | null = null;
 
   const progress = reactive<{
@@ -106,13 +131,16 @@ export function useScaffold() {
   ];
 
   const form = reactive<CreateMicroAppPayload & { gitlabToken: string }>({
+    templateId: DEFAULT_SCAFFOLD_TEMPLATE_ID,
     appName: '',
     appNameZh: '',
     port: 8081,
     activeRule: '',
     apiBase: '/api',
-    proxyTarget: import.meta.env.VITE_DEFAULT_PROXY_TARGET || 'http://localhost:3000',
+    proxyTarget: import.meta.env.VITE_DEFAULT_PROXY_TARGET || 'http://127.0.0.1:3000',
     description: '',
+    openapiUrl: '',
+    clean: false,
     createRepo: true,
     gitlabHost: import.meta.env.VITE_GITLAB_HOST || '',
     gitlabToken: '',
@@ -120,6 +148,27 @@ export function useScaffold() {
     visibility: 'private',
     framework: 'vue3',
   });
+
+  const selectedTemplate = computed<ScaffoldTemplateOption>(() => {
+    return (
+      templateOptions.value.find((item) => item.id === form.templateId) ||
+      templateOptions.value[0] ||
+      DEFAULT_SCAFFOLD_TEMPLATES[0]
+    );
+  });
+
+  const handleTemplateChange = (templateId: string) => {
+    const matched = templateOptions.value.find((item) => item.id === templateId);
+    form.templateId = matched ? matched.id : DEFAULT_SCAFFOLD_TEMPLATE_ID;
+    form.framework = matched?.framework || 'vue3';
+    if (!matched?.supportsCleanStarter) {
+      form.clean = false;
+    }
+  };
+
+  const handleActiveRuleManualInput = () => {
+    activeRuleManuallyEdited.value = Boolean((form.activeRule || '').trim());
+  };
 
   const stopProgressTimer = () => {
     if (progressTimer.value !== null) {
@@ -178,7 +227,7 @@ export function useScaffold() {
     });
   };
 
-  const startProgress = (createRepo: boolean) => {
+  const startProgress = (createRepo: boolean, isKeelV4 = false) => {
     progress.visible = true;
     progress.status = 'running';
     progress.percent = 0;
@@ -189,10 +238,10 @@ export function useScaffold() {
     progress.elapsedMs = 0;
     progress.elapsedText = '00:00';
     progress.createRepo = createRepo;
-    progress.stages = buildProgressStages(createRepo);
+    progress.stages = buildProgressStages(createRepo, isKeelV4);
     progress.logs = [];
     progress.result = null;
-    appendLog('info', '开始创建微应用', 'validate');
+    appendLog('info', `开始创建微应用（模板：${selectedTemplate.value.label}）`, 'validate');
     startProgressTimer();
   };
 
@@ -300,6 +349,21 @@ export function useScaffold() {
 
   onMounted(async () => {
     await updateAuthFields();
+    try {
+      const remoteTemplates = await fetchScaffoldTemplates();
+      if (remoteTemplates.length > 0) {
+        templateOptions.value = remoteTemplates;
+        if (!remoteTemplates.some((item) => item.id === form.templateId)) {
+          const defaultTpl = remoteTemplates.find((item) => item.isDefault) || remoteTemplates[0];
+          if (defaultTpl) {
+            form.templateId = defaultTpl.id;
+            form.framework = defaultTpl.framework;
+          }
+        }
+      }
+    } catch {
+      // 远端目录不可达时静默保留内置双轨模板目录
+    }
   });
 
   // 登录态、Token、Host 任一变化时同步认证字段。
@@ -382,6 +446,18 @@ export function useScaffold() {
         },
       },
     ],
+    openapiUrl: [
+      {
+        trigger: 'change',
+        validator: (_: unknown, value: string) => {
+          const trimmed = (value || '').trim();
+          if (!trimmed) return Promise.resolve();
+          return /^https?:\/\/.+/i.test(trimmed)
+            ? Promise.resolve()
+            : Promise.reject(new Error('OpenAPI 契约地址必须以 http:// 或 https:// 开头'));
+        },
+      },
+    ],
     gitlabHost: [
       {
         trigger: 'change',
@@ -421,6 +497,18 @@ export function useScaffold() {
     return activeRuleRe.test(value);
   };
 
+  // 应用名输入且用户未手动改写激活路由时，自动推导单段小驼峰路由前缀
+  watch(
+    () => form.appName,
+    (newAppName) => {
+      if (activeRuleManuallyEdited.value) return;
+      const derived = deriveActiveRuleFromAppName(newAppName);
+      if (derived) {
+        form.activeRule = derived;
+      }
+    }
+  );
+
   // 同步 apiBase: 默认始终为 /api + activeRule（初始化及变更时）
   watch(
     () => form.activeRule,
@@ -433,24 +521,29 @@ export function useScaffold() {
 
   const handleReset = () => {
     abortCreateRequest();
+    activeRuleManuallyEdited.value = false;
     // 重置时，如果用户已登录，保留认证信息
     const currentToken = isAuthenticated.value ? authState.value.token || '' : '';
     const currentHost = isAuthenticated.value ? authState.value.host || form.gitlabHost : form.gitlabHost;
+    const defaultTpl = templateOptions.value.find((item) => item.isDefault) || templateOptions.value[0] || DEFAULT_SCAFFOLD_TEMPLATES[0];
 
     Object.assign(form, {
+      templateId: defaultTpl.id,
       appName: '',
       appNameZh: '',
       port: 8081,
       activeRule: '',
       apiBase: '/api',
-      proxyTarget: import.meta.env.VITE_DEFAULT_PROXY_TARGET || 'http://localhost:3000',
+      proxyTarget: import.meta.env.VITE_DEFAULT_PROXY_TARGET || 'http://127.0.0.1:3000',
       description: '',
+      openapiUrl: '',
+      clean: false,
       createRepo: true,
       gitlabHost: currentHost,
       gitlabToken: currentToken,
       namespaceId: undefined,
       visibility: 'private',
-      framework: 'vue3',
+      framework: defaultTpl.framework || 'vue3',
     });
     result.value = null;
     progress.visible = false;
@@ -463,7 +556,7 @@ export function useScaffold() {
     progress.elapsedMs = 0;
     progress.elapsedText = '00:00';
     progress.createRepo = true;
-    progress.stages = buildProgressStages(true);
+    progress.stages = buildProgressStages(true, defaultTpl.id === 'keel-vue3-v4');
     progress.logs = [];
     progress.result = null;
     stopProgressTimer();
@@ -491,7 +584,7 @@ export function useScaffold() {
     createAbortController = controller;
 
     try {
-      startProgress(Boolean(form.createRepo));
+      startProgress(Boolean(form.createRepo), form.templateId === 'keel-vue3-v4');
       appendLog('info', form.createRepo ? '将创建 GitLab 项目并推送代码' : '将仅生成项目下载包', 'validate');
       const responseData = await createMicroAppWithProgress(form, {
         signal: controller.signal,
@@ -530,6 +623,10 @@ export function useScaffold() {
 
   return {
     form,
+    templateOptions,
+    selectedTemplate,
+    handleTemplateChange,
+    handleActiveRuleManualInput,
     progress,
     loading,
     result,

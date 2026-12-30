@@ -1,6 +1,25 @@
 import axios from 'axios';
 
+export interface ScaffoldTemplateOption {
+  id: string;
+  framework: string;
+  uiGeneration: string;
+  label: string;
+  shortLabel: string;
+  badge?: string;
+  description: string;
+  techStack: string[];
+  recommendedNode: string;
+  recommendedPnpm: string;
+  isDefault?: boolean;
+  supportsCleanStarter?: boolean;
+  supportsOpenApiInit?: boolean;
+  gitlabTopics?: string[];
+  disabled?: boolean;
+}
+
 export interface CreateMicroAppPayload {
+  templateId?: string;
   appName: string;
   appNameZh: string;
   port: number;
@@ -8,17 +27,28 @@ export interface CreateMicroAppPayload {
   apiBase: string;
   proxyTarget: string;
   description?: string;
+  openapiUrl?: string;
+  clean?: boolean;
   createRepo?: boolean;
   gitlabHost?: string;
   gitlabToken?: string;
   namespaceId?: string;
   visibility?: 'private' | 'internal' | 'public';
-  framework?: 'vue3' | 'react';
+  framework?: string;
 }
 
 export interface CreateMicroAppResponse {
   success: boolean;
   data: {
+    templateId?: string;
+    templateLabel?: string;
+    uiGeneration?: string;
+    recommendedNode?: string;
+    gitlabTopics?: string[];
+    provisionSource?: string;
+    templateCommit?: string | null;
+    clean?: boolean;
+    openapiUrl?: string | null;
     appName: string;
     appNameZh: string;
     activeRule: string;
@@ -96,6 +126,15 @@ export function getScaffoldAuthHeaders(): Record<string, string> {
 }
 
 export const createMicroApp = (payload: CreateMicroAppPayload) => client.post('/create', payload, { headers: getScaffoldAuthHeaders() });
+
+/** 获取服务端当前可用的双轨微应用模板目录。 */
+export async function fetchScaffoldTemplates(): Promise<ScaffoldTemplateOption[]> {
+  const response = await client.get<{ success?: boolean; data?: ScaffoldTemplateOption[] }>('/templates', {
+    headers: getScaffoldAuthHeaders(),
+    timeout: 8000,
+  });
+  return Array.isArray(response.data?.data) ? response.data.data : [];
+}
 
 const parseJsonOrText = async (response: Response) => {
   const text = await response.text();

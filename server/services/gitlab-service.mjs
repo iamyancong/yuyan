@@ -19,6 +19,20 @@ function normalizeGitlabHost(host) {
   }
 }
 
+/** 规范化并去重 GitLab 项目标签，始终确保包含 `yuyan-ops`。 */
+function normalizeProjectTopics(extraTopics) {
+  const result = ['yuyan-ops'];
+  if (Array.isArray(extraTopics)) {
+    for (const item of extraTopics) {
+      const normalized = String(item || '').trim();
+      if (normalized && !result.includes(normalized)) {
+        result.push(normalized);
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * 创建 GitLab 项目
  * @param {Object} params - 创建参数
@@ -28,18 +42,20 @@ function normalizeGitlabHost(host) {
  * @param {string} [params.namespaceId] - 命名空间 ID
  * @param {string} [params.visibility='private'] - 可见性（private/internal/public）
  * @param {string} [params.description] - 项目描述
+ * @param {string[]} [params.topics] - 附加项目标签（如 `keel-v4` / `yss-v1`）
  * @returns {Promise<Object>} GitLab 项目信息
  */
-export async function createProject({ host, token, name, namespaceId, visibility = 'private', description }) {
+export async function createProject({ host, token, name, namespaceId, visibility = 'private', description, topics }) {
   const base = normalizeGitlabHost(host);
   const url = `${base}/api/v4/projects`;
+  const normalizedTopics = normalizeProjectTopics(topics);
 
   const payload = {
     name,
     path: name,
     visibility,
-    topics: ['yuyan-ops'],
-    tag_list: ['yuyan-ops'],
+    topics: normalizedTopics,
+    tag_list: normalizedTopics,
   };
 
   if (description) payload.description = description;
@@ -76,15 +92,17 @@ export async function createProject({ host, token, name, namespaceId, visibility
  * @param {string} params.token - GitLab Token
  * @param {string|number} params.projectId - 项目 ID
  * @param {string} [params.description] - 项目描述
+ * @param {string[]} [params.topics] - 附加项目标签（如 `keel-v4` / `yss-v1`）
  * @returns {Promise<Object>} 更新后的项目信息
  */
-export async function updateProject({ host, token, projectId, description }) {
+export async function updateProject({ host, token, projectId, description, topics }) {
   const base = normalizeGitlabHost(host);
   const url = `${base}/api/v4/projects/${encodeURIComponent(projectId)}`;
+  const normalizedTopics = normalizeProjectTopics(topics);
 
   const payload = {
-    topics: ['yuyan-ops'],
-    tag_list: ['yuyan-ops'],
+    topics: normalizedTopics,
+    tag_list: normalizedTopics,
   };
 
   if (typeof description === 'string') payload.description = description;

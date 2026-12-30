@@ -12,7 +12,9 @@ export const SCAFFOLD_TIPS = {
   namespaceId: '支持直接搜索并选择 GitLab 命名空间（Group/User），显示为 full_path 层级。如需精确选择可点击"按层级选择"。',
   visibility: '新建仓库的可见性：private(仅成员可见) / internal(同实例用户可见) / public(公开)',
   createRepo: '开启后会在 GitLab 自动创建项目并推送初始化代码，需要下方 Token、Namespace 等信息正确且具备权限',
-  framework: '选择技术栈（当前仅支持 Vue3；后续可直接接入其他框架模板）',
+  framework: '选择微应用技术栈模板（默认 YSS UI v1 存量标准，同时支持选择新一代 Keel UI v4）',
+  clean: '开启后将自动剥离初始 Demo 示例页与示例 OpenAPI，产出纯净业务骨架（仅 Keel UI v4 支持）',
+  openapiUrl: '可选。填写后端 Swagger/OpenAPI JSON 地址，创建时自动下载契约并对齐 Orval 配置',
 } as const;
 
 export const SCAFFOLD_RULES = {
@@ -123,10 +125,67 @@ export function createCredentialFingerprint(value: string): string {
   return `${value.length}-${(hash >>> 0).toString(16)}`;
 }
 
+/** 默认微应用模板 ID（当前默认保持 YSS UI v1 存量标准，支持下拉切换 Keel UI v4）。 */
+export const DEFAULT_SCAFFOLD_TEMPLATE_ID = 'yss-vue3-v1' as const;
+
+/** 内置兜底双轨模板目录（服务端不可达时保障前端离线可用）。 */
+export const DEFAULT_SCAFFOLD_TEMPLATES = [
+  {
+    id: 'yss-vue3-v1',
+    framework: 'vue3',
+    uiGeneration: 'yss-v1',
+    label: 'Vue3 微应用 (YSS UI v1)',
+    shortLabel: 'YSS UI v1',
+    badge: '默认',
+    description: 'Vue 3 + TypeScript + Vite + YSS UI 标准模板（存量业务默认）',
+    techStack: ['Vue 3', 'TypeScript', 'Vite', 'YSS UI 1.x', 'AntDV 4'],
+    recommendedNode: '>=20.19.0',
+    recommendedPnpm: '9.15.9',
+    isDefault: true,
+    supportsCleanStarter: false,
+    supportsOpenApiInit: true,
+    gitlabTopics: ['yuyan-ops', 'yss-v1'],
+  },
+  {
+    id: 'keel-vue3-v4',
+    framework: 'keel-vue3-v4',
+    uiGeneration: 'v4',
+    label: 'Vue3 微应用 (Keel UI v4)',
+    shortLabel: 'Keel UI v4',
+    badge: '新一代',
+    description: 'Vue 3.5 + TypeScript 6 + Vite 8 + Antdv Next + Keel UI v4（去模板化 + AI Skills）',
+    techStack: ['Vue 3.5', 'TypeScript 6', 'Vite 8', 'Keel UI v4', 'Antdv Next', 'Orval 8'],
+    recommendedNode: '>=24.15.0',
+    recommendedPnpm: '12.28.0',
+    isDefault: false,
+    supportsCleanStarter: true,
+    supportsOpenApiInit: true,
+    gitlabTopics: ['yuyan-ops', 'keel-v4'],
+  },
+];
+
 export const FRAMEWORK_OPTIONS = [
-  { label: 'Vue3 微应用', value: 'vue3' },
+  { label: 'Vue3 微应用 (YSS UI v1)', value: 'yss-vue3-v1' },
+  { label: 'Vue3 微应用 (Keel UI v4)', value: 'keel-vue3-v4' },
   { label: '其他框架微应用', value: 'other', disabled: true },
 ] as const;
+
+const ACTIVE_RULE_VALIDATE_RE = /^\/(?:(?:[a-z]+(?:[A-Z][a-z0-9]+)*)|(?:[a-z]+(?:-[a-z0-9]+)*))$/;
+
+/**
+ * 根据微应用英文名推荐单段激活路由前缀（优先小驼峰，不满足时回退短横线）。
+ * @param appName 微应用英文名（如 order-center）
+ * @returns 推荐路由前缀（如 /orderCenter），输入为空返回空串
+ */
+export function deriveActiveRuleFromAppName(appName: string): string {
+  const trimmed = String(appName || '').trim();
+  if (!trimmed || !/^[a-z][a-z0-9-]*(?:[a-z0-9])?$/.test(trimmed)) return '';
+  const camel = `/${trimmed.replace(/-([a-z0-9])/g, (_, ch: string) => ch.toUpperCase())}`;
+  if (ACTIVE_RULE_VALIDATE_RE.test(camel)) return camel;
+  const hyphen = `/${trimmed}`;
+  if (ACTIVE_RULE_VALIDATE_RE.test(hyphen)) return hyphen;
+  return '';
+}
 
 /**
  * 格式化字节大小为易读文本

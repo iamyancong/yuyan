@@ -97,9 +97,15 @@ export async function initAndPushRepo({ projectDir, remoteUrl, token, onLog }) {
     console.log('[git-service] ✓ git add -A');
     log('success', 'git add -A 完成');
 
-    // 3. 提交代码
+    // 3. 提交代码（初始建仓跳过 husky pre-commit 防止无 node_modules 环境阻塞，并兜底默认提交身份）
+    const commitUserName = String(GIT_USER_NAME || '').trim() || 'yuyan-ops';
+    const commitUserEmail = String(GIT_USER_EMAIL || '').trim() || 'yuyan-ops@local';
     log('info', '执行 git commit');
-    await runGitCommand(['-c', `user.name=${GIT_USER_NAME}`, '-c', `user.email=${GIT_USER_EMAIL}`, 'commit', '-m', 'feat: init microapp'], projectDir, onLog);
+    await runGitCommand(
+      ['-c', `user.name=${commitUserName}`, '-c', `user.email=${commitUserEmail}`, 'commit', '--no-verify', '-m', 'feat: init microapp'],
+      projectDir,
+      onLog
+    );
     console.log('[git-service] ✓ git commit');
     log('success', 'git commit 完成');
 

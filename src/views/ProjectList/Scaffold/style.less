@@ -64,6 +64,60 @@
   color: var(--primary-color-text) !important;
 }
 
+.template-capability-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding: 10px 14px;
+  background: var(--primary-color-lighter);
+  border: 1px solid var(--primary-color-light);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-color-secondary);
+
+  strong {
+    color: var(--text-color);
+  }
+
+  code {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--card-bg);
+    color: var(--primary-color-text);
+    font-size: 11px;
+  }
+}
+
+.template-capability-banner__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.template-capability-tag {
+  margin-inline-end: 0;
+  border-radius: 6px;
+  font-weight: 600;
+}
+
+.template-capability-banner__switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.template-switch-label {
+  color: var(--text-color);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: help;
+}
+
 .page-subtitle {
   display: block;
   max-width: 580px;

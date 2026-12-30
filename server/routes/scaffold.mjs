@@ -4,10 +4,20 @@
  */
 
 import express from 'express';
-import { handleCreateScaffold, handleBackfillTopics } from '../controllers/scaffold-controller.mjs';
+import {
+  handleListScaffoldTemplates,
+  handleCreateScaffold,
+  handleBackfillTopics,
+} from '../controllers/scaffold-controller.mjs';
 import { handleDownload } from '../controllers/download-controller.mjs';
 
 const router = express.Router();
+
+/**
+ * GET /scaffold-api/templates
+ * 获取当前可用微应用模板目录（双轨：YSS UI v1 默认 + Keel UI v4 可选）
+ */
+router.get('/templates', handleListScaffoldTemplates);
 
 /**
  * POST /scaffold-api/create

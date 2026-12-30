@@ -3,7 +3,6 @@ import { computed, defineAsyncComponent, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useScaffold } from './hooks/useScaffold';
 import { useScaffoldDownload } from './hooks/useScaffoldDownload';
-import { FRAMEWORK_OPTIONS } from './constant';
 import ApplicationInfoCard from './components/ApplicationInfoCard.vue';
 import GitLabConfigCard from './components/GitLabConfigCard.vue';
 
@@ -11,6 +10,10 @@ const router = useRouter();
 
 const {
   form,
+  templateOptions,
+  selectedTemplate,
+  handleTemplateChange,
+  handleActiveRuleManualInput,
   progress,
   loading,
   result,
@@ -41,11 +44,7 @@ const ScaffoldProgressWorkbench = defineAsyncComponent(() => import('./component
 const gitopsVisible = ref(false);
 const returnToWorkbenchOnGitOpsClose = ref(true);
 
-const frameworkOptions = FRAMEWORK_OPTIONS as unknown as { label: string; value: string; disabled?: boolean }[];
-const currentTemplateLabel = computed(() => {
-  const found = frameworkOptions.find((opt) => opt.value === (form.framework as string));
-  return found?.label ?? '通用模板';
-});
+const currentTemplateLabel = computed(() => selectedTemplate.value?.label ?? 'Vue3 微应用 (YSS UI v1)');
 
 /**
  * 提交创建微应用。
@@ -137,7 +136,13 @@ const handleGitOpsUpdateOpen = (visible: boolean) => {
 
     <a-form ref="formRef" :model="form" :rules="rules" layout="vertical" class="scaffold-form" @submit.prevent>
       <div class="cards-row">
-        <ApplicationInfoCard :form="form" :framework-options="frameworkOptions" />
+        <ApplicationInfoCard
+          :form="form"
+          :template-options="templateOptions"
+          :selected-template="selectedTemplate"
+          @template-change="handleTemplateChange"
+          @active-rule-input="handleActiveRuleManualInput"
+        />
         <GitLabConfigCard
           :form="form"
           :is-authenticated="isAuthenticated"
