@@ -430,7 +430,7 @@ pub async fn start_file_download(
         .get(parsed_url)
         .headers(build_request_headers(headers)?)
         .send();
-    let mut request_future = Box::pin(request_future);
+    let mut request_future = std::pin::pin!(request_future);
     let response = loop {
         if manager.cancel_requested.load(Ordering::Acquire) {
             return Err("下载已取消".to_string());
