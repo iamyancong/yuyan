@@ -1,5 +1,5 @@
-# 使用官方公共 Node 基础镜像
-ARG NODE_IMAGE=node:22-alpine
+# 使用官方公共 Node 24 LTS 基础镜像（兼容 YSS v1 与 Keel v4 / Vite 8 / Orval 8 全代际构建）
+ARG NODE_IMAGE=node:24-alpine
 
 # build stage
 FROM ${NODE_IMAGE} AS builder
@@ -11,7 +11,7 @@ COPY package.json pnpm-lock.yaml ./.npmrc ./
 # 1. 与雨燕自身 packageManager 一致的 pnpm 到 /opt/pnpm（用于构建雨燕自身与平台兜底）
 # 2. 预置常用业务微应用 pnpm 版本到 /opt/yuyan-toolchains/pnpm/<ver>（与雨燕自身解耦，离线 0 秒切换）
 # 避免 corepack / pnpm manage-package-manager-versions 绕过 .npmrc 直连公网 registry.npmjs.org 导致内网 CI 超时
-ARG PREINSTALLED_PNPM_VERSIONS="9.15.9 10.15.0"
+ARG PREINSTALLED_PNPM_VERSIONS="9.15.9 10.15.0 12.28.0"
 RUN set -e; \
   SELF_VER="$(node --input-type=commonjs -e "const pm = String(require('./package.json').packageManager || 'pnpm@9.15.9'); const m = pm.match(/^pnpm@([^+]+)/); console.log(m ? m[1] : '9.15.9');")"; \
   NPM_CONFIG_USERCONFIG=/app/.npmrc npm install -g --prefix /opt/pnpm --no-audit --no-fund "pnpm@${SELF_VER}"; \
